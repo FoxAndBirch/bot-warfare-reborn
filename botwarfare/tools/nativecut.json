@@ -1,0 +1,397 @@
+{
+  "schema": "nativecut-v1",
+  "about": "Each subsystem botnav.dll answers: per function, its file and the exact native first line the shipped build cuts below (botwarfare/tools/nativecut.py).",
+  "subsystems": {
+    "loadout-planner": {
+      "about": "The three loadout planner roots use the paired loadout_live_v1 capability and the parity-tested ticket wire. The cut retains the guards and stock executor, and removes the planner reference bodies and the row 4 and row 2 witness bodies.",
+      "entries": [
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_base_alternative",
+          "first": "intents = kit_weapon_intents( ctx, primary );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_better",
+          "first": "if ( !isdefined( candidate ) ) return false;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_config",
+          "first": "buffs = []; buffs[ 0 ] = \"specialty_null\";",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_config_need",
+          "first": "cal = maps\\mp\\bots\\_bot_weaponcal::bot_cal( gun ); score = 0;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_differs",
+          "first": "keys = strtok( \"0,1,2,3,5,6\", \",\" ); n = 0; k = 0;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_empty_trace",
+          "first": "f = [];",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_equipment_offer",
+          "first": "if ( !isdefined( forced ) ) return kit_pick_equipment( ctx, kind, want, undefined );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_intent_score",
+          "first": "score = 0; i = 0; fragments = \"\";",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_lean_pick",
+          "first": "if ( !isdefined( best ) ) return best;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_need_score",
+          "first": "if ( maps\\mp\\bots\\_bot_personality::bot_weapon_type( gun ) == \"weapon_riot\" ) return 0;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_neutral_offer",
+          "first": "tokens = []; tokens[ 0 ] = value;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_offer",
+          "first": "out = spawnstruct(); out.value = value; out.score = score; out.key = slot; out.mode = \"normal\"; out.tokens = tokens;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_pick_equipment",
+          "first": "pool = ctx.pools[ kind ]; pref = ctx.tactical;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_pick_perk_offer",
+          "first": "pool = ctx.pools[ kind ]; intents = kit_weapon_intents( ctx, gun );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_pick_weapon",
+          "first": "pool = ctx.pools[ slot ]; best = undefined; current = undefined; offers = [];",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_plan_atoms",
+          "first": "atoms = spawnstruct(); atoms.forced = forced;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_plan_base",
+          "first": "first = kit_pick_perk_offer( ctx, \"perk1\", primary, undefined );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_plan_package",
+          "first": "pool = ctx.pools[ \"perk5\" ]; best = undefined; current = undefined;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_plan_shapes",
+          "first": "shapes = []; two = false; slot = 0; secondary = undefined; config = undefined; shape = undefined; budget = 1;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_plan_source",
+          "first": "if ( maps\\mp\\bots\\_bot_loadout_native::kit_native_ready() ) return maps\\mp\\bots\\_bot_loadout_native::kit_native_plan( ctx, forced );"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_plan_streak_set",
+          "first": "if ( !isdefined( ranked ) ) ranked = kit_streak_rank( ctx, package, gun );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_player_coverage",
+          "first": "type = maps\\mp\\bots\\_bot_personality::bot_weapon_type( secondary );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_profile_values",
+          "first": "if ( want_range <= 0 ) return false;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_secondary_offer",
+          "first": "if ( !two && isdefined( forced ) )",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_snapshot_primary_source",
+          "first": "if ( maps\\mp\\bots\\_bot_loadout_native::kit_native_ready() ) return maps\\mp\\bots\\_bot_loadout_native::kit_native_primary( ctx, forced );"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_streak_rank",
+          "first": "pool = kit_catalog( \"streak\" );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_mode_obj_hold",
+          "first": "return m == \"dom\" || m == \"hq\" || m == \"grnd\" || m == \"dz\" || m == \"dd\";",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_mode_dropzone",
+          "first": "return m == \"grnd\" || m == \"dz\";",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_weighted_pick",
+          "first": "if ( keys.size <= 1 ) return 0;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_package_weight",
+          "first": "if ( kit_style_mode_dropzone( mode_id ) )",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_streak_theme",
+          "first": "if ( arch == \"camper\" || arch == \"rat\" || arch == \"sniper\" || arch == \"marksman\" )",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_streak_cost_w",
+          "first": "if ( tier <= 0 || arch == \"bot\" )",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_streak_weight",
+          "first": "if ( ctx.is_gremlin || ctx.archetype_id == \"gremlin\" )",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_weighted_streaks",
+          "first": "pool = kit_catalog( \"streak\" ); empty = [];",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_deathstreak_weight",
+          "first": "arch = ctx.archetype_id;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_pick_deathstreak",
+          "first": "pool = ctx.pools[ \"perk4\" ];",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_roll_synergy",
+          "first": "syn = spawnstruct(); syn.id = 0;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_is_offensive_launcher",
+          "first": "return gun == \"iw5_smaw\" || gun == \"rpg\" || gun == \"m320\" || gun == \"xm25\";",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_roll_offensive_launcher",
+          "first": "if ( !isdefined( ctx.style_enabled ) || !ctx.style_enabled ) return false;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_perk_bonus",
+          "first": "bonus = 0; syn = ctx.synergy;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_pick_equipment",
+          "first": "pool = ctx.pools[ kind ]; pref = ctx.tactical; eff_want = \"\";",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_att_hit",
+          "first": "return maps\\mp\\bots\\_bot_personality::bot_prefers( a0, list ) || maps\\mp\\bots\\_bot_personality::bot_prefers( a1, list );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_soft_att_w",
+          "first": "w = 1;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_style_primary_config",
+          "first": "buffs = []; buffs[ 0 ] = \"specialty_null\";",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_vary_source",
+          "first": "if ( maps\\mp\\bots\\_bot_loadout_native::kit_native_ready() ) return maps\\mp\\bots\\_bot_loadout_native::kit_native_variation( ctx, plan, source );"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_vector",
+          "first": "score = []; score[ 0 ] = first; score[ 1 ] = second; score[ 2 ] = third; score[ 3 ] = 0;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_weapon_intents",
+          "first": "text = ctx.intents; cal = maps\\mp\\bots\\_bot_weaponcal::bot_cal( gun );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_weapon_offer",
+          "first": "fit = 0; coverage = 0; request = 0; keys = []; score = undefined; pref = ctx.primary_pref;",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_zoom_factor",
+          "first": "fov = maps\\mp\\bots\\_bot_weaponcal::bot_cal_zoom_of( gun );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_planner_available",
+          "first": "if ( kit_native_ready() ) return true;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_build",
+          "first": "if ( !isdefined( level.bot_builtins ) ) return;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_class_tie",
+          "first": "if ( !isdefined( level.bot_builtins ) ) return;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_mode",
+          "first": "if ( getdvar( \"bots_loadout_shadow_probe\" ) == \"\" ) setdvar( \"bots_loadout_shadow_probe\", 0 );",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_pick",
+          "first": "if ( !isdefined( level.bot_builtins ) ) return;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_plan",
+          "first": "if ( !isdefined( level.bot_builtins ) ) return;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_result",
+          "first": "mode = kit_shadow_mode();",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_rng",
+          "first": "if ( !isdefined( level.bot_builtins ) ) return;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_round",
+          "first": "if ( isdefined( game[ \"roundsPlayed\" ] ) ) return game[ \"roundsPlayed\" ];",
+          "drop": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_snapshot",
+          "first": "if ( !isdefined( level.bot_builtins ) ) return;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout_native.gsc",
+          "function": "kit_shadow_variation",
+          "first": "if ( !isdefined( level.bot_builtins ) ) return;"
+        }
+      ]
+    },
+    "s4-native": {
+      "about": "bot-pool-17 Stage S4-A + S4-B native T1/T2/L1 state stores (tools/plugin/botnav_s4_glue.inl). In shipped DLL packs s4_ready() is always true so the pure-GSC fallback bodies below it are dead; --nativecut none keeps every fallback intact in botwarfare/src/. Tail returns preserve standalone non-DLL safety.",
+      "entries": [
+        {
+          "file": "maps/mp/bots/_bot_delivery.gsc",
+          "function": "delivery_repeated",
+          "first": "if ( maps\\mp\\bots\\_bot_loadout::s4_ready() )",
+          "keep_block": true,
+          "tail": "return false;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_snap_ready",
+          "first": "if ( s4_ready() )",
+          "keep_block": true,
+          "tail": "return false;"
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_snap_clear",
+          "first": "if ( s4_ready() )",
+          "keep_block": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_class_drop",
+          "first": "if ( s4_ready() )",
+          "keep_block": true
+        },
+        {
+          "file": "maps/mp/bots/_bot_loadout.gsc",
+          "function": "kit_class_clear_from",
+          "first": "if ( s4_ready() )",
+          "keep_block": true
+        }
+      ]
+    }
+  }
+}

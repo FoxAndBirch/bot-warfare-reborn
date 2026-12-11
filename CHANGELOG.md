@@ -1,0 +1,95 @@
+# Changelog: Bot Warfare Reborn (BWR)
+
+All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Modern Warfare 3 (Plutonium IW5).
+
+---
+
+## v1.0.9: Believable Gunplay, Tactical Foresight, Offensive Launchers & Menu Overhaul
+
+### Gunplay, Movement & Tactical Intelligence
+- **Believable Shooting & Human Aim Feel:**
+  - Bots now fire with weapon-appropriate burst lengths, recoil pacing, and natural spread control instead of robotic snap-beams.
+  - Added realistic **hit-flinch** when bots take incoming fire so returning fire genuinely disrupts their aim.
+  - Bots react smartly under heavy fire with **prone and open-field cover-ducking** when caught away from hard cover.
+  - Added **Beginner Bad Hands** so *Rookie* and *Casual* bots play with approachable, human-like reaction and aim errors.
+- **Sharper Spotting, Calibrated Shotguns & Cleaner Movement:**
+  - Bots now spot dead-center targets more reliably, fight shotguns at Weapon Lab-calibrated ranges with distinct pump cover-peek vs. full-auto burst tactics, and turn cleanly into forward-facing movement rotations.
+- **Tactical Foresight & Combat Anticipation:**
+  - Bots read developing lane threats, sightlines, and teammate pressure a step ahead, pre-aiming hot corners, repositioning earlier, and making cleaner push/hold calls across all modes.
+- **Offensive Launchers & Opportunistic UAV Stingers:**
+  - Bots now carry, draw, fire, and stow offensive launchers (**RPG-7**, **SMAW**, **M320**, and **XM25**) against contested chokepoints and clustered enemies.
+  - Anti-air bots take fast opportunistic **Stinger** shots to clear enemy UAVs and air support as soon as they have a clean sky line.
+- **Infected Overhaul:**
+  - Infected bots now coordinate melee rushes, line up sharper **Throwing Knife** picks, and place **Tactical Insertions** in forward spots to keep constant pressure on survivor holdouts.
+
+### 59-Map Navigation Upgrade
+- **Full 59-Map Re-Bake with Stance Clearance & Clean Step-Up Geometry:**
+  - Upgraded all 59 pre-baked maps with accurate standing, crouch, and prone headroom clearance plus ceiling-clamped `<= 18`-unit step-up transitions so bots move smoothly through vents, stairs, and low walkways without snagging.
+  - Fixed the **Arkaden** 2nd-floor walkway navigation and **Afghan** out-of-bounds edges so bots stay strictly inside playable space.
+
+### Redesigned Menus, Loadout Controls & End-of-Match Flow
+- **Expanded Private Lobby & Loadout Bans:**
+  - Cleaner Private Lobby organization expanded to 73 settings with new loadout bans (including **Deathstreaks** `Off`, `All`, `No Cheese`, **Mines & C4**, and **Melee / Knife**) plus **Unc Cameo %**, **Bot Prestige**, **Actual Bot %**, **Wait-for-You**, and **Countdown** controls.
+- **Redesigned In-Game Bot Menu (`N` key):**
+  - Rebuilt into clean 15-row tabs with a live **Bot Target** stepper so you can scale the match roster or tweak rules mid-game without clutter.
+- **End-of-Match Next Match Setup Bar & Intermission-Safe Settings:**
+  - Queue your next map, game mode, and bot tweaks right from the end-of-match bar, with intermission-safe Bot Settings that stay responsive between rounds and matches.
+
+---
+
+## v1.0.8: 59-Map Expansion & Match-Start Polish
+
+- **59 Pre-Baked Maps (41 Built-In MW3/DLC/Plutonium + 18 Community Forum Ports):**
+  - Bundled full 3D navigation, cover/vantage, and roof-shadow data for 7 additional ported MW2/CoD4 forum maps (*Afghan*, *Carnival*, *Crash*, *Invasion*, *Karachi*, *Storm*, and *Sub Base*, including fresh *Storm* and *Invasion* rebakes), bringing the pre-baked community forum port lineup to 18 maps total (map `.ff` files are downloaded separately from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) into `usermaps/`).
+  - Players who install those map `.ff` files get instant out-of-the-box bot support; unbaked or missing maps never break menu flow.
+- **Wait-for-Human Match Start Timer Fix:**
+  - Fixed prematch wait-for-human timer ordering so matches cleanly hold until you load in and spawn before running the countdown.
+- **Friendly MW2/CoD4 Custom-Map Names:**
+  - Non-obvious internal map codenames now display cleanly in Custom Maps and Next Match menus (*Carnival*, *Karachi*, *Sub Base*, *Wet Work*, *District*, *Ambush*, *Downpour*, *Chinatown*, *Winter Crash*).
+- **BWR Map Studio v2.3.4:**
+  - Fixed mantle-top handling for cleaner custom-map ledge bakes.
+
+---
+
+## v1.0.0: Public Release
+
+### Live Lobby Bots & Difficulty-Matched Progression
+- **Live Private Match Lobby Bots (Pure Lua):** Bots now trickle directly into your Private Match lobby list with real names, difficulty-matched levels, prestige icons, a live `N/18 Players` counter, and a **Shuffle Lobby** button. Pressing **START GAME** carries those exact same bots (matching names, ranks, prestiges, and skill tiers) straight into the match.
+- **Difficulty-Matched Bot Ranks & Scoreboard Parity (`bots_loadout_rank`, default `Match Skill`):** Bots automatically roll realistic levels and prestiges matched to their difficulty tier (low-level recruits for *Rookie* up to high Prestige and Master Prestige for *Elite*, *Legend*, and *Unc*), with a 4-way **Bot Ranks** control on Page 1 (`Match Skill`, `Random`, `Match Host`, `Prestige 20`) and reliable scoreboard rank syncing across initial connect and Search & Destroy round restarts.
+
+### Major New AI Systems (All Enabled by Default)
+- **6-Tier Difficulty System + `Unc` + Own-Team Level:**
+  - Expanded the difficulty menu to **Mixed**, **Rookie**, **Casual**, **Regular** *(default)*, **Veteran**, **Elite**, **Legend**, **Unc**, **Unfair**, and **Perfect Aim No Brain** powered by a unified 5-skill profile (*Reflexes*, *Aim*, *Habits*, *Game Sense*, *Steadiness*).
+  - Added **Unc** mode: a calm, grounded 20-year-vet playstyle with corner slicing, zero jump-spam, zero tilt, and a battledad-weighted personality roster (plus rare *Unc* cameos in *Mixed* lobbies).
+  - Added **Own-Team Level** (`bots_skill_own_team`) on Page 1 so players can tune friendly bots separately from enemies in team modes (auto-ignored in FFA, Gun Game, OIC, and Juggernaut; Infected-aware).
+  - Preserved full backward compatibility with legacy numeric `bots_skill 0..4` configs and text aliases (`easiest`/`easy`/`medium`/`hard`/`hardest`).
+- **Archetype & Weapon Expression:**
+  - Refined all bot personalities with matched weapon/attachment loadouts, Assault/Support/Specialist strike packages, and dynamic in-fight movement postures.
+  - Set Copycat Weapon Envy `OFF` by default for cleaner, more authentic class identities.
+- **Mode Strategies Across All Major Gametypes:**
+  - Purpose-built team playbooks for **Search & Destroy**, **Domination**, **Capture the Flag** (balanced attack/defense flag splits + honest 5-second carrier pings), **Drop Zone**, **Headquarters**, **Kill Confirmed**, **Infected** (survivor grouping + Throwing Knife offense), **Gun Game** (all weapon tiers with clean utility rules), **Demolition**, **Sabotage**, **Team Defender**, and **TDM / FFA**.
+- **Tactical Utility & Combat Senses:**
+  - Honest ordnance follow-ups, backdoor Claymores, objective Trophy Systems, overlook Smoke tactics, live grenade dodging and long-fuse frag throwbacks, Bouncing Betty crouch-ducks, Riot Shield / underbarrel / sidearm swaps, directional 3D hearing, quiet corner approaches, and Sky Shadow indoor cover against enemy air support.
+  - Fixed **Bots throw grenades = OFF** (`bots_play_nade 0`) to cleanly suppress all bot frags, tacticals, smoke, mines, and EMPs while keeping gunplay and human-grenade dodging active.
+- **Push Corner Clearing, 52-Map 3D Navigation & Day-1 Custom Map Support:**
+  - Pre-baked 3D polygon navigation, jump/mantle/ladder links, tactical cover/vantage data, and roof-shadow maps across **52 maps**: all 16 MW3 launch maps, 13 MW3 DLC maps (including *Terminal*), 7 Face Off maps, **15 ported MW2/CoD4 classics** (*Bailout*, *Derail*, *Estate*, *Favela*, *Fuel*, *Highrise*, *Overgrown*, *Rust*, *Salvage*, *Scrapyard*, *Skidrow*, *Trailer Park*, *Underpass*, *Vacant*, *Wasteland*), and **Nuketown**, with graceful fallback on installs missing DLC packs.
+  - Added **Day-1 Custom Map Support**: drop baked nav files into `usermaps/<map>/botnav/`, select installed custom maps directly from the in-lobby **Custom Map** picker or end-of-match **Next Match** menu, and get a clean one-time in-game notice on unbaked custom maps without hanging or crashing.
+  - Smooth 3 ms bot movement ticks (`bottickfix.dll`) and low server frame overhead.
+
+### Redesigned Menus & Local Play Experience
+- **Private Match Lobby Menu:** Rebuilt into a two-column MW3-style interface with left sidebar categories, aligned `< Value >` steppers, `ON`/`OFF` pills, 4 one-click presets (*Classic Casual*, *Sweaty Lobby*, *Pure Chaos*, *Tactical*), **Reset to Defaults**, and live hover descriptions across all 65 settings.
+- **In-Game Host Menu (`N` key):** Cleaner HUD alignment plus **`A`/`D` left/right value steppers** for quick mid-match adjustments.
+- **One-Click LAN Dedicated Play:** Press **START GAME** in a LAN Private Match to launch a local dedicated server automatically with your lobby bot roster, all 65 settings, and active Weapon Lab mods forwarded.
+- **Account Safety & Dedicated Server Support:**
+  - Fail-closed safety banner keeps the local Bot Server and lobby bot overlays completely inactive in Online mode with zero disk writes.
+  - Native AI DLLs strictly enforce dedicated-server-only loading and support both LAN and Internet (`+set dedicated 2`) dedicated servers.
+- **Per-Mod Weapon Calibration (`botcal.dat`):** Automatically loads per-mod `botcal.dat` files generated by **CoD Weapon Lab** when playing custom weapon mods while leaving vanilla MW3 untouched.
+- **Playtest Feedback Kit (`!bug`):** Optional lobby toggle that lets players type `!bug <note>` in game chat and automatically packs privacy-scrubbed `< 10 MB` report ZIPs (keeping only the latest 5) on match end.
+
+---
+
+## v0.9.0-beta: Closed Beta Foundation
+
+- First complete native C++ dedicated-server bot engine (`botnav.dll` + `bottickfix.dll`) paired with rebuilt MW3 bot scripts (originally built on Bot Warfare 2.3.0 by INeedGames).
+- Initial 52-map 3D navigation baking, native eyes/belief/body/brain pipeline, living bot personalities, killstreak piloting, and seamless local LAN dedicated server launcher.
+- Standalone Windows installer (`Setup.exe`), Portable archive, Dedicated Server pack, and `SHA256SUMS.txt` verification.

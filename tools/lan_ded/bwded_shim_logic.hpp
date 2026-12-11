@@ -1,0 +1,1278 @@
+// Pure-logic header for bwded.dll (compiled into both bwded.dll and bwded_shim_host.exe).
+// All addresses and prologue bytes verified against the IW5 client binary.
+#pragma once
+
+#include "bwded_common.hpp"
+#include "bwded_botnames.hpp"
+
+#include <array>
+#include <functional>
+
+namespace bwded {
+
+// ------------------------------------------------------------------ DB3 addresses
+
+inline constexpr uintptr_t kPreferredImageBase = 0x00400000;
+inline constexpr uintptr_t kAddrXpartygoStruct = 0x013071C8;
+inline constexpr uintptr_t kAddrXpartygoNamePtr = 0x013071CC;
+inline constexpr uintptr_t kAddrXpartygoHandler = 0x013071D0;
+inline constexpr uintptr_t kExpectXpartygoFn = 0x0048F1A0;
+
+inline constexpr uintptr_t kAddrXblivePrivateMatch = 0x05A9701C;
+inline constexpr uintptr_t kAddrPartyBase = 0x0132ECA0;        // [0x132eca0] -> SessionData*, [+0x3a] = host flag
+inline constexpr uintptr_t kAddrPartyActive = 0x01330BB8;      // == party + 0x1f18
+inline constexpr uintptr_t kAddrConnState = 0x010625F4;        // clientUIActives[0].connectionState (0=DISCONNECTED, 3=CONNECTING, 6..10=LOADING/MAPCHANGE, 11=ACTIVE)
+inline constexpr uintptr_t kAddrActiveMenu = 0x058F18F0;       // uiInfo.activeMenu (0=UIMENU_NONE, 1=UIMENU_MAIN, 2=UIMENU_INGAME, 7..9=LOBBY)
+
+inline constexpr int kConnStateDisconnected = 0;
+inline constexpr int kConnStateConnecting = 3;
+inline constexpr int kConnStateActive = 11;
+
+inline constexpr int kUiMenuNone = 0;
+inline constexpr int kUiMenuMain = 1;
+
+inline constexpr uintptr_t kFnCgScoresUp = 0x00445B10;
+inline constexpr uintptr_t kFnClIsLocalClientInGame = 0x0048EE50;
+inline constexpr uintptr_t kFnCmdAddCommand = 0x00545DF0;
+inline constexpr uintptr_t kFnCbufAddText = 0x00545680;
+inline constexpr uintptr_t kFnUiGetActiveMenu = 0x0058EF20;
+inline constexpr uintptr_t kFnUiSetActiveMenu = 0x0058EF50;
+inline constexpr uintptr_t kFnDvarFindVar = 0x005BDC40;
+inline constexpr uintptr_t kFnDvarGetBool = 0x005BDCF0;
+inline constexpr uintptr_t kFnDvarGetInt = 0x005BDD20;
+inline constexpr uintptr_t kFnDvarGetString = 0x005BDD90;
+inline constexpr uintptr_t kFnDvarGetVariantString = 0x005BDDC0;
+inline constexpr uintptr_t kFnMatchRulesGetState = 0x006B8F40;
+inline constexpr uintptr_t kFnMatchRulesLoadDSR = 0x006BB470;
+inline constexpr uintptr_t kFnMatchRulesSaveDSR = 0x006BB4F0;
+
+struct CodeSiteExpect {
+    uintptr_t addr;
+    const char* name;
+    std::array<uint8_t, 8> bytes;
+};
+
+// Exact 8-byte DB3 prologues of the call targets START GAME needs.
+// NOTE: Cmd_xpartygo (0x0048f1a0) is INTENTIONALLY excluded here because F1 measured
+// Plutonium places a live 5-byte jmp (e9 5b c9 5b 12 -> 0x12a4bb00) directly on 0x0048f1a0
+// while leaving the data pointer [0x013071d0] == 0x0048f1a0 intact.
+inline constexpr std::array<CodeSiteExpect, 10> kS1CodeSites = {{
+    {kFnCmdAddCommand,        "Cmd_AddCommand",        {0x56, 0x8b, 0x74, 0x24, 0x08, 0x56, 0xe8, 0xa5}},
+    {kFnCbufAddText,          "Cbuf_AddText",          {0x6a, 0x1f, 0xe8, 0x29, 0xfa, 0x07, 0x00, 0x8b}},
+    {kFnUiSetActiveMenu,      "UI_SetActiveMenu",      {0x51, 0x68, 0x40, 0xf6, 0x8e, 0x05, 0xe8, 0x25}},
+    {kFnDvarFindVar,          "Dvar_FindVar",          {0x68, 0xec, 0xcd, 0x9c, 0x05, 0xff, 0x15, 0x04}},
+    {kFnDvarGetBool,          "Dvar_GetBool",          {0x57, 0x8b, 0x7c, 0x24, 0x08, 0xe8, 0x46, 0xff}},
+    {kFnDvarGetInt,           "Dvar_GetInt",           {0x57, 0x8b, 0x7c, 0x24, 0x08, 0xe8, 0x16, 0xff}},
+    {kFnDvarGetString,        "Dvar_GetString",        {0x57, 0x8b, 0x7c, 0x24, 0x08, 0xe8, 0xa6, 0xfe}},
+    {kFnDvarGetVariantString, "Dvar_GetVariantString", {0x57, 0x8b, 0x7c, 0x24, 0x08, 0xe8, 0x76, 0xfe}},
+    {kFnMatchRulesGetState,   "MatchRules_GetState",   {0xa1, 0x44, 0x25, 0x06, 0x01, 0x53, 0x33, 0xdb}},
+    {kFnMatchRulesSaveDSR,    "MatchRules_SaveDSR",    {0x8b, 0x44, 0x24, 0x08, 0x83, 0xec, 0x48, 0x56}},
+}};
+
+// Only Back to lobby calls this one, so it is checked just before that call. It has not been read in a live client,
+// and a mismatch must not turn START GAME back into the stock one.
+inline constexpr std::array<CodeSiteExpect, 1> kRestoreCodeSites = {{
+    {kFnMatchRulesLoadDSR,    "MatchRules_LoadDSR",    {0x8b, 0x44, 0x24, 0x04, 0x83, 0xec, 0x44, 0x50}},
+}};
+
+// Verifies clientUIActives[0].connectionState (0x010625f4) via CL_IsLocalClientInGame (0x0048ee50):
+//   33 c0                 xor eax, eax
+//   83 3d f4 25 06 01 0b  cmp dword ptr [0x010625f4], 0xb
+// Checked separately so a mismatch never turns START GAME back into stock.
+inline constexpr std::array<CodeSiteExpect, 1> kConnStateCodeSites = {{
+    {kFnClIsLocalClientInGame, "CL_IsLocalClientInGame", {0x33, 0xc0, 0x83, 0x3d, 0xf4, 0x25, 0x06, 0x01}},
+}};
+
+// Verifies CG_ScoresUp (0x00445b10: clears cg.showScores and closes UIMENU_SCOREBOARD):
+//   56 8b 74 24 08 56 e8 45  (push esi; mov esi,[esp+8]; push esi; call CG_IsActive)
+// Checked separately right before bw_ded_nm_open so a mismatch never blocks START GAME arming.
+inline constexpr std::array<CodeSiteExpect, 1> kScoresUpCodeSites = {{
+    {kFnCgScoresUp, "CG_ScoresUp", {0x56, 0x8b, 0x74, 0x24, 0x08, 0x56, 0xe8, 0x45}},
+}};
+
+// Verifies uiInfo.activeMenu (0x058f18f0) via UI_GetActiveMenu (0x0058ef20):
+//   a1 f0 18 8f 05 c3 cc cc  (mov eax, dword ptr [0x058f18f0]; ret; int3; int3)
+// Checked separately so a mismatch never blocks START GAME arming (graceful timer fallback).
+inline constexpr std::array<CodeSiteExpect, 1> kActiveMenuCodeSites = {{
+    {kFnUiGetActiveMenu, "UI_GetActiveMenu", {0xa1, 0xf0, 0x18, 0x8f, 0x05, 0xc3, 0xcc, 0xcc}},
+}};
+
+inline constexpr const char* kArmErrorFileName = "arm_error.txt";
+
+// ------------------------------------------------------------------ LAN gate
+
+struct LaunchInfo {
+    bool lan = false;
+    bool dedicated = false;
+    bool server_rules = false;  // "+set bw_ded_rules 1": only bwded-host.exe starts a server with it
+    std::string evidence;
+};
+
+inline LaunchInfo parse_launch_cmdline(const char* cmdline) {
+    LaunchInfo out;
+    if (!cmdline) return out;
+    std::vector<std::string> words;
+    std::string cur;
+    for (const char* p = cmdline;; ++p) {
+        const char c = *p;
+        if (c == ' ' || c == '\t' || c == '\0') {
+            if (!cur.empty()) words.push_back(cur);
+            cur.clear();
+            if (c == '\0') break;
+        } else if (c != '"') {
+            cur.push_back(c);
+        }
+    }
+    for (size_t i = 0; i < words.size(); ++i) {
+        const std::string& w = words[i];
+        if (w == "-lan") {
+            out.lan = true;
+            out.evidence += "[-lan]";
+        } else if (w == "-dedicated" || w == "+map" || w == "+devmap" || w == "+start_map_rotate") {
+            out.dedicated = true;
+            out.evidence += "[" + w + "]";
+        } else if (w == "+set" && i + 2 < words.size() && words[i + 1] == "dedicated") {
+            const std::string& v = words[i + 2];
+            const bool digits = !v.empty() && v.find_first_not_of("0123456789") == std::string::npos;
+            if (digits && v.find_first_not_of('0') != std::string::npos) {
+                out.dedicated = true;
+                out.evidence += "[+set dedicated " + v + "]";
+            }
+        } else if (w == "+set" && i + 2 < words.size() && words[i + 1] == "bw_ded_rules" && words[i + 2] == "1") {
+            out.server_rules = true;
+        }
+    }
+    return out;
+}
+
+inline bool should_arm_shim(const LaunchInfo& li) {
+    return li.lan && !li.dedicated;
+}
+
+// The LAN match's own server: its levels' rules follow their mode (bwded_rules.hpp). No client and no other server.
+inline bool should_arm_server_rules(const LaunchInfo& li) {
+    return li.lan && li.dedicated && li.server_rules;
+}
+
+// ------------------------------------------------------------------ engine site verification
+
+using MemReadFn = std::function<bool(uintptr_t addr, void* buf, size_t len)>;
+
+struct SiteCheckResult {
+    bool ok = false;
+    std::string reason;
+};
+
+enum class SlotState {
+    kMatch,       // [0x013071d0] == 0x0048f1a0 and name == "xpartygo"
+    kPending,     // [0x013071d0] == 0 (Com_Init has not registered commands yet)
+    kMismatch,    // unexpected pointer, bad name, or unreadable memory
+};
+
+struct SlotCheckResult {
+    SlotState state = SlotState::kMismatch;
+    std::string reason;
+};
+
+template <size_t N>
+inline SiteCheckResult verify_sites(const std::array<CodeSiteExpect, N>& sites, uintptr_t image_base,
+                                    const MemReadFn& read_mem) {
+    SiteCheckResult res;
+    if (image_base != kPreferredImageBase) {
+        res.reason = "unexpected image base (expected 0x00400000)";
+        return res;
+    }
+    for (const auto& site : sites) {
+        std::array<uint8_t, 8> got = {};
+        if (!read_mem(site.addr, got.data(), got.size())) {
+            res.reason = std::string("unreadable code site: ") + site.name;
+            return res;
+        }
+        if (got != site.bytes) {
+            char buf[128];
+            std::snprintf(buf, sizeof(buf), "%s@0x%08x bytes mismatch (got %02x %02x %02x %02x)",
+                          site.name, static_cast<unsigned>(site.addr),
+                          got[0], got[1], got[2], got[3]);
+            res.reason = buf;
+            return res;
+        }
+    }
+    res.ok = true;
+    res.reason = "all " + std::to_string(N) + " call targets matched DB3";
+    return res;
+}
+
+inline SiteCheckResult verify_code_sites(uintptr_t image_base, const MemReadFn& read_mem) {
+    return verify_sites(kS1CodeSites, image_base, read_mem);
+}
+
+inline std::string format_arm_error_msg(const std::string& reason) {
+    const std::string clean = sanitize_cfg_value(reason);
+    if (clean.empty()) return "Plutonium updated - Bot Server paused for safety";
+    return "Plutonium updated - Bot Server paused for safety (" + clean + ")";
+}
+
+// Positive-proof dvar queued ONLY after all 9 sites verified and xpartygo slot installed.
+// On arm failure, bwded.dll calls ZERO engine functions; Lua checks bw_ded_armed == "1".
+inline std::string format_armed_proof_cmd() {
+    return "set bw_ded_armed \"1\"\n";
+}
+
+inline SlotCheckResult check_xpartygo_slot(const MemReadFn& read_mem) {
+    SlotCheckResult res;
+    uint32_t name_ptr = 0;
+    uint32_t handler_ptr = 0;
+    if (!read_mem(kAddrXpartygoNamePtr, &name_ptr, sizeof(name_ptr)) ||
+        !read_mem(kAddrXpartygoHandler, &handler_ptr, sizeof(handler_ptr))) {
+        res.reason = "could not read xpartygo struct at 0x013071c8";
+        return res;
+    }
+    if (handler_ptr == 0 && name_ptr == 0) {
+        res.state = SlotState::kPending;
+        res.reason = "xpartygo slot not yet registered (0x00000000)";
+        return res;
+    }
+    char cname[16] = {};
+    if (name_ptr < 0x10000 || !read_mem(name_ptr, cname, 9) || std::strncmp(cname, "xpartygo", 9) != 0) {
+        res.reason = "xpartygo struct name mismatch at 0x013071cc";
+        return res;
+    }
+    if (handler_ptr != kExpectXpartygoFn) {
+        char buf[96];
+        std::snprintf(buf, sizeof(buf), "xpartygo slot 0x013071d0 holds 0x%08x (want 0x%08x)",
+                      handler_ptr, static_cast<unsigned>(kExpectXpartygoFn));
+        res.reason = buf;
+        return res;
+    }
+    res.state = SlotState::kMatch;
+    res.reason = "xpartygo slot 0x013071d0 == 0x0048f1a0";
+    return res;
+}
+
+inline SiteCheckResult verify_engine_sites(uintptr_t image_base, const MemReadFn& read_mem) {
+    SiteCheckResult code = verify_code_sites(image_base, read_mem);
+    if (!code.ok) return code;
+    SlotCheckResult slot = check_xpartygo_slot(read_mem);
+    if (slot.state != SlotState::kMatch) {
+        SiteCheckResult fail;
+        fail.ok = false;
+        fail.reason = slot.reason;
+        return fail;
+    }
+    SiteCheckResult ok;
+    ok.ok = true;
+    ok.reason = "all S1 sites verified";
+    return ok;
+}
+
+// ------------------------------------------------------------------ divert decision table
+
+struct DivertInputs {
+    bool armed = false;
+    bool lan = false;
+    bool dedicated = false;
+    bool session_active = false;
+    bool cl_ingame = false;
+    bool xblive_privatematch = false;
+    bool party_host_flag = false;
+    bool ded_enabled = true;        // S3 (D1a): bw_ded_enable defaults to ON when unset/empty
+    bool bypass_once = false;       // S3: 1-shot stock fallback from bw_ded_status popup
+    bool mod_installed = false;
+    bool host_exe_present = false;
+    bool manifest_present = false;
+    bool botnav_bin_present = false;
+    bool queue_locked = false;
+    bool botplay_marker_present = false;
+    std::string fs_game;
+    std::string map_name;
+    std::string gametype;
+};
+
+struct DivertDecision {
+    bool divert = false;
+    bool fallthrough_stock = false;
+    bool already_active = false;  // session already running: re-open popup with live status
+    std::string status_error;     // non-empty when divert failed precheck -> open popup showing error
+    std::string log_reason;
+};
+
+// Default-ON helper for bw_ded_enable (D1a: empty/unset -> true; "0"/"false"/"off"/"no" -> false).
+inline bool parse_dvar_default_on(const char* raw) {
+    if (!raw || raw[0] == '\0') return true;
+    std::string s(raw);
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    return true;
+}
+
+inline DivertDecision evaluate_divert(const DivertInputs& in) {
+    DivertDecision d;
+    if (!in.armed || !in.lan || in.dedicated) {
+        d.fallthrough_stock = true;
+        d.log_reason = "not armed / not LAN client";
+        return d;
+    }
+    if (in.bypass_once) {
+        d.fallthrough_stock = true;
+        d.log_reason = "bw_ded_bypass_once=1 (stock fallback)";
+        return d;
+    }
+    if (!in.ded_enabled) {
+        d.fallthrough_stock = true;
+        d.log_reason = "bw_ded_enable=0 (toggle off)";
+        return d;
+    }
+    // Outside a Private Match lobby or not party host -> fall through untouched to stock 0x0048f1a0.
+    if (!in.xblive_privatematch || !in.party_host_flag) {
+        d.fallthrough_stock = true;
+        d.log_reason = "not private match host";
+        return d;
+    }
+    // Re-entrancy / in-match guard (S0 second review: host_flag & xblive_privatematch stay 1 in-match)
+    if (in.cl_ingame) {
+        d.fallthrough_stock = true;
+        d.log_reason = "cl_ingame=1";
+        return d;
+    }
+    if (in.session_active) {
+        d.already_active = true;
+        d.log_reason = "session already active";
+        return d;
+    }
+    if (!is_safe_fs_game(in.fs_game)) {
+        d.status_error = "Invalid or unsafe mod folder (fs_game).";
+        d.log_reason = "unsafe fs_game";
+        return d;
+    }
+    if (!is_safe_map_name(in.map_name) || !is_safe_gametype(in.gametype)) {
+        d.status_error = "Invalid map or gametype selected in lobby.";
+        d.log_reason = "invalid map/gametype";
+        return d;
+    }
+    if (!in.mod_installed) {
+        d.status_error = "Bot Warfare mod pack (z_svr_bots.iwd) is missing.";
+        d.log_reason = "z_svr_bots.iwd missing";
+        return d;
+    }
+    if (!in.host_exe_present) {
+        d.status_error = "Missing session host: plugins/bwded/bwded-host.exe.";
+        d.log_reason = "bwded-host.exe missing";
+        return d;
+    }
+    if (!in.manifest_present) {
+        d.status_error = "Missing manifest: plugins/bwded/manifest.json.";
+        d.log_reason = "manifest.json missing";
+        return d;
+    }
+    if (!in.botnav_bin_present) {
+        d.status_error = "Missing botnav plugin: plugins/bwded/botnav.dll.bin.";
+        d.log_reason = "botnav.dll.bin missing";
+        return d;
+    }
+    if (in.queue_locked) {
+        d.status_error = "Headless test queue is active on this machine.";
+        d.log_reason = "queue.lock present";
+        return d;
+    }
+    if (in.botplay_marker_present) {
+        d.status_error = "A Bot-Play launcher session is already active.";
+        d.log_reason = "botplay marker present";
+        return d;
+    }
+    d.divert = true;
+    d.log_reason = "bw_ded_enable=1 (diverting to bwded-host)";
+    return d;
+}
+
+// ------------------------------------------------------------------ stock fallthrough & dvar truthy
+
+struct StockFallthroughCheck {
+    bool allow = false;
+    std::string error;
+};
+
+// Fail-closed guard: never fall through to stock listen match while botplay_adapter.gsc is staged.
+inline StockFallthroughCheck check_stock_fallthrough(bool adapter_still_exists) {
+    StockFallthroughCheck c;
+    if (adapter_still_exists) {
+        c.allow = false;
+        c.error = "botplay_adapter.gsc is still staged; refusing stock start (I17)";
+        return c;
+    }
+    c.allow = true;
+    return c;
+}
+
+inline bool parse_dvar_truthy(const char* raw) {
+    if (!raw || raw[0] == '\0') return false;
+    std::string s(raw);
+    for (char& ch : s) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+    if (s == "0" || s == "false" || s == "off" || s == "no") return false;
+    if (s == "1" || s == "true" || s == "on" || s == "yes") return true;
+    try {
+        return std::stoi(s) != 0;
+    } catch (...) {
+        return false;
+    }
+}
+
+// Machine-local host.ini playtest_feedback=1 support:
+// - On shim arm, if host.ini enables playtest_feedback and bw_ded_playtest is unset/empty,
+//   publish non-archived `set bw_ded_playtest "1"` so the Lobby UI shows ON by default.
+// - On session start, host.ini playtest_feedback=1 forces playtest_feedback=true.
+inline std::string format_playtest_default_cmd(bool host_ini_playtest, const char* current_dvar) {
+    if (!host_ini_playtest) return {};
+    if (current_dvar && current_dvar[0] != '\0') return {};
+    return "set bw_ded_playtest \"1\"\n";
+}
+
+inline bool resolve_playtest_feedback_flag(const char* dvar_raw, bool host_ini_playtest) {
+    return host_ini_playtest || parse_dvar_truthy(dvar_raw);
+}
+
+// ------------------------------------------------------------------ status.json parser
+
+struct HostStatus {
+    std::string state;
+    std::string progress;
+    std::string error;
+    std::string nonce;
+    int port = 0;
+    uint32_t server_pid = 0;
+};
+
+inline bool parse_host_status(const std::string& json_text, HostStatus* out) {
+    JsonVal j;
+    if (!json_parse(json_text, &j) || j.type != JsonVal::kObj) return false;
+    HostStatus s;
+    s.state = j.str_or("state", "");
+    s.progress = j.str_or("progress", "");
+    s.error = j.str_or("error", "");
+    s.nonce = j.str_or("nonce", "");
+    s.port = static_cast<int>(j.int_or("port", 0));
+    s.server_pid = static_cast<uint32_t>(j.int_or("server_pid", 0));
+    *out = std::move(s);
+    return !out->state.empty();
+}
+
+inline bool status_matches_nonce(const HostStatus& s, const std::string& expected_nonce) {
+    if (expected_nonce.empty()) return true;
+    return s.nonce == expected_nonce;
+}
+
+inline std::string format_popup_status(const HostStatus& s) {
+    if (s.state == "failed") {
+        const std::string msg = s.error.empty() ? s.progress : s.error;
+        return "FAILED: " + sanitize_cfg_value(msg);
+    }
+    if (!s.progress.empty()) return sanitize_cfg_value(s.progress);
+    return sanitize_cfg_value(s.state);
+}
+
+// ------------------------------------------------------------------ S4 client round-trip & lobby restore
+
+struct ReturnSnapshot {
+    std::string map_name;
+    std::string gametype;
+    std::string recipe_name;
+    std::map<std::string, std::string> bot_dvars;
+    bool valid = false;
+};
+
+// Positive 31-bit integer nonce so the poll thread can read bw_ded_back safely via Dvar_GetInt (0x5bdd20).
+inline int make_session_nonce_int(uint32_t tick, uint32_t pid) {
+    const uint32_t mixed = (tick ^ (pid * 2654435761U)) & 0x7FFFFFFFU;
+    return 100000 + static_cast<int>(mixed % 1999900000U);
+}
+
+inline bool check_back_to_lobby_signal(int bw_ded_back_val, int expected_nonce) {
+    return expected_nonce > 0 && bw_ded_back_val == expected_nonce;
+}
+
+// Main-thread command sequence to reopen the Private Match lobby after disconnect (F4 / I14).
+inline std::string build_return_lobby_cmds() {
+    return "ui_opensummary 0; systemlink 0; splitscreen 0; onlinegame 1; xblive_privatematch 1; "
+           "xstartprivateparty; xstartprivatematch; openmenu menu_xboxlive_privatelobby\n";
+}
+
+// Post-onOpen restore commands for snapshotted map, mode, and managed bots_* dvars (I15).
+inline std::string build_restore_dvars_cmds(const ReturnSnapshot& snap) {
+    if (!snap.valid) return {};
+    std::ostringstream ss;
+    if (is_safe_map_name(snap.map_name)) {
+        ss << "set ui_mapname \"" << snap.map_name << "\"\n";
+    }
+    if (is_safe_gametype(snap.gametype)) {
+        ss << "set ui_gametype \"" << snap.gametype << "\"\n";
+        ss << "set g_gametype \"" << snap.gametype << "\"\n";
+    }
+    for (const auto& [k, v] : snap.bot_dvars) {
+        if (!is_safe_dvar_name(k)) continue;
+        ss << "set " << k << " \"" << sanitize_cfg_value(v) << "\"\n";
+    }
+    return ss.str();
+}
+
+// Tracks client connectionState (0x010625f4) + cl_ingame + uiInfo.activeMenu (0x058f18f0)
+// across a dedicated session so Pause -> Leave Game (disconnect) tears down the server and
+// restores the lobby cleanly, while ExitLevel -> InitGame map transitions (including custom
+// usermap reloads where CL_Disconnect/reconnect briefly drops connectionState to 0 while
+// activeMenu == 0 or right after bw_nm_open > 0) NEVER kill the server mid-map-load.
+inline constexpr uint64_t kLeaveGraceNormalMs = 2500;     // 2.5 s consecutive (0, 0) at main/lobby menu
+inline constexpr uint64_t kLeaveGraceLoadingUiMs = 15000; // 15 s while activeMenu == UIMENU_NONE (CL_Disconnect / DB_LoadXAssets / map_rotate)
+inline constexpr uint64_t kLeaveGraceNextMatchMs = 25000; // 25 s after bw_nm_open > 0 without bw_ded_back (Play Again / Play Selected)
+
+struct SessionConnTracker {
+    bool connect_queued = false;
+    bool saw_connecting = false;         // observed conn_state >= 3 or cl_ingame == true
+    bool saw_ingame = false;             // observed cl_ingame == true or conn_state == 11
+    bool nextmatch_armed = false;        // observed bw_nm_open > 0 while in-game (without bw_ded_back)
+    bool nextmatch_saw_drop = false;     // observed !cl_ingame after nextmatch_armed (map reload in progress)
+    int disconnected_ticks = 0;          // consecutive polls at conn_state == 0 && !cl_ingame after saw_connecting
+    bool has_disconnected_since = false; // explicit flag so now_ms == 0 in unit tests works identically
+    uint64_t disconnected_since_ms = 0;  // steady_clock ms when current continuous (0, 0) streak began
+    uint64_t active_grace_ms = kLeaveGraceNormalMs;
+};
+
+inline bool update_session_conn_tracker(SessionConnTracker* t, bool conn_state_valid,
+                                        int conn_state, bool cl_ingame,
+                                        uint64_t now_ms,
+                                        bool active_menu_valid = false,
+                                        int active_menu = kUiMenuMain,
+                                        bool nm_open_active = false,
+                                        uint64_t normal_grace_ms = kLeaveGraceNormalMs,
+                                        uint64_t loading_ui_grace_ms = kLeaveGraceLoadingUiMs,
+                                        uint64_t nextmatch_grace_ms = kLeaveGraceNextMatchMs,
+                                        int min_disconnected_ticks = 2) {
+    if (!t || !t->connect_queued) return false;
+    const bool active_in_game = cl_ingame || (conn_state_valid && conn_state == kConnStateActive);
+    if (active_in_game) {
+        if (nm_open_active) {
+            t->nextmatch_armed = true;
+            t->nextmatch_saw_drop = false;
+        } else if (t->nextmatch_armed && t->nextmatch_saw_drop) {
+            // New map finished loading after a Next Match transition: reset cleanly for the new match.
+            t->nextmatch_armed = false;
+            t->nextmatch_saw_drop = false;
+        }
+    } else if (t->nextmatch_armed) {
+        t->nextmatch_saw_drop = true;
+    }
+
+    if (cl_ingame || (conn_state_valid && conn_state >= kConnStateConnecting)) {
+        t->saw_connecting = true;
+        if (active_in_game) {
+            t->saw_ingame = true;
+        }
+        t->disconnected_ticks = 0;
+        t->has_disconnected_since = false;
+        t->disconnected_since_ms = 0;
+        return false;
+    }
+    // Without a verified connectionState read, never guess disconnect from !cl_ingame alone
+    // because Next match / map_rotate drops cl_ingame while connectionState stays 3..10.
+    if (!conn_state_valid) {
+        t->disconnected_ticks = 0;
+        t->has_disconnected_since = false;
+        t->disconnected_since_ms = 0;
+        return false;
+    }
+    if (conn_state == kConnStateDisconnected && !cl_ingame && t->saw_connecting) {
+        if (!t->has_disconnected_since) {
+            t->has_disconnected_since = true;
+            t->disconnected_since_ms = now_ms;
+        }
+        ++t->disconnected_ticks;
+        uint64_t grace_ms = normal_grace_ms;
+        if (active_menu_valid && active_menu == kUiMenuNone && loading_ui_grace_ms > grace_ms) {
+            grace_ms = loading_ui_grace_ms;
+        }
+        if (t->nextmatch_armed && nextmatch_grace_ms > grace_ms) {
+            grace_ms = nextmatch_grace_ms;
+        }
+        t->active_grace_ms = grace_ms;
+        const uint64_t elapsed_ms = (now_ms >= t->disconnected_since_ms)
+                                        ? (now_ms - t->disconnected_since_ms)
+                                        : 0;
+        return t->disconnected_ticks >= std::max(1, min_disconnected_ticks) &&
+               elapsed_ms >= grace_ms;
+    }
+    t->disconnected_ticks = 0;
+    t->has_disconnected_since = false;
+    t->disconnected_since_ms = 0;
+    return false;
+}
+
+// Decides whether a START GAME click in the Private Match lobby sees a stopping or already-disconnected
+// prior session that should be drained synchronously before launching a new match, instead of
+// reopening a stale "Joining local bot server..." status popup.
+inline bool should_drain_stale_session_on_start(bool session_active, bool session_connected,
+                                                bool session_stopping, bool cl_ingame,
+                                                bool conn_state_valid, int conn_state) {
+    if (!session_active || cl_ingame) return false;
+    if (session_stopping) return true;
+    if (session_connected && (!conn_state_valid || conn_state == kConnStateDisconnected)) {
+        return true;
+    }
+    return false;
+}
+
+// Watches server-driven bw_nm_open integer counter while connected && cl_ingame:
+// resets *last_nm_open = 0 on disconnect, map reload (!cl_ingame), or bw_nm_open <= 0;
+// triggers once whenever nm_open_val > 0 && nm_open_val != *last_nm_open.
+inline bool should_open_nextmatch_menu(bool connected, bool cl_ingame,
+                                       int nm_open_val, int* last_nm_open) {
+    if (!last_nm_open) return false;
+    if (!connected || !cl_ingame || nm_open_val <= 0) {
+        *last_nm_open = 0;
+        return false;
+    }
+    if (nm_open_val != *last_nm_open) {
+        *last_nm_open = nm_open_val;
+        return true;
+    }
+    return false;
+}
+
+inline std::string build_nextmatch_open_cmd() {
+    return "openmenu bots_nextmatch\n";
+}
+
+// Watches server-driven bw_ig_open integer counter while connected && cur_ingame:
+// resets *last_ig_open = 0 on disconnect, map reload (!cur_ingame), or bw_ig_open <= 0;
+// triggers once whenever ig_open_val > 0 && ig_open_val != *last_ig_open.
+inline bool should_open_ingame_menu(bool connected, bool cur_ingame,
+                                    int ig_open_val, int* last_ig_open) {
+    if (!last_ig_open) return false;
+    if (!connected || !cur_ingame || ig_open_val <= 0) {
+        *last_ig_open = 0;
+        return false;
+    }
+    if (ig_open_val != *last_ig_open) {
+        *last_ig_open = ig_open_val;
+        return true;
+    }
+    return false;
+}
+
+inline std::string build_ingame_open_cmd() {
+    return "openmenu bots_ingame\n";
+}
+
+// Candidate argument order for MatchRules_LoadDSR (0x6bb470): tries admin/<name> first (where
+// MatchRules_SaveDSR 0x6bb4f0 writes storage/iw5/admin/<name>.dsr), then bare <name>.
+inline std::vector<std::string> dsr_reload_candidates(const std::string& recipe_name) {
+    if (!is_safe_recipe_name(recipe_name)) return {};
+    return {"admin/" + recipe_name, recipe_name};
+}
+
+// Fail-closed I14 guard before calling MatchRules_LoadDSR (0x6bb470 -> 0x56fb40 -> [MatchRules_GetState()+8]).
+inline bool can_reload_recipe_now(bool onlinegame, bool privatematch,
+                                  uintptr_t state_ptr, uintptr_t rules_buf) {
+    return onlinegame && privatematch && state_ptr >= 0x10000 && rules_buf >= 0x10000;
+}
+
+// ------------------------------------------------------------------ Lobby Roster Roller
+
+inline constexpr int kMaxLobbyBots = 17;
+inline constexpr int kMaxLobbyPlayers = 18;
+inline constexpr int kMaxIw5Rank = 79;
+inline constexpr int kMaxIw5Prestige = 20;
+
+struct RankBracket {
+    int rank_min = 34;      // internal IW5 rank 0..79 (Display Level = rank + 1)
+    int rank_max = 67;
+    int prestige_min = 0;   // 0..20
+    int prestige_max = 2;
+};
+
+struct LobbyBotEntry {
+    std::string name;       // <=15 chars valid IW5 name
+    std::string tier;       // canonical lowercase tier name (rookie..legend, unc, unfair, aim_only)
+    int rank = 34;          // internal IW5 rank 0..79
+    int prestige = 0;       // 0..20
+};
+
+struct LobbyRollConfig {
+    int fill = 0;
+    int fill_mode = 0;              // 0=total players, 1=fixed bots, 4=balance humans
+    int human_count = 1;            // party_partyPlayerCountNum (F2: clamped to 1..18)
+    std::string skill = "regular";
+    std::string skill_own_team = "same";
+    std::string gametype = "war";
+    int loadout_rank_mode = -3;     // -3=match difficulty, -2=random high, -1=match player, 0=random wide, >0=fixed
+    int loadout_prestige_mode = -2; // -2=bracket/auto, -1=match player, 0..20=fixed
+    int human_rank = 44;
+    int human_prestige = 0;
+    bool random_names = true;
+    int owner_name_share_pct = kDefaultOwnerNameSharePct;
+    int femboy_chance_pct = -1;     // mirrors bots_personality_femboy (0..100, -1 = default)
+    int unc_cameo_pct = 50;         // mirrors bots_skill_unc_cameo (0..100, default 50)
+    std::vector<std::string> owner_names;
+    uint64_t seed = 0;
+};
+
+inline std::string trim_ascii_lower(const std::string& raw) {
+    size_t a = 0;
+    size_t b = raw.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(raw[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(raw[b - 1]))) --b;
+    return ascii_lower(raw.substr(a, b - a));
+}
+
+// Mirrors _bot_difficulty.gsc::diff_resolve_raw + diff_stage12_spec.
+inline std::string normalize_difficulty_tier(const std::string& raw) {
+    const std::string s = trim_ascii_lower(raw);
+    if (s.empty()) return "regular";
+    if (s == "0" || s == "mixed") return "mixed";
+    if (s == "rookie" || s == "easiest") return "rookie";
+    if (s == "1" || s == "casual" || s == "easy") return "casual";
+    if (s == "2" || s == "regular" || s == "medium") return "regular";
+    if (s == "3" || s == "veteran" || s == "hard") return "veteran";
+    if (s == "elite") return "elite";
+    if (s == "legend" || s == "hardest") return "legend";
+    if (s == "unc") return "unc";
+    if (s == "4" || s == "unfair") return "unfair";
+    if (s == "aim_only" || s == "perfect aim no brain" || s == "perfect aim, no brain") return "aim_only";
+    return "regular";
+}
+
+// Exact match to _bot_identity.gsc::identity_difficulty_bracket (internal rank 0..79 = Level 1..80).
+inline RankBracket difficulty_bracket_for_tier(const std::string& tier) {
+    const std::string t = normalize_difficulty_tier(tier);
+    if (t == "rookie")   return {0, 17, 0, 0};
+    if (t == "casual")   return {18, 41, 0, 0};
+    if (t == "regular")  return {34, 67, 0, 2};
+    if (t == "veteran")  return {44, 79, 2, 6};
+    if (t == "elite")    return {54, 79, 6, 10};
+    if (t == "legend")   return {69, 79, 10, 15};
+    if (t == "unc")      return {54, 79, 9, 10};
+    if (t == "unfair" || t == "aim_only") return {79, 79, 20, 20};
+    return {34, 67, 0, 2};
+}
+
+inline bool is_team_based_gametype(const std::string& gt) {
+    const std::string g = trim_ascii_lower(gt);
+    return !(g == "dm" || g == "gun" || g == "oic" || g == "jugg");
+}
+
+// Mirrors _bot_personality.gsc::bot_is_unc_excluded (quickscoper, rambo, streamer, gremlin, femboy).
+inline bool is_unc_excluded_family(int family_idx) {
+    if (family_idx < 0 || family_idx >= kLeanFamilyCount) return false;
+    const std::string fn = kLeanFamilyNames[family_idx];
+    return fn == "quickscoper" || fn == "rambo" || fn == "streamer" ||
+           fn == "gremlin" || fn == "femboy";
+}
+
+inline bool is_unc_allowed_name(const std::string& name) {
+    return !is_unc_excluded_family(classify_name_family(name));
+}
+
+// Mirrors _bot_difficulty.gsc::diff_roll_v32 (6 human ladder tiers + rare Unc cameo capped at 2; NEVER Unfair).
+inline std::string roll_mixed_tier(std::mt19937_64& rng, int& unc_cameos, bool unc_allowed = true) {
+    const int unc_w = (unc_allowed && unc_cameos < 2) ? 4 : 0;
+    const int total = 12 + 20 + 30 + 20 + 10 + 4 + unc_w;
+    int r = static_cast<int>(rng() % static_cast<uint64_t>(total));
+    if (r < 12) return "rookie";
+    r -= 12;
+    if (r < 20) return "casual";
+    r -= 20;
+    if (r < 30) return "regular";
+    r -= 30;
+    if (r < 20) return "veteran";
+    r -= 20;
+    if (r < 10) return "elite";
+    r -= 10;
+    if (r < 4) return "legend";
+    ++unc_cameos;
+    return "unc";
+}
+
+// Cap bots at min(17, 18 - human_count) and match _bot_lobby.gsc mode 0/1/4 math.
+inline int compute_lobby_bot_count(int fill, int fill_mode, int human_count) {
+    const int humans = std::clamp(human_count, 1, kMaxLobbyPlayers);
+    const int max_bots = std::min(kMaxLobbyBots, kMaxLobbyPlayers - humans);
+    if (fill <= 0 || max_bots <= 0) return 0;
+    int target = fill;
+    if (fill_mode == 0 || fill_mode == 2 || fill_mode == 4 || fill_mode == 5) {
+        target -= humans;
+    }
+    return std::clamp(target, 0, max_bots);
+}
+
+inline std::string sanitize_lobby_token(const std::string& raw) {
+    std::string out = sanitize_cfg_value(raw);
+    out.erase(std::remove(out.begin(), out.end(), '|'), out.end());
+    return out;
+}
+
+inline std::string format_lobby_bot_dvar(const LobbyBotEntry& e) {
+    const std::string name = sanitize_lobby_token(e.name);
+    const std::string tier = sanitize_lobby_token(e.tier.empty() ? "regular" : e.tier);
+    const int rank = std::clamp(e.rank, 0, kMaxIw5Rank);
+    const int prestige = std::clamp(e.prestige, 0, kMaxIw5Prestige);
+    return name + "|" + tier + "|" + std::to_string(rank) + "|" + std::to_string(prestige);
+}
+
+inline bool parse_lobby_bot_dvar(const std::string& raw, LobbyBotEntry* out) {
+    if (!out || raw.empty()) return false;
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= raw.size()) {
+        const size_t sep = raw.find('|', start);
+        if (sep == std::string::npos) {
+            parts.push_back(raw.substr(start));
+            break;
+        }
+        parts.push_back(raw.substr(start, sep - start));
+        start = sep + 1;
+    }
+    if (parts.size() != 4) return false;
+    if (!is_valid_bot_name(parts[0]) || parts[1].empty()) return false;
+    int r = 0;
+    int p = 0;
+    try {
+        r = std::stoi(parts[2]);
+        p = std::stoi(parts[3]);
+    } catch (...) {
+        return false;
+    }
+    LobbyBotEntry e;
+    e.name = parts[0];
+    e.tier = normalize_difficulty_tier(parts[1]);
+    e.rank = std::clamp(r, 0, kMaxIw5Rank);
+    e.prestige = std::clamp(p, 0, kMaxIw5Prestige);
+    *out = std::move(e);
+    return true;
+}
+
+// Mirrors _bot_identity.gsc::identity_noise (12-sample Irwin-Hall approximation in [-6, +6]).
+inline double roll_identity_noise(std::mt19937_64& rng) {
+    std::uniform_real_distribution<double> dist(0.0, 1.0);
+    double noise = -6.0;
+    for (int i = 0; i < 12; ++i) noise += dist(rng);
+    return noise;
+}
+
+inline std::vector<LobbyBotEntry> roll_lobby_roster(const LobbyRollConfig& cfg) {
+    std::vector<LobbyBotEntry> out;
+    const int count = compute_lobby_bot_count(cfg.fill, cfg.fill_mode, cfg.human_count);
+    if (count <= 0) return out;
+
+    const uint64_t seed = (cfg.seed != 0) ? cfg.seed : make_session_seed("lobby");
+    std::mt19937_64 rng(seed);
+
+    // Build candidate name pool
+    std::vector<std::string> pool;
+    std::set<std::string> pool_seen;
+    auto push_unique = [&](const std::string& nm) {
+        if (!is_valid_bot_name(nm)) return;
+        const std::string key = ascii_lower(nm);
+        if (pool_seen.insert(key).second) pool.push_back(nm);
+    };
+
+    if (cfg.random_names) {
+        const GeneratedRoster gen = generate_session_roster(
+            kDefaultRosterSize, cfg.owner_names, cfg.owner_name_share_pct,
+            seed ^ 0xA5A55A5A12345678ULL, cfg.femboy_chance_pct);
+        for (const auto& nm : gen.names) push_unique(nm);
+    } else {
+        std::vector<std::string> shuffled_owner = cfg.owner_names;
+        std::shuffle(shuffled_owner.begin(), shuffled_owner.end(), rng);
+        for (const auto& nm : shuffled_owner) push_unique(nm);
+        if (pool.size() < static_cast<size_t>(count) + 16) {
+            const GeneratedRoster gen = generate_session_roster(
+                kDefaultRosterSize, {}, 0, seed ^ 0x5A5AA5A587654321ULL, cfg.femboy_chance_pct);
+            for (const auto& nm : gen.names) push_unique(nm);
+        }
+    }
+
+    // Resolve enemy vs own-team tier slots
+    const std::string enemy_tier = normalize_difficulty_tier(cfg.skill);
+    const std::string own_raw = trim_ascii_lower(cfg.skill_own_team);
+    const bool own_active = is_team_based_gametype(cfg.gametype) && !own_raw.empty() && own_raw != "same";
+    const std::string own_tier = own_active ? normalize_difficulty_tier(own_raw) : enemy_tier;
+
+    const int humans = std::clamp(cfg.human_count, 1, kMaxLobbyPlayers);
+    const int friendly_slots = own_active ? std::clamp((count + humans) / 2 - humans, 0, count) : 0;
+
+    std::vector<std::string> slot_spec;
+    slot_spec.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        slot_spec.push_back((i < friendly_slots) ? own_tier : enemy_tier);
+    }
+    if (own_active && friendly_slots > 0 && friendly_slots < count) {
+        std::shuffle(slot_spec.begin(), slot_spec.end(), rng);
+    }
+
+    std::set<std::string> used_names;
+    int unc_cameos = 0;
+    const int unc_pct = std::clamp(cfg.unc_cameo_pct, 0, 100);
+    const bool unc_allowed = (unc_pct > 0) && (static_cast<int>(rng() % 100ULL) < unc_pct);
+    auto take_name = [&](bool need_unc_roster) -> std::string {
+        for (const auto& nm : pool) {
+            const std::string key = ascii_lower(nm);
+            if (used_names.find(key) != used_names.end()) continue;
+            if (need_unc_roster && !is_unc_allowed_name(nm)) continue;
+            used_names.insert(key);
+            return nm;
+        }
+        if (need_unc_roster) {
+            for (int attempt = 0; attempt < 32; ++attempt) {
+                const std::string nm = namegen_detail::make_neutral_candidate(rng);
+                if (!nm.empty() && used_names.insert(ascii_lower(nm)).second) return nm;
+            }
+        }
+        for (const auto& nm : pool) {
+            if (used_names.insert(ascii_lower(nm)).second) return nm;
+        }
+        return "Bot_" + std::to_string(used_names.size() + 1);
+    };
+
+    out.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        std::string tier = slot_spec[static_cast<size_t>(i)];
+        if (tier == "mixed") {
+            tier = roll_mixed_tier(rng, unc_cameos, unc_allowed);
+        }
+        const bool is_unc = (tier == "unc");
+        LobbyBotEntry entry;
+        entry.name = take_name(is_unc);
+        entry.tier = tier;
+
+        const int pmode = cfg.loadout_prestige_mode;
+        auto pick_non_bracket_prestige = [&]() -> int {
+            if (pmode == -1) return std::clamp(cfg.human_prestige, 0, kMaxIw5Prestige);
+            if (pmode == -2) return static_cast<int>(rng() % static_cast<uint64_t>(kMaxIw5Prestige + 1));
+            return std::clamp(pmode, 0, kMaxIw5Prestige);
+        };
+
+        if (cfg.loadout_rank_mode == -3) {
+            const RankBracket br = difficulty_bracket_for_tier(tier);
+            const int rspan = std::max(0, br.rank_max - br.rank_min);
+            entry.rank = br.rank_min + (rspan > 0 ? static_cast<int>(rng() % static_cast<uint64_t>(rspan + 1)) : 0);
+            if (pmode == -2) {
+                const int pspan = std::max(0, br.prestige_max - br.prestige_min);
+                entry.prestige = br.prestige_min +
+                                 (pspan > 0 ? static_cast<int>(rng() % static_cast<uint64_t>(pspan + 1)) : 0);
+            } else {
+                entry.prestige = pick_non_bracket_prestige();
+            }
+        } else {
+            const double noise = roll_identity_noise(rng);
+            double val = 45.0 + noise * 20.0;
+            if (cfg.loadout_rank_mode == -2) {
+                val = static_cast<double>(kMaxIw5Rank) - std::fabs(noise) * 15.0;
+            } else if (cfg.loadout_rank_mode == -1) {
+                val = static_cast<double>(std::clamp(cfg.human_rank, 0, kMaxIw5Rank)) + noise * 10.0;
+            } else if (cfg.loadout_rank_mode > 0) {
+                val = static_cast<double>(cfg.loadout_rank_mode - 1) + noise * 5.0;
+            }
+            entry.rank = std::clamp(static_cast<int>(std::floor(val + 0.5)), 0, kMaxIw5Rank);
+            entry.prestige = pick_non_bracket_prestige();
+        }
+        out.push_back(std::move(entry));
+    }
+    return out;
+}
+
+// F1-verified startup-resident IW5 rank/prestige shader lookup (matches mp/rankicontable.csv).
+// Prestige 11..20 -> master_prestige_01..10 (patch_mp.ff); Prestige 1..10 -> rank_prestige1..10 (common_mp.ff);
+// Prestige 0 (ranks 0..79) -> 22 base rank_* shaders (common_mp.ff).
+inline std::string rank_shader_for_iw5(int rank, int prestige) {
+    const int p = std::clamp(prestige, 0, kMaxIw5Prestige);
+    if (p >= 11) {
+        const int idx = p - 10;
+        char buf[32];
+        std::snprintf(buf, sizeof(buf), "master_prestige_%02d", idx);
+        return buf;
+    }
+    if (p >= 1) {
+        return "rank_prestige" + std::to_string(p);
+    }
+    const int r = std::clamp(rank, 0, kMaxIw5Rank);
+    struct BaseRankRange { int lo; int hi; const char* shader; };
+    static constexpr BaseRankRange kBaseRanks[] = {
+        {0,  2,  "rank_pvt1"},
+        {3,  5,  "rank_pfc1"},
+        {6,  8,  "rank_spc1"},
+        {9,  11, "rank_cpl1"},
+        {12, 14, "rank_sgt1"},
+        {15, 18, "rank_ssgt1"},
+        {19, 22, "rank_sfc1"},
+        {23, 26, "rank_msgt1"},
+        {27, 30, "rank_1stsgt1"},
+        {31, 34, "rank_sgtmaj1"},
+        {35, 38, "rank_cmdsgtmaj1"},
+        {39, 42, "rank_2ndlt1"},
+        {43, 46, "rank_1stlt1"},
+        {47, 50, "rank_capt1"},
+        {51, 54, "rank_maj1"},
+        {55, 58, "rank_ltcol1"},
+        {59, 62, "rank_col1"},
+        {63, 66, "rank_bgen1"},
+        {67, 70, "rank_majgen1"},
+        {71, 74, "rank_ltgen1"},
+        {75, 78, "rank_gen1"},
+        {79, 79, "rank_comm1"},
+    };
+    for (const auto& row : kBaseRanks) {
+        if (r >= row.lo && r <= row.hi) return row.shader;
+    }
+    return "rank_pvt1";
+}
+
+// Atomically publishes bw_lobby_count, bw_lobby_bot1..17, pre-split companion dvars
+// (bw_lobby_bot_name_*, bw_lobby_bot_level_*, bw_lobby_bot_shader_* for stdlib-free Lua),
+// and bw_lobby_gen LAST as the atomic commit marker.
+inline std::string build_lobby_roster_dvars_cmd(const std::vector<LobbyBotEntry>& roster, uint32_t gen) {
+    const size_t n = std::min(roster.size(), static_cast<size_t>(kMaxLobbyBots));
+    std::ostringstream ss;
+    ss << "set bw_lobby_count \"" << n << "\"\n";
+    for (size_t i = 0; i < static_cast<size_t>(kMaxLobbyBots); ++i) {
+        const size_t slot = i + 1;
+        if (i < n) {
+            const int r = std::clamp(roster[i].rank, 0, kMaxIw5Rank);
+            const int p = std::clamp(roster[i].prestige, 0, kMaxIw5Prestige);
+            const std::string clean_name = sanitize_lobby_token(roster[i].name);
+            ss << "set bw_lobby_bot" << slot << " \"" << format_lobby_bot_dvar(roster[i]) << "\"\n";
+            ss << "set bw_lobby_bot_name_" << slot << " \"" << clean_name << "\"\n";
+            ss << "set bw_lobby_bot_level_" << slot << " \"" << (r + 1) << "\"\n";
+            ss << "set bw_lobby_bot_shader_" << slot << " \"" << rank_shader_for_iw5(r, p) << "\"\n";
+        } else {
+            ss << "set bw_lobby_bot" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_name_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_level_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_shader_" << slot << " \"\"\n";
+        }
+    }
+    ss << "set bw_lobby_gen \"" << gen << "\"\n";
+    return ss.str();
+}
+
+inline std::string format_lobby_roster_dvar_cmd(const std::vector<LobbyBotEntry>& roster, uint32_t gen) {
+    return build_lobby_roster_dvars_cmd(roster, gen);
+}
+
+inline bool should_trigger_lobby_poll(bool armed, bool cl_ingame, int req, int last_req) {
+    return armed && !cl_ingame && req > 0 && req != last_req;
+}
+
+// Parses Lua's 11-field (back-compat 10-field) bw_lobby_roll_spec string:
+// "fill|fill_mode|skill|skill_own_team|loadout_rank|loadout_prestige|gametype|random_names|owner_pct|humans|unc_cameo_pct"
+// Avoids calling Dvar_GetVariantString (which calls va()/Sys_GetValue TLS) from a worker thread.
+inline bool parse_lobby_roll_spec(const std::string& spec, LobbyRollConfig* out) {
+    if (!out) return false;
+    LobbyRollConfig cfg;
+    if (spec.empty()) {
+        *out = std::move(cfg);
+        return false;
+    }
+    std::vector<std::string> parts;
+    size_t start = 0;
+    while (start <= spec.size()) {
+        const size_t sep = spec.find('|', start);
+        if (sep == std::string::npos) {
+            parts.push_back(spec.substr(start));
+            break;
+        }
+        parts.push_back(spec.substr(start, sep - start));
+        start = sep + 1;
+    }
+    auto parse_i = [](const std::string& s, int def_val) -> int {
+        if (s.empty()) return def_val;
+        try {
+            return std::stoi(s);
+        } catch (...) {
+            return def_val;
+        }
+    };
+    if (parts.size() > 0) cfg.fill = parse_i(parts[0], 0);
+    if (parts.size() > 1) cfg.fill_mode = parse_i(parts[1], 0);
+    if (parts.size() > 2 && !parts[2].empty()) cfg.skill = parts[2];
+    if (parts.size() > 3 && !parts[3].empty()) cfg.skill_own_team = parts[3];
+    if (parts.size() > 4) cfg.loadout_rank_mode = parse_i(parts[4], -3);
+    if (parts.size() > 5) cfg.loadout_prestige_mode = parse_i(parts[5], -2);
+    if (parts.size() > 6 && !parts[6].empty()) cfg.gametype = parts[6];
+    if (parts.size() > 7) cfg.random_names = parse_dvar_default_on(parts[7].c_str());
+    if (parts.size() > 8) cfg.owner_name_share_pct = std::clamp(parse_i(parts[8], kDefaultOwnerNameSharePct), 0, 100);
+    if (parts.size() > 9) cfg.human_count = std::clamp(parse_i(parts[9], 1), 1, kMaxLobbyPlayers);
+    if (parts.size() > 10) cfg.unc_cameo_pct = std::clamp(parse_i(parts[10], 50), 0, 100);
+    *out = std::move(cfg);
+    return parts.size() >= 10;
+}
+
+// ------------------------------------------------------------------ Custom usermaps
+
+struct LaunchMapResolution {
+    std::string map_name;
+    bool cleared_stale_custom = false;
+};
+
+// When bw_custom_map is non-empty, launch on bw_custom_map instead of ui_mapname
+// without ever writing seta ui_mapname. If bw_custom_map_stock was recorded when the
+// player picked bw_custom_map and ui_mapname has since changed (player picked a new
+// stock map in Game Setup without reopening BOT WARFARE), treat bw_custom_map as stale
+// and launch current ui_mapname instead.
+inline LaunchMapResolution resolve_launch_map_checked(const std::string& ui_mapname,
+                                                      const std::string& bw_custom_map,
+                                                      const std::string& bw_custom_map_stock) {
+    auto trim = [](const std::string& s) -> std::string {
+        size_t a = 0;
+        size_t b = s.size();
+        while (a < b && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+        while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+        return s.substr(a, b - a);
+    };
+    const std::string ui = trim(ui_mapname);
+    const std::string custom = trim(bw_custom_map);
+    const std::string stock_ref = trim(bw_custom_map_stock);
+    LaunchMapResolution out;
+    if (!custom.empty() && !stock_ref.empty() && ascii_lower(ui) != ascii_lower(stock_ref)) {
+        out.map_name = ui;
+        out.cleared_stale_custom = true;
+        return out;
+    }
+    out.map_name = custom.empty() ? ui : custom;
+    return out;
+}
+
+inline std::string resolve_launch_map(const std::string& ui_mapname, const std::string& bw_custom_map) {
+    return resolve_launch_map_checked(ui_mapname, bw_custom_map, "").map_name;
+}
+
+// IW5 dedicated servers load usermaps via "+map <mapname>", NOT "+set fs_game usermaps/...".
+// If the client's fs_game holds a usermaps/ path, normalize it to "" (base game); preserve
+// real "mods/<slug>" folders and pass invalid/traversal strings through verbatim so
+// is_safe_fs_game() refuses fail-closed.
+inline std::string normalize_launch_fs_game(const std::string& raw_fs_game) {
+    size_t a = 0;
+    size_t b = raw_fs_game.size();
+    while (a < b && std::isspace(static_cast<unsigned char>(raw_fs_game[a]))) ++a;
+    while (b > a && std::isspace(static_cast<unsigned char>(raw_fs_game[b - 1]))) --b;
+    const std::string trimmed = raw_fs_game.substr(a, b - a);
+    const std::string low = ascii_lower(trimmed);
+    if (low.rfind("usermaps/", 0) == 0 || low.rfind("usermaps\\", 0) == 0) {
+        return {};
+    }
+    return trimmed;
+}
+
+inline constexpr size_t kMaxUsermapsSlots = 64;
+
+// Non-archived client-only dvar command publishing installed usermaps/mp_* names:
+// keeps CSV bw_usermaps for diagnostics/back-compat, plus pre-split bw_usermap_1..N and
+// bw_usermap_label_1..N (falling back to raw map ID on label collision) for stdlib-free Lua,
+// with sentinel + stale slot clears through max(N+1, prev_count).
+inline std::string format_usermaps_dvar_cmd(const std::vector<std::string>& maps, size_t prev_count = 0) {
+    std::vector<std::string> clean_maps;
+    clean_maps.reserve(std::min(maps.size(), kMaxUsermapsSlots));
+    for (const auto& m : maps) {
+        if (clean_maps.size() >= kMaxUsermapsSlots) break;
+        if (is_safe_map_name(m)) clean_maps.push_back(m);
+    }
+
+    std::vector<std::string> labels;
+    labels.reserve(clean_maps.size());
+    std::map<std::string, int> label_counts;
+    for (const auto& m : clean_maps) {
+        const std::string lbl = format_custom_map_label(m);
+        labels.push_back(lbl);
+        ++label_counts[ascii_lower(lbl)];
+    }
+
+    std::ostringstream ss;
+    ss << "set bw_usermaps \"" << sanitize_cfg_value(join_usermaps_csv(clean_maps)) << "\"\n";
+    for (size_t i = 0; i < clean_maps.size(); ++i) {
+        const size_t slot = i + 1;
+        const std::string& lbl = (label_counts[ascii_lower(labels[i])] > 1) ? clean_maps[i] : labels[i];
+        ss << "set bw_usermap_" << slot << " \"" << sanitize_cfg_value(clean_maps[i]) << "\"\n";
+        ss << "set bw_usermap_label_" << slot << " \"" << sanitize_cfg_value(lbl) << "\"\n";
+    }
+    const size_t clear_end = std::max(clean_maps.size() + 1, std::min(prev_count, kMaxUsermapsSlots));
+    for (size_t slot = clean_maps.size() + 1; slot <= clear_end; ++slot) {
+        ss << "set bw_usermap_" << slot << " \"\"\n";
+        ss << "set bw_usermap_label_" << slot << " \"\"\n";
+    }
+    return ss.str();
+}
+
+// Extract ordered lowercased built-in map IDs from a nextmatch.json dvar table (bots_nm_n + bots_nm_m0..N-1).
+inline std::vector<std::string> extract_nextmatch_map_ids(const std::map<std::string, std::string>& table) {
+    std::vector<std::string> out;
+    const auto nit = table.find("bots_nm_n");
+    if (nit == table.end()) return out;
+    int n = 0;
+    try {
+        n = std::max(0, std::stoi(nit->second));
+    } catch (...) {
+        return out;
+    }
+    std::set<std::string> seen;
+    out.reserve(static_cast<size_t>(n));
+    for (int i = 0; i < n; ++i) {
+        const auto mit = table.find("bots_nm_m" + std::to_string(i));
+        if (mit == table.end()) continue;
+        const std::string id = ascii_lower(mit->second.substr(0, mit->second.find(' ')));
+        if (is_safe_map_name(id) && seen.insert(id).second) {
+            out.push_back(id);
+        }
+    }
+    return out;
+}
+
+// Non-archived client-only dvar command telling bots_nextmatch.lua which built-in maps lack .ff files on disk.
+// Exact parity with bwded_host_core.hpp session_page_dvars():
+//   - Activates filtering (bw_stock_map_filter="1") ONLY when >=1 built-in map is found in installed_ffs;
+//     marks only missing built-in maps via bw_nm_miss_<id>="1" (0 extra dvars when all DLCs are installed!).
+//   - Safe fallback: if stock_map_ids or installed_ffs is empty or matches 0 built-in maps, emits
+//     bw_stock_map_filter="0" so unusual installs never end up with 0 maps.
+//   - Clears any previously-missing map that is now installed (or on fallback) with "0".
+inline std::string format_stock_maps_filter_dvar_cmd(const std::vector<std::string>& stock_map_ids,
+                                                     const std::set<std::string>& installed_ffs,
+                                                     const std::set<std::string>& prev_missing = {},
+                                                     bool* filter_active_out = nullptr,
+                                                     std::set<std::string>* new_missing_out = nullptr) {
+    std::vector<std::string> clean_stock;
+    std::set<std::string> seen;
+    clean_stock.reserve(stock_map_ids.size());
+    for (const auto& raw : stock_map_ids) {
+        const std::string id = ascii_lower(raw);
+        if (is_safe_map_name(id) && seen.insert(id).second) {
+            clean_stock.push_back(id);
+        }
+    }
+
+    size_t kept_count = 0;
+    std::set<std::string> missing;
+    if (!clean_stock.empty() && !installed_ffs.empty()) {
+        for (const auto& id : clean_stock) {
+            if (installed_ffs.count(id) > 0) {
+                ++kept_count;
+            } else {
+                missing.insert(id);
+            }
+        }
+    }
+
+    const bool active = (kept_count > 0);
+    if (!active) {
+        missing.clear();
+    }
+
+    std::ostringstream ss;
+    ss << "set bw_stock_map_filter \"" << (active ? "1" : "0") << "\"\n";
+    for (const auto& id : missing) {
+        ss << "set bw_nm_miss_" << id << " \"1\"\n";
+    }
+    for (const auto& old_id : prev_missing) {
+        if (is_safe_map_name(old_id) && missing.count(old_id) == 0) {
+            ss << "set bw_nm_miss_" << old_id << " \"0\"\n";
+        }
+    }
+    if (filter_active_out) *filter_active_out = active;
+    if (new_missing_out) *new_missing_out = std::move(missing);
+    return ss.str();
+}
+
+}  // namespace bwded

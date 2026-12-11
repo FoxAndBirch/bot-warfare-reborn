@@ -1,0 +1,96 @@
+// ============================================================================
+// Bot Warfare Reborn (BWR) - Example Dedicated Server Configuration (IW5)
+// Full host manual: see DEDICATED-SERVER.md
+// ============================================================================
+//
+// Usage:
+//   1. Copy this file to your Plutonium IW5 server folder as server.cfg
+//      (for example: storage/iw5/server.cfg).
+//   2. Ensure the server-only plugin files and marker files from
+//      DedicatedServer.zip are present in your server folder:
+//        - plugins/botnav.dll
+//        - plugins/botnav.dedicated        (arms botnav on dedicated servers)
+//        - plugins/botnav/<map>.*          (59-map nav data + botchat.default.txt)
+//        - plugins/bottickfix.dll
+//        - plugins/bottickfix.dedicated    (arms 3 ms bot tick rate)
+//        - storage/iw5/z_svr_bots.iwd
+//        - storage/iw5/bots.txt
+//        - storage/iw5/scripts/mp/botplay_adapter.gsc
+//      Both DLLs hard-refuse game clients and run on dedicated servers only.
+//   3. Launch Plutonium IW5 dedicated server (+set dedicated 1 for LAN or
+//      +set dedicated 2 for Internet):
+//
+//      Internet server example:
+//        plutonium-bootstrapper-win32.exe iw5mp "<MW3_GAME_DIR>" ^
+//          +set dedicated 2 +set net_port 27016 +set sv_config "server.cfg" +start_map_rotate
+//
+//      LAN server example:
+//        plutonium-bootstrapper-win32.exe iw5mp "<MW3_GAME_DIR>" -lan -no-upnp ^
+//          +set dedicated 1 +set net_port 27016 +set sv_config "server.cfg" +start_map_rotate
+//
+//      Optional CoD Weapon Lab mod folder:
+//        Add: +set fs_game "mods/<your_mod>"
+//        Place your exported botcal.dat at mods/<your_mod>/botcal.dat so
+//        bots automatically adapt to custom weapon stats.
+// ============================================================================
+
+// --- Basic Server Identity & Logging ----------------------------------------
+set sv_hostname "Bot Warfare Reborn Server"
+set sv_maxclients "18"          // IW5 maximum is 18 total slots (humans + bots)
+set g_log "games_mp.log"
+set g_logSync "1"
+set bots_log_mirror "0"         // Set to 1 if troubleshooting bot console logs
+
+// --- Native 3 ms Bot Tick Rate (requires bottickfix.dll + bottickfix.dedicated)
+set bots_step_ms "3"            // 3 ms native bot step (0 = stock 50 ms fallback)
+set bots_step_hook "0"
+
+// --- Bot Population, Team Balance & Admin Menu Access -----------------------
+set bots_manage_fill "12"       // Target player/bot count (12 = 6v6, up to sv_maxclients)
+set bots_manage_fill_mode "0"   // 0 = total count, 1 = fixed bots, 4 = total + balance human teams
+set bots_manage_fill_kick "1"   // Kick a bot automatically when a human joins
+set bots_manage_fill_watchplayers "0" // Set 1 on public servers to keep 0 bots while empty
+set bots_manage_fill_spec "1"   // Count spectators when balancing fill
+set bots_main_firstIsHost "0"   // Set 0 on public servers; set 1 for private/friends servers
+set bots_main_GUIDs ""          // Comma-separated admin Plutonium GUIDs for in-game N menu
+
+// --- Difficulty & Skill Tiers -----------------------------------------------
+// Values: "mixed", "rookie", "casual", "regular" (default), "veteran",
+//         "elite", "legend", "unc", "unfair", "aim_only"
+set bots_skill "mixed"
+set bots_skill_own_team "same"  // "same" or any tier above to tune teammates separately
+set bots_skill_sheet "1"        // 1 = Modern skill tiers (default ON)
+
+// --- Lobby Chemistry & Core Tactical AI (default ON) ------------------------
+// -1 = Auto (mode/map aware, default)
+//  0 = Balanced, 1 = Turf-War Blitz, 2 = Tactical Crossfire,
+//  3 = Powder-Keg Chaos, 4 = Siege Clash
+set bots_brain_chemistry "-1"
+set bots_mode_strategy "1"      // Mode-specific team playbooks (Dom, S&D, CTF, Drop Zone, etc.)
+set bots_tactical_utility "1"   // Smart smoke, trophy, claymore, and Betty ducks
+set bots_push_clear "1"         // Corner clearing and room-entry checks
+
+// --- Loadout Rules & Pure Gunplay -------------------------------------------
+set bots_play_nade "1"          // Set 0 to suppress all bot grenades, smoke, mines, and EMPs
+set bots_loadout_mines "1"      // Set 0 to ban Claymores, Bouncing Betties, and C4
+set bots_loadout_riot_shields "1"
+set bots_loadout_offensive_launchers "1"
+set bots_loadout_weapon_tubes "1"
+set bots_loadout_stealth_perks "1"
+set bots_loadout_deathstreaks "1" // 0 = off, 1 = all, 2 = No Cheese (bans Final Stand/Martyrdom/Dead Man's Hand)
+set bots_loadout_alt_streaks "1"
+
+// --- Personalities & In-Game Banter -----------------------------------------
+set bots_personality "1"        // 0 = off, 1 = random per bot, 2 = force bots_personality_force
+set bots_personality_names "1"  // Bot names nudge personality selection
+set bots_personality_streamer "50" // Percent chance (0..100) a match rolls a Streamer
+
+set bots_banter "1"             // Personality-flavored chat banter
+set bots_main_chat "1.0"        // Global chat frequency multiplier (0 = silent)
+set bots_banter_reply "1"       // Bots reply when players chat
+set bots_banter_crossfire "1"   // Bots reply to each other (one hop max)
+set bots_banter_global_cooldown "8" // Seconds between any two bot messages (2 default; 8-15 for full lobbies)
+
+// --- Optional: Map Rotation -------------------------------------------------
+// Edit to taste; all 59 stock, DLC, Face Off, and ported classic maps ship pre-baked.
+set sv_maprotation "dsr TDM_default map mp_dome map mp_seatown map mp_favela map mp_paris map mp_terminal_cls"

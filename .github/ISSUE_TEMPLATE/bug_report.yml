@@ -1,0 +1,74 @@
+name: Bug Report
+description: Report a gameplay bug, stuck bot, crash, or menu issue in Bot Warfare Reborn
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! If you enabled **Playtest Feedback Recording** in the Bot Warfare lobby menu and typed `!bug <note>` in chat, please attach the `< 10 MB` ZIP from `%LOCALAPPDATA%\BotWarfareReborn\reports\`.
+
+  - type: input
+    id: bwr_version
+    attributes:
+      label: Bot Warfare Reborn Version
+      description: Paste the contents of your installed `version.txt` (or GitHub Release tag).
+      placeholder: "v1.0.0"
+    validations:
+      required: true
+
+  - type: input
+    id: plutonium_version
+    attributes:
+      label: Plutonium IW5 Version / Build
+      description: Shown in the Plutonium launcher or bottom-right of the main menu.
+      placeholder: "r4850"
+    validations:
+      required: true
+
+  - type: dropdown
+    id: launch_mode
+    attributes:
+      label: How were you playing?
+      options:
+        - Private Match (LAN Dedicated Bot Server)
+        - Standalone Dedicated Server (LAN)
+        - Standalone Dedicated Server (Internet)
+        - Other
+    validations:
+      required: true
+
+  - type: input
+    id: map_mode
+    attributes:
+      label: Map and Game Mode
+      description: Which map and gametype did this happen on?
+      placeholder: "mp_dome / Kill Confirmed (or mp_favela / Search & Destroy)"
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe what went wrong and how to reproduce it.
+      placeholder: "Bot got stuck trying to jump onto the crate near B flag..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: report_zip
+    attributes:
+      label: Playtest Report ZIP (< 10 MB) or Screenshots
+      description: Drag and drop your `< 10 MB` ZIP from `%LOCALAPPDATA%\BotWarfareReborn\reports\` (or screenshots / `plugins/bwded/arm_error.txt` if the Bot Server did not arm).
+      placeholder: "Drop report ZIP or paste short error details here..."
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: checklist
+    attributes:
+      label: Quick Check
+      options:
+        - label: I tested in LAN mode (or on a dedicated server), not in Online matchmaking.
+        - label: I checked that my game was fully closed during installation.

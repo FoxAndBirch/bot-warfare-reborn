@@ -1,0 +1,362 @@
+name: Release Bot Warfare Reborn
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version label (e.g. v1.0.0)"
+        required: false
+        default: "dev"
+      map_data_pack_url:
+        description: "Optional URL to pre-baked 59-map nav data ZIP (defaults to vars.MAP_DATA_PACK_URL)"
+        required: false
+        default: ""
+      map_data_pack_sha256:
+        description: "Expected SHA-256 hex digest of map data ZIP (defaults to vars.MAP_DATA_PACK_SHA256)"
+        required: false
+        default: ""
+      launch_mode:
+        description: "Installer launch mode switch (option1 or option2)"
+        required: false
+        default: "option1"
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set release version
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}"
+          } elseif ("${{ inputs.version }}") {
+            $ver = "${{ inputs.version }}"
+          } else {
+            $ver = "dev"
+          }
+          echo "version=$ver" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download upstream gsc-tool (GPL-3.0)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "tools/gsc" | Out-Null
+          $headers = @{ "User-Agent" = "bot-warfare-reborn-ci" }
+          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
+          $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/xensik/gsc-tool/releases/latest" -Headers $headers
+          $asset = $rel.assets | Where-Object { $_.name -match "win.*\.zip$|windows.*\.zip$|gsc-tool.*\.exe$" } | Select-Object -First 1
+          if (-not $asset) {
+            throw "Could not locate Windows gsc-tool asset in upstream xensik/gsc-tool release."
+          }
+          $dlPath = Join-Path $env:RUNNER_TEMP $asset.name
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $dlPath -Headers $headers
+          if ($asset.name -like "*.zip") {
+            $extractDir = Join-Path $env:RUNNER_TEMP "gsc-tool-extract"
+            Expand-Archive -Path $dlPath -DestinationPath $extractDir -Force
+            $exe = Get-ChildItem -Path $extractDir -Recurse -Filter "gsc-tool.exe" | Select-Object -First 1
+            if (-not $exe) { throw "gsc-tool.exe not found inside upstream zip." }
+            Copy-Item $exe.FullName "tools/gsc/gsc-tool.exe" -Force
+          } else {
+            Copy-Item $dlPath "tools/gsc/gsc-tool.exe" -Force
+          }
+          Write-Host "Installed tools/gsc/gsc-tool.exe ($((Get-Item tools/gsc/gsc-tool.exe).Length) bytes)"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Verify menu schema and build shortened GSC pack
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python tools/botmenu.py --check
+          python botwarfare/build.py --check --shorten
+          if (-not (Test-Path "botwarfare/dist/shortened/z_svr_bots.iwd")) {
+            throw "Expected botwarfare/dist/shortened/z_svr_bots.iwd was not produced."
+          }
+
+      - name: Enable x86 MSVC developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x86
+
+      - name: Compile native x86 C++ plugins and LAN host
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          python tools/lan_ded/gen_dvars.py --check
+          python tools/lan_ded/gen_name_families.py --check
+
+          $incPlugin = @("/Itools/plugin/sdk", "/Itools/plugin")
+          $incLanDed = @("/Itools/plugin/sdk", "/Itools/lan_ded")
+
+          # 1. botnav.dll (modular split-TU build: /EHsc pure-math + /EHa SEH glue)
+          $ehscTus = @(
+            "tools/plugin/botnav_poly_tu.cpp",
+            "tools/plugin/botnav_belief_tu.cpp",
+            "tools/plugin/botnav_body_tu.cpp",
+            "tools/plugin/botnav_brain_tu.cpp"
+          )
+          $ehaTus = @(
+            "tools/plugin/botnav_plugin.cpp",
+            "tools/plugin/botnav_eyes_glue.cpp",
+            "tools/plugin/botnav_body_glue.cpp",
+            "tools/plugin/botnav_brain_glue.cpp",
+            "tools/plugin/botnav_aux_glue.cpp"
+          )
+          New-Item -ItemType Directory -Force -Path "build/obj" | Out-Null
+          cl.exe /nologo /c /MP /std:c++20 /EHsc /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /DBOTNAV_USE_SPLIT_TU /Brepro /Fo:build/obj/ @incPlugin @ehscTus
+          if ($LASTEXITCODE -ne 0) { throw "botnav EHsc TU compile failed." }
+          cl.exe /nologo /c /MP /std:c++20 /EHa /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /DBOTNAV_USE_SPLIT_TU /Brepro /Fo:build/obj/ @incPlugin @ehaTus
+          if ($LASTEXITCODE -ne 0) { throw "botnav EHa TU compile failed." }
+          $objs = Get-ChildItem "build/obj/*.obj" | ForEach-Object { $_.FullName }
+          link.exe /nologo /DLL /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/plugin/botnav.dll @objs
+          if ($LASTEXITCODE -ne 0) { throw "botnav.dll link failed." }
+
+          # 2. bottickfix.dll
+          cl.exe /nologo /std:c++20 /EHa /MT /W3 /O2 /LD /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incPlugin tools/plugin/bottickfix.cpp /link /DLL /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/plugin/bottickfix.dll
+          if ($LASTEXITCODE -ne 0) { throw "bottickfix.dll build failed." }
+
+          # 3. bwded.dll and bwded-host.exe
+          cl.exe /nologo /std:c++20 /EHa /MT /W3 /O2 /LD /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwded_shim.cpp /link /DLL /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/lan_ded/bwded.dll
+          if ($LASTEXITCODE -ne 0) { throw "bwded.dll build failed." }
+          cl.exe /nologo /std:c++20 /EHsc /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwded_host.cpp /link /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/lan_ded/bwded-host.exe
+          if ($LASTEXITCODE -ne 0) { throw "bwded-host.exe build failed." }
+
+          # Verify undecorated on_initialize export on all three DLLs
+          foreach ($dll in @("tools/plugin/botnav.dll", "tools/plugin/bottickfix.dll", "tools/lan_ded/bwded.dll")) {
+            $exp = dumpbin.exe /exports $dll | Out-String
+            if ($exp -notmatch "\bon_initialize\b") {
+              throw "Missing on_initialize export in $dll"
+            }
+            Write-Host "Verified export on_initialize in $dll"
+          }
+
+      - name: Verify binary hygiene (zero local or PDB paths)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          @'
+          import re
+          import sys
+          from pathlib import Path
+
+          targets = [
+              Path("tools/plugin/botnav.dll"),
+              Path("tools/plugin/bottickfix.dll"),
+              Path("tools/lan_ded/bwded.dll"),
+              Path("tools/lan_ded/bwded-host.exe"),
+          ]
+          pdb_re = re.compile(rb'[A-Za-z]:[\\/][^\x00"\'\r\n<>|]{1,260}\.pdb')
+          bad = []
+          for t in targets:
+              raw = t.read_bytes()
+              low = raw.lower()
+              for pat in (b"c:\\users\\", b"c:/users/"):
+                  if pat in low or pat.decode("ascii").encode("utf-16-le") in low:
+                      bad.append((t.as_posix(), pat.decode("ascii")))
+              for m in pdb_re.finditer(raw):
+                  bad.append((t.as_posix(), m.group(0).decode("ascii", errors="replace")))
+          if bad:
+              print("HYGIENE FAIL:", bad)
+              sys.exit(1)
+          print("Binary hygiene PASS for", len(targets), "binaries")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Binary hygiene check failed." }
+
+      - name: Download and verify pre-baked 59-map navigation data pack
+        shell: pwsh
+        env:
+          MAP_DATA_PACK_URL: ${{ inputs.map_data_pack_url || vars.MAP_DATA_PACK_URL }}
+          MAP_DATA_PACK_SHA256: ${{ inputs.map_data_pack_sha256 || vars.MAP_DATA_PACK_SHA256 }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force -Path "build/map-data" | Out-Null
+          if (-not $env:MAP_DATA_PACK_URL) {
+            if ("${{ github.ref_type }}" -eq "tag") {
+              throw "MAP_DATA_PACK_URL and MAP_DATA_PACK_SHA256 repository variables (or workflow inputs) are required for tagged releases so the 59-map nav pack (.bna/.bnm1/.bvo1/.btz/.btc1/.bsk1) is bundled."
+            }
+            Write-Warning "No MAP_DATA_PACK_URL configured for non-tag dev run; packaging without 59-map nav data."
+            exit 0
+          }
+          if (-not $env:MAP_DATA_PACK_SHA256) {
+            throw "MAP_DATA_PACK_SHA256 is required whenever MAP_DATA_PACK_URL is set."
+          }
+          $dlZip = Join-Path $env:RUNNER_TEMP "bwr-map-data.zip"
+          $headers = @{ "User-Agent" = "bot-warfare-reborn-ci" }
+          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
+          Invoke-WebRequest -Uri $env:MAP_DATA_PACK_URL -OutFile $dlZip -Headers $headers
+          $gotSha = (Get-FileHash -Path $dlZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          $wantSha = $env:MAP_DATA_PACK_SHA256.Trim().ToLowerInvariant()
+          if ($gotSha -ne $wantSha) {
+            throw "MAP_DATA_PACK_SHA256 mismatch: expected $wantSha, got $gotSha"
+          }
+          Expand-Archive -Path $dlZip -DestinationPath "build/map-data" -Force
+          $count = (Get-ChildItem -Path "build/map-data" -Recurse -File | Where-Object { $_.Extension -in @(".bna",".bnm1",".bvo1",".btz",".btc1",".bsk1") }).Count
+          if ($count -eq 0) {
+            throw "Map data archive contained zero .bna/.bnm1/.bvo1/.btz/.btc1/.bsk1 files."
+          }
+          Write-Host "Verified SHA-256 ($gotSha) and staged $count pre-baked map navigation data file(s)"
+
+      - name: Package DedicatedServer and Portable ZIPs + SHA256SUMS.txt
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $ver = "${{ steps.meta.outputs.version }}"
+          $outDir = "release-out"
+          New-Item -ItemType Directory -Force -Path $outDir | Out-Null
+
+          $navExts = @(".bna", ".bnm1", ".bvo1", ".btz", ".btc1", ".bsk1")
+          $navFiles = if (Test-Path "build/map-data") {
+            Get-ChildItem -Path "build/map-data" -Recurse -File | Where-Object { $navExts -contains $_.Extension.ToLowerInvariant() }
+          } else { @() }
+
+          # 1. DedicatedServer ZIP (zero client files; matches server.cfg.example layout)
+          $dedStage = Join-Path $outDir "ded-stage"
+          New-Item -ItemType Directory -Force -Path "$dedStage/storage/iw5/scripts/mp", "$dedStage/plugins/botnav" | Out-Null
+          Copy-Item "botwarfare/dist/shortened/z_svr_bots.iwd" "$dedStage/storage/iw5/z_svr_bots.iwd"
+          if (Test-Path "botwarfare/assets/bots.txt") {
+            Copy-Item "botwarfare/assets/bots.txt" "$dedStage/storage/iw5/bots.txt"
+          }
+          Copy-Item "tools/plugin/botnav_adapter.gsc" "$dedStage/storage/iw5/scripts/mp/botplay_adapter.gsc"
+          if (Test-Path "tools/plugin/botchat.default.txt") {
+            Copy-Item "tools/plugin/botchat.default.txt" "$dedStage/plugins/botnav/botchat.default.txt"
+          }
+          foreach ($nf in $navFiles) {
+            Copy-Item $nf.FullName "$dedStage/plugins/botnav/$($nf.Name)" -Force
+          }
+          Copy-Item "tools/plugin/botnav.dll" "$dedStage/plugins/botnav.dll"
+          Copy-Item "tools/plugin/bottickfix.dll" "$dedStage/plugins/bottickfix.dll"
+          New-Item -ItemType File -Force -Path "$dedStage/plugins/botnav.dedicated" | Out-Null
+          New-Item -ItemType File -Force -Path "$dedStage/plugins/bottickfix.dedicated" | Out-Null
+          if (Test-Path "server.cfg.example") {
+            Copy-Item "server.cfg.example" "$dedStage/server.cfg.example"
+          }
+          if (Test-Path "DEDICATED-SERVER.md") {
+            Copy-Item "DEDICATED-SERVER.md" "$dedStage/DEDICATED-SERVER.md"
+          }
+          $dedZip = Join-Path $outDir "BotWarfareReborn-$ver-DedicatedServer.zip"
+          Compress-Archive -Path "$dedStage/*" -DestinationPath $dedZip -Force
+
+          # 2. Portable Player ZIP (includes SHA-256 plugins/bwded/manifest.json for bwded-host.exe preflight)
+          $portStage = Join-Path $outDir "portable-stage"
+          $bundleDir = "$portStage/plugins/bwded"
+          New-Item -ItemType Directory -Force -Path "$portStage/storage/iw5/ui_mp", "$bundleDir/data" | Out-Null
+          Copy-Item "botwarfare/dist/shortened/z_svr_bots.iwd" "$portStage/storage/iw5/z_svr_bots.iwd"
+          if (Test-Path "botwarfare/assets/bots.txt") {
+            Copy-Item "botwarfare/assets/bots.txt" "$portStage/storage/iw5/bots.txt"
+          }
+          Copy-Item "botwarfare/ui/*.lua" "$portStage/storage/iw5/ui_mp/"
+          Copy-Item "tools/lan_ded/bwded.dll" "$portStage/plugins/bwded.dll"
+          Copy-Item "tools/lan_ded/bwded-host.exe" "$bundleDir/bwded-host.exe"
+          Copy-Item "tools/plugin/botnav.dll" "$bundleDir/botnav.dll.bin"
+          Copy-Item "tools/plugin/bottickfix.dll" "$bundleDir/bottickfix.dll.bin"
+          Copy-Item "tools/plugin/botnav_adapter.gsc" "$bundleDir/botplay_adapter.gsc"
+          if (Test-Path "tools/lan_ded/bwded_hold.gsc") {
+            Copy-Item "tools/lan_ded/bwded_hold.gsc" "$bundleDir/bwded_hold.gsc"
+          }
+          if (Test-Path "tools/plugin/botchat.default.txt") {
+            Copy-Item "tools/plugin/botchat.default.txt" "$bundleDir/data/botchat.default.txt"
+          }
+          foreach ($nf in $navFiles) {
+            Copy-Item $nf.FullName "$bundleDir/data/$($nf.Name)" -Force
+          }
+          $nmCandidate = Get-ChildItem -Path "build/map-data" -Recurse -Filter "nextmatch.json" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($nmCandidate) {
+            Copy-Item $nmCandidate.FullName "$bundleDir/nextmatch.json" -Force
+          }
+          # Write plugins/bwded/manifest.json covering every bundle file required by bwded-host.exe preflight
+          $env:BWR_BUNDLE_DIR = $bundleDir
+          @'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          bundle = Path(os.environ["BWR_BUNDLE_DIR"])
+          files = {}
+          for fp in sorted(bundle.rglob("*")):
+              if not fp.is_file():
+                  continue
+              rel = fp.relative_to(bundle).as_posix()
+              if rel in ("bwded-host.exe", "manifest.json"):
+                  continue
+              files[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
+          for req in ("botnav.dll.bin", "botplay_adapter.gsc"):
+              assert req in files, f"missing required manifest entry: {req}"
+          manifest_path = bundle / "manifest.json"
+          manifest_path.write_text(
+              json.dumps({"version": 1, "files": files}, indent=2) + "\n",
+              encoding="utf-8",
+              newline="\n",
+          )
+          print(f"Wrote {manifest_path} ({len(files)} entries)")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Failed to generate plugins/bwded/manifest.json." }
+          if (-not (Test-Path "READ_ME_FIRST.txt")) { throw "Missing required READ_ME_FIRST.txt." }
+          Copy-Item "READ_ME_FIRST.txt" "$portStage/READ ME FIRST.txt"
+          foreach ($doc in @("README.md", "botwarfare/LICENSE")) {
+            if (-not (Test-Path $doc)) { throw "Missing required release doc: $doc" }
+            Copy-Item $doc "$portStage/"
+          }
+          $portZip = Join-Path $outDir "BotWarfareReborn-$ver-Portable.zip"
+          Compress-Archive -Path "$portStage/*" -DestinationPath $portZip -Force
+
+          # 3. Inno Setup 6 Windows Installer (BotWarfareReborn-<ver>-Setup.exe)
+          $launchMode = "${{ inputs.launch_mode || 'option1' }}"
+          $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
+          $iscc = if ($isccCmd) { $isccCmd.Source } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $iscc)) {
+            throw "Inno Setup compiler ISCC.exe not found at $iscc"
+          }
+          $portStageAbs = (Resolve-Path $portStage).Path
+          $outDirAbs = (Resolve-Path $outDir).Path
+          & $iscc "/DAppVersion=$ver" "/DStageDir=$portStageAbs" "/DBWR_LAUNCH_MODE=$launchMode" "/O$outDirAbs" "installer/bwr.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed building BotWarfareReborn-$ver-Setup.exe." }
+          $setupExe = Join-Path $outDir "BotWarfareReborn-$ver-Setup.exe"
+          if (-not (Test-Path $setupExe)) {
+            throw "Expected installer was not produced: $setupExe"
+          }
+
+          # 4. SHA256SUMS.txt
+          $sumLines = @()
+          foreach ($f in @($setupExe, $dedZip, $portZip)) {
+            $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            $name = Split-Path -Leaf $f
+            $sumLines += "$hash  $name"
+          }
+          $sumLines | Set-Content -Path (Join-Path $outDir "SHA256SUMS.txt") -Encoding ascii
+          Get-Content (Join-Path $outDir "SHA256SUMS.txt")
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: BotWarfareReborn-${{ steps.meta.outputs.version }}
+          path: |
+            release-out/*.exe
+            release-out/*.zip
+            release-out/SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            release-out/*.exe
+            release-out/*.zip
+            release-out/SHA256SUMS.txt
+          generate_release_notes: true
