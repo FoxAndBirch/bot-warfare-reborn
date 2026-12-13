@@ -1093,6 +1093,7 @@ sc_step( a )
 		// Stage 2: hands-off laptop intro until isusingremote() or stock refusal.
 		if ( now - c.t_laptop > 3500 )
 		{
+			self sc_restore_gun( c );
 			self sc_fail( c, "refused", now );
 			return true;
 		}
@@ -1138,12 +1139,19 @@ sc_step( a )
 			}
 			else if ( now - c.t0 > 2500 )
 			{
+				self sc_restore_gun( c );
 				self sc_fail( c, "timeout", now );
 				return true;
 			}
 		}
 		else if ( a.stage == 1 )
 		{
+			if ( self getammocount( c.item ) <= 0 )
+			{
+				self sc_restore_gun( c );
+				self sc_fail( c, "refused", now );
+				return true;
+			}
 			aim_ok = !isdefined( a.aim_pt ) ||
 			         getConeDot( a.aim_pt, self geteye(), self getplayerangles() ) > 0.82 ||
 			         now - c.t_up >= 450;
@@ -1178,7 +1186,8 @@ sc_step( a )
 			}
 			if ( now - c.t_throw > 2800 )
 			{
-				if ( !left_hand ) self sc_fail( c, "refused", now );
+				self sc_restore_gun( c );
+				self sc_fail( c, "refused", now );
 				return true;
 			}
 		}
@@ -1224,6 +1233,7 @@ sc_step( a )
 			}
 			else if ( now - c.t0 > 2500 )
 			{
+				self sc_restore_gun( c );
 				self sc_fail( c, "timeout", now );
 				return true;
 			}
@@ -1315,21 +1325,48 @@ sc_step( a )
 	}
 
 	if ( why == "" ) return false;
-	if ( why != "confirm" && why != "used" ) self sc_fail( c, why, now );
+	if ( why != "confirm" && why != "used" )
+	{
+		self sc_restore_gun( c );
+		self sc_fail( c, why, now );
+	}
 	return true;
 }
 
-/* The gun to go back to: the one held before the call if it is still carried, else the first primary. */
+sc_is_non_combat_weap( p )
+{
+	if ( !isdefined( p ) || p == "" || p == "none" ) return true;
+	if ( maps\mp\_utility::iskillstreakweapon( p ) ) return true;
+	return issubstr( p, "killstreak_" ) || issubstr( p, "_marker_mp" ) || issubstr( p, "deployable_" ) ||
+		p == "briefcase_bomb_mp" || p == "briefcase_bomb_defuse_mp";
+}
+
+sc_restore_gun( c )
+{
+	if ( self getcurrentweapon() != c.item ) return;
+	gun = self sc_gun( c.gun );
+	if ( isdefined( gun ) ) self switchtoweapon( gun );
+}
+
+/* The gun to go back to: the one held before the call if it is still carried (and not a streak/marker),
+   else the first combat primary. */
 sc_gun( w )
 {
 	prims = self getweaponslistprimaries();
 
-	for ( i = 0; i < prims.size; i++ )
+	if ( !sc_is_non_combat_weap( w ) )
 	{
-		if ( prims[ i ] == w ) return w;
+		for ( i = 0; i < prims.size; i++ )
+		{
+			if ( prims[ i ] == w ) return w;
+		}
 	}
 
-	if ( prims.size > 0 ) return prims[ 0 ];
+	for ( i = 0; i < prims.size; i++ )
+	{
+		if ( !sc_is_non_combat_weap( prims[ i ] ) ) return prims[ i ];
+	}
+
 	return undefined;
 }
 
@@ -2991,9 +3028,9 @@ ride_hot_objective()
         if ( gt == "sab" && isdefined( level.sabbomb ) && isdefined( level.sabbomb.carrier ) &&
              isdefined( level.sabbomb.curorigin ) && self sc_is_enemy_ent( level.sabbomb.carrier ) )
             return level.sabbomb.curorigin;
-        if ( gt == "tdef" && isdefined( level.flag ) && isdefined( level.flag.carrier ) &&
-             isdefined( level.flag.curorigin ) && self sc_is_enemy_ent( level.flag.carrier ) )
-            return level.flag.curorigin;
+        if ( gt == "tdef" && isdefined( level.gameflag ) && isdefined( level.gameflag.carrier ) &&
+             isdefined( level.gameflag.curorigin ) && self sc_is_enemy_ent( level.gameflag.carrier ) )
+            return level.gameflag.curorigin;
         if ( ( gt == "ctf" || gt == "ctfpro" ) && isdefined( level.teamflags ) && isdefined( self.team ) )
         {
             own_f = level.teamflags[ self.team ];
@@ -3448,42 +3485,69 @@ ride_step_reaper( st, cam, sp, now )
    (Recon Drone, Remote Turret, Assault Drone — gated behind bots_rides == 1)
    ============================================================================ */
 
-/* Recon Drone: 6-corner box-sized sweep matching stock capsule (18, -9, 18). */
-ride_uav_box_clear( from, to, drone )
-{
-    offsets = [ ( 0, 0, -27 ), ( 0, 0, 9 ), ( 18, 0, -9 ), ( -18, 0, -9 ), ( 0, 18, -9 ), ( 0, -18, -9 ) ];
-    for ( i = 0; i < offsets.size; i++ )
-    {
-        tr = bullettrace( from + offsets[ i ], to + offsets[ i ], true, drone );
-        if ( tr[ "fraction" ] < 1.0 ) return false;
-    }
-    return true;
-}
-
-/* Recon Drone: enforces 36 u ceiling cushion above drone top before climbing or holding altitude. */
-ride_uav_ceiling_clear( pos, drone, climb_u )
-{
-    return ride_uav_box_clear( pos, pos + ( 0, 0, climb_u + 36 ), drone );
-}
-
-/* Recon Drone: box-sized sweeps, 36 u ceiling cushion, 1 s snag-recovery, smooth screen-only tagging. */
+/* Recon Drone: slim single-loop screen-fair shim delegating flight & scouting to native botnav_op_v2(425). */
 ride_step_uav( st, cam, sp, now )
 {
+    if ( !isdefined( level.bot_builtins ) || !isdefined( level.bot_builtins[ "botnav_op_v2" ] ) )
+        return false;
+
     drone = st.body;
     pos = drone.origin;
-    if ( !isdefined( st.uav_launch ) )
+    fresh = !isdefined( st.uav_init );
+    if ( fresh ) st.uav_init = true;
+
+    marked_mask = 0;
+    pick = undefined;
+    pick_sc = -999999;
+    marked_pick = undefined;
+    marked_sc = -999999;
+    if ( isdefined( level.players ) )
     {
-        st.uav_launch = pos;
-        st.uav_sector = 0;
-        st.uav_prog_pos = pos;
-        st.uav_prog_t = now;
-        st.uav_snag_until = 0;
-        st.uav_snag_yaw = 90;
-        st.uav_tag_t = 0;
+        tb = isdefined( level.teambased ) && level.teambased;
+        for ( i = 0; i < level.players.size; i++ )
+        {
+            p = level.players[ i ];
+            if ( !isdefined( p ) || p == self || !isalive( p ) ) continue;
+            if ( isdefined( p.sessionstate ) && p.sessionstate != "playing" ) continue;
+            if ( tb && isdefined( p.team ) && isdefined( self.team ) && p.team == self.team ) continue;
+
+            is_marked = isdefined( p.uavremotemarkedby );
+            if ( is_marked )
+            {
+                e = p getentitynumber();
+                if ( e >= 0 && e < 32 ) marked_mask = marked_mask | ( 1 << e );
+            }
+            if ( ride_spawn_protected( p, now ) ) continue;
+
+            pt = p gettagorigin( "j_spine4" );
+            if ( !isdefined( pt ) ) pt = p.origin + ( 0, 0, 40 );
+            dot = getConeDot( pt, cam.origin, cam.angles );
+            if ( dot < cam.fov_dot ) continue;
+            if ( !bullettracepassed( cam.origin, pt, false, cam.ignore ) ) continue;
+            if ( !self ride_assassin_noticed( p, st, now ) ) continue;
+
+            sc = int( dot * 200 );
+            if ( isdefined( st.tgt_ent ) && st.tgt_ent == p ) sc += 140;
+            if ( !is_marked )
+            {
+                if ( sc > pick_sc )
+                {
+                    pick_sc = sc;
+                    pick = spawnstruct();
+                    pick.p = p;
+                    pick.pos = pt;
+                }
+            }
+            else if ( sc > marked_sc )
+            {
+                marked_sc = sc;
+                marked_pick = spawnstruct();
+                marked_pick.p = p;
+                marked_pick.pos = pt;
+            }
+        }
     }
 
-    vis = self ride_scan_visible( "uav", cam, st, now );
-    pick = self ride_pick_best( vis, 0, st.tgt_ent );
     if ( isdefined( pick ) )
     {
         if ( !isdefined( st.tgt_ent ) || st.tgt_ent != pick.p ) st.tgt_seen_t = now;
@@ -3495,109 +3559,72 @@ ride_step_uav( st, cam, sp, now )
         st.tgt_ent = undefined;
     }
 
-    // Destination: hover ~360 u off unmarked enemy at +180 u altitude, or patrol 4 open sectors around launch/objectives.
-    goal = undefined;
-    if ( isdefined( pick ) )
-    {
-        flat = ( pos[ 0 ] - pick.pos[ 0 ], pos[ 1 ] - pick.pos[ 1 ], 0 );
-        d = length( flat );
-        if ( d > 440 || d < 280 )
-        {
-            if ( d < 1 ) flat = ( 1, 0, 0 );
-            flat = vectornormalize( flat ) * 360;
-            goal = ( pick.pos[ 0 ] + flat[ 0 ], pick.pos[ 1 ] + flat[ 1 ], pick.pos[ 2 ] + 180 );
-        }
-        else
-        {
-            goal = ( pos[ 0 ], pos[ 1 ], pick.pos[ 2 ] + 180 );
-        }
-    }
-    else
-    {
-        hot = ride_hot_objective();
-        base_pt = st.uav_launch;
-        if ( isdefined( hot ) && st.uav_sector % 2 == 1 ) base_pt = hot;
-        offsets = [ ( 280, 0, 0 ), ( 0, 280, 0 ), ( -280, 0, 0 ), ( 0, -280, 0 ) ];
-        goal = base_pt + offsets[ st.uav_sector % 4 ];
-        if ( ks_dist2d_sq( pos, goal ) <= 64 * 64 )
-        {
-            st.uav_sector = ( st.uav_sector + 1 ) % 4;
-            goal = base_pt + offsets[ st.uav_sector ];
-        }
-        goal = ( goal[ 0 ], goal[ 1 ], st.uav_launch[ 2 ] + 170 );
-    }
+    has_maxh = !isdefined( drone.rangetrigger ) && isdefined( drone.maxheight );
+    has_maxd = !isdefined( drone.rangetrigger ) && isdefined( drone.maxdistance ) && isdefined( level.mapcenter );
+    in_range = 1;
+    if ( isdefined( drone.rangetrigger ) || ( has_maxh && has_maxd ) )
+        in_range = ( drone maps\mp\killstreaks\_remoteuav::remoteuav_in_range() == 1 );
 
-    // Clamp against maxheight/maxdistance fallback when map has no remote_uav_range trigger.
-    if ( !isdefined( drone.rangetrigger ) && isdefined( drone.maxheight ) )
-    {
-        if ( goal[ 2 ] > drone.maxheight - 64 ) goal = ( goal[ 0 ], goal[ 1 ], drone.maxheight - 64 );
-    }
+    vis_defusing = false;
+    if ( isdefined( pick ) && ( pick.p isDefusing() || ( isdefined( pick.p.isdefusing ) && pick.p.isdefusing ) ) )
+        vis_defusing = true;
+    if ( isdefined( marked_pick ) && ( marked_pick.p isDefusing() || ( isdefined( marked_pick.p.isdefusing ) && marked_pick.p.isdefusing ) ) )
+        vis_defusing = true;
 
-    // 1-second snag-recovery: if commanding flight and moved < 14 u for >= 1000 ms, back off / descend & switch sector.
-    if ( distancesquared( pos, st.uav_prog_pos ) >= 14 * 14 )
-    {
-        st.uav_prog_pos = pos;
-        st.uav_prog_t = now;
-    }
-    else if ( now - st.uav_prog_t >= 1000 && now >= st.uav_snag_until )
-    {
-        st.uav_snag_until = now + 1000;
-        st.uav_snag_yaw = 0 - st.uav_snag_yaw;
-        st.uav_sector = ( st.uav_sector + 1 ) % 4;
-        st.uav_prog_t = now;
-    }
+    flags = 0;
+    if ( fresh ) flags += 1;
+    if ( in_range ) flags += 2;
+    if ( has_maxh ) flags += 4;
+    if ( has_maxd ) flags += 8;
+    if ( isdefined( pick ) ) flags += 16;
+    if ( isdefined( self.lockedtarget ) && isdefined( pick ) && self.lockedtarget == pick.p ) flags += 32;
+    if ( getdvarint( "bots_play_move" ) != 0 ) flags += 64;
+    if ( getdvarint( "bots_play_fire" ) != 0 ) flags += 128;
+    if ( isdefined( marked_pick ) ) flags += 256;
+    if ( vis_defusing ) flags += 512;
 
-    cmd_z = 0;
-    fwd_cmd = 0;
-    right_cmd = 0;
-    in_snag = now < st.uav_snag_until;
+    pick_pos = ( 0, 0, 0 );
+    pick_ent = -1;
+    if ( isdefined( pick ) ) { pick_pos = pick.pos; pick_ent = pick.p getentitynumber(); }
+    else if ( isdefined( marked_pick ) ) { pick_pos = marked_pick.pos; pick_ent = marked_pick.p getentitynumber(); }
 
-    if ( getdvarint( "bots_play_move" ) )
+    dmg = 0;
+    if ( isdefined( drone.damagetaken ) ) dmg = drone.damagetaken;
+    max_h = 0;
+    if ( has_maxh ) max_h = drone.maxheight;
+    max_d = 0;
+    if ( has_maxd ) max_d = drone.maxdistance;
+    mc = pos;
+    if ( isdefined( level.mapcenter ) ) mc = level.mapcenter;
+
+    out = [[ level.bot_builtins[ "botnav_op_v2" ] ]](
+        425 /* brain_ride_uav_v1 */,
+        self getentitynumber(), drone getentitynumber(),
+        pos, cam.origin, cam.angles, flags,
+        pick_pos, pick_ent, marked_mask,
+        dmg, max_h, max_d, mc,
+        sp.max_deg, sp.notice_ms
+    );
+    if ( !isdefined( out ) || !isarray( out ) || out.size < 6 ) return false;
+
+    fwd_cmd = int( out[ 0 ] );
+    right_cmd = int( out[ 1 ] );
+    cmd_z = int( out[ 2 ] );
+    nxt_ang = ( out[ 3 ], out[ 4 ], 0 );
+    act = int( out[ 5 ] );
+    want_tag = ( act % 2 ) != 0;
+    want_exit = ( int( act / 2 ) % 2 ) != 0;
+
+    if ( want_exit )
     {
-        if ( in_snag )
-        {
-            // Back out of beams/ceilings: descend if ceiling-pinched, else strafe laterally.
-            if ( !ride_uav_ceiling_clear( pos, drone, 0 ) && ride_uav_box_clear( pos, pos - ( 0, 0, 56 ), drone ) )
-                cmd_z = -1;
-            fwd_cmd = -64;
-            if ( st.uav_snag_yaw > 0 ) right_cmd = 80;
-            else right_cmd = -80;
-        }
-        else
-        {
-            // Enforce 36 u ceiling cushion before climbing; descend immediately if ceiling is within 36 u!
-            if ( !ride_uav_ceiling_clear( pos, drone, 0 ) )
-            {
-                if ( ride_uav_box_clear( pos, pos - ( 0, 0, 56 ), drone ) ) cmd_z = -1;
-            }
-            else if ( goal[ 2 ] - pos[ 2 ] > 24 && ride_uav_ceiling_clear( pos, drone, 48 ) )
-            {
-                cmd_z = 1;
-            }
-            else if ( goal[ 2 ] - pos[ 2 ] < -24 && ride_uav_box_clear( pos, pos - ( 0, 0, 56 ), drone ) )
-            {
-                cmd_z = -1;
-            }
-
-            flat = ( goal[ 0 ] - pos[ 0 ], goal[ 1 ] - pos[ 1 ], 0 );
-            if ( length( flat ) > 36 )
-            {
-                dir_w = vectornormalize( flat );
-                if ( ride_uav_box_clear( pos, pos + dir_w * 96, drone ) )
-                {
-                    yaw = cam.angles[ 1 ];
-                    cosa = cos( 0 - yaw );
-                    sina = sin( 0 - yaw );
-                    fwd_cmd = int( ( dir_w[ 0 ] * cosa - dir_w[ 1 ] * sina ) * 80 );
-                    right_cmd = int( ( 0 - ( dir_w[ 0 ] * sina + dir_w[ 1 ] * cosa ) ) * 80 );
-                }
-                else
-                {
-                    st.uav_sector = ( st.uav_sector + 1 ) % 4;
-                }
-            }
-        }
+        if ( st.gostand ) { self maps\mp\bots\_bot_engine::engine_brain_key( "-gostand" ); st.gostand = false; }
+        if ( st.sprint ) { self maps\mp\bots\_bot_engine::engine_brain_key( "-sprint" ); st.sprint = false; }
+        self maps\mp\bots\_bot_engine::engine_brain_move( 0, 0 );
+        st.moved = true;
+        if ( !st.activate ) { self maps\mp\bots\_bot_engine::engine_brain_key( "+activate" ); st.activate = true; }
+        return false;
     }
+    if ( st.activate ) { self maps\mp\bots\_bot_engine::engine_brain_key( "-activate" ); st.activate = false; }
 
     want_up = ( cmd_z == 1 );
     want_dn = ( cmd_z == -1 );
@@ -3607,21 +3634,10 @@ ride_step_uav( st, cam, sp, now )
     else if ( !want_dn && st.sprint ) { self maps\mp\bots\_bot_engine::engine_brain_key( "-sprint" ); st.sprint = false; }
     self maps\mp\bots\_bot_engine::engine_brain_move( fwd_cmd, right_cmd );
     st.moved = true;
-
-    // Smooth camera look-around: aim at unmarked enemy or scan gently downward toward patrol/objectives.
-    aim_pt = undefined;
-    if ( isdefined( pick ) ) aim_pt = pick.pos;
-    else aim_pt = ( goal[ 0 ], goal[ 1 ], st.uav_launch[ 2 ] + 24 );
-    desired = vectortoangles( aim_pt - cam.origin );
-    nxt_ang = ride_smooth_angles( cam.angles, desired, sp.max_deg, "uav", undefined );
     self maps\mp\bots\_bot_engine::engine_brain_angles( nxt_ang );
 
-    // Tag when lined up on unmarked target (stock _remoteuav.gsc:780 listens for remoteUAV_tag + lockedtarget).
-    dot = getConeDot( aim_pt, cam.origin, nxt_ang );
-    can_tag = ( isdefined( self.lockedtarget ) || ( isdefined( pick ) && now - st.tgt_seen_t >= sp.notice_ms && dot >= 0.98 ) );
-    if ( can_tag && now - st.uav_tag_t >= 400 && getdvarint( "bots_play_fire" ) )
+    if ( want_tag )
     {
-        st.uav_tag_t = now;
         self notify( "remoteUAV_tag" );
         return true;
     }

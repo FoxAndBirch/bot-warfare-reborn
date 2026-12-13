@@ -746,7 +746,7 @@ inline RankBracket difficulty_bracket_for_tier(const std::string& tier) {
     if (t == "veteran")  return {44, 79, 2, 6};
     if (t == "elite")    return {54, 79, 6, 10};
     if (t == "legend")   return {69, 79, 10, 15};
-    if (t == "unc")      return {54, 79, 9, 10};
+    if (t == "unc")      return {34, 79, 0, 10};
     if (t == "unfair" || t == "aim_only") return {79, 79, 20, 20};
     return {34, 67, 0, 2};
 }
@@ -862,32 +862,9 @@ inline std::vector<LobbyBotEntry> roll_lobby_roster(const LobbyRollConfig& cfg) 
     const uint64_t seed = (cfg.seed != 0) ? cfg.seed : make_session_seed("lobby");
     std::mt19937_64 rng(seed);
 
-    // Build candidate name pool
-    std::vector<std::string> pool;
-    std::set<std::string> pool_seen;
-    auto push_unique = [&](const std::string& nm) {
-        if (!is_valid_bot_name(nm)) return;
-        const std::string key = ascii_lower(nm);
-        if (pool_seen.insert(key).second) pool.push_back(nm);
-    };
-
-    if (cfg.random_names) {
-        const GeneratedRoster gen = generate_session_roster(
-            kDefaultRosterSize, cfg.owner_names, cfg.owner_name_share_pct,
-            seed ^ 0xA5A55A5A12345678ULL, cfg.femboy_chance_pct);
-        for (const auto& nm : gen.names) push_unique(nm);
-    } else {
-        std::vector<std::string> shuffled_owner = cfg.owner_names;
-        std::shuffle(shuffled_owner.begin(), shuffled_owner.end(), rng);
-        for (const auto& nm : shuffled_owner) push_unique(nm);
-        if (pool.size() < static_cast<size_t>(count) + 16) {
-            const GeneratedRoster gen = generate_session_roster(
-                kDefaultRosterSize, {}, 0, seed ^ 0x5A5AA5A587654321ULL, cfg.femboy_chance_pct);
-            for (const auto& nm : gen.names) push_unique(nm);
-        }
-    }
-
-    // Resolve enemy vs own-team tier slots
+    // Resolve enemy vs own-team tier slots FIRST so we know how many non-Unc slots exist.
+    // Unc bots exclude "femboy" in _bot_personality.gsc::bot_is_unc_excluded, so a femboy
+    // name must NEVER be paired with an Unc tier and an all-Unc lobby gets 0 femboy names.
     const std::string enemy_tier = normalize_difficulty_tier(cfg.skill);
     const std::string own_raw = trim_ascii_lower(cfg.skill_own_team);
     const bool own_active = is_team_based_gametype(cfg.gametype) && !own_raw.empty() && own_raw != "same";
@@ -905,10 +882,86 @@ inline std::vector<LobbyBotEntry> roll_lobby_roster(const LobbyRollConfig& cfg) 
         std::shuffle(slot_spec.begin(), slot_spec.end(), rng);
     }
 
-    std::set<std::string> used_names;
     int unc_cameos = 0;
     const int unc_pct = std::clamp(cfg.unc_cameo_pct, 0, 100);
     const bool unc_allowed = (unc_pct > 0) && (static_cast<int>(rng() % 100ULL) < unc_pct);
+    std::vector<std::string> tiers;
+    tiers.reserve(static_cast<size_t>(count));
+    int non_unc_count = 0;
+    for (int i = 0; i < count; ++i) {
+        std::string tier = slot_spec[static_cast<size_t>(i)];
+        if (tier == "mixed") {
+            tier = roll_mixed_tier(rng, unc_cameos, unc_allowed);
+        }
+        if (tier != "unc") ++non_unc_count;
+        tiers.push_back(std::move(tier));
+    }
+
+    // Build candidate name pool using effective femboy policy (suppressed in all-Unc lobbies).
+    const int femboy_fam = find_lean_family_idx("femboy");
+    const int effective_fem_pct = (non_unc_count > 0) ? cfg.femboy_chance_pct : 0;
+    std::vector<std::string> pool;
+    std::set<std::string> pool_seen;
+    auto push_unique = [&](const std::string& nm) {
+        if (!is_valid_bot_name(nm)) return;
+        const std::string key = ascii_lower(nm);
+        if (pool_seen.insert(key).second) pool.push_back(nm);
+    };
+
+    if (cfg.random_names) {
+        const GeneratedRoster gen = generate_session_roster(
+            kDefaultRosterSize, cfg.owner_names, cfg.owner_name_share_pct,
+            seed ^ 0xA5A55A5A12345678ULL, effective_fem_pct,
+            static_cast<size_t>(std::max(0, non_unc_count)));
+        for (const auto& nm : gen.names) push_unique(nm);
+    } else {
+        const int fpct = (effective_fem_pct < 0) ? 10 : std::clamp(effective_fem_pct, 0, 100);
+        const bool allow_femboy = (femboy_fam >= 0) && (non_unc_count > 0) && (fpct > 0) &&
+                                  (static_cast<int>(rng() % 100ULL) < fpct);
+        std::vector<std::string> shuffled_owner = cfg.owner_names;
+        std::shuffle(shuffled_owner.begin(), shuffled_owner.end(), rng);
+        std::vector<std::string> non_fem_owner;
+        std::vector<std::string> fem_owner;
+        for (const auto& nm : shuffled_owner) {
+            if (!is_valid_bot_name(nm)) continue;
+            if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) {
+                fem_owner.push_back(nm);
+            } else {
+                non_fem_owner.push_back(nm);
+            }
+        }
+        for (const auto& nm : non_fem_owner) push_unique(nm);
+        bool femboy_in_pool = false;
+        if (allow_femboy && !fem_owner.empty()) {
+            const std::string& picked_fem = fem_owner.front();
+            const std::string key = ascii_lower(picked_fem);
+            if (pool_seen.insert(key).second) {
+                const size_t win = std::min<size_t>(
+                    12, std::min<size_t>(pool.size() + 1, static_cast<size_t>(non_unc_count)));
+                const size_t ins = (win > 0) ? static_cast<size_t>(rng() % win) : 0;
+                pool.insert(pool.begin() + static_cast<std::ptrdiff_t>(ins), picked_fem);
+                femboy_in_pool = true;
+            }
+        }
+        if (pool.size() < static_cast<size_t>(count) + 16) {
+            const int fill_fem_pct = (allow_femboy && !femboy_in_pool) ? 100 : 0;
+            const GeneratedRoster gen = generate_session_roster(
+                kDefaultRosterSize, {}, 0, seed ^ 0x5A5AA5A587654321ULL, fill_fem_pct,
+                static_cast<size_t>(std::max(0, non_unc_count)));
+            for (const auto& nm : gen.names) {
+                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam &&
+                    (!allow_femboy || femboy_in_pool)) {
+                    continue;
+                }
+                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) {
+                    femboy_in_pool = true;
+                }
+                push_unique(nm);
+            }
+        }
+    }
+
+    std::set<std::string> used_names;
     auto take_name = [&](bool need_unc_roster) -> std::string {
         for (const auto& nm : pool) {
             const std::string key = ascii_lower(nm);
@@ -924,20 +977,31 @@ inline std::vector<LobbyBotEntry> roll_lobby_roster(const LobbyRollConfig& cfg) 
             }
         }
         for (const auto& nm : pool) {
+            if (need_unc_roster && !is_unc_allowed_name(nm)) continue;
             if (used_names.insert(ascii_lower(nm)).second) return nm;
         }
         return "Bot_" + std::to_string(used_names.size() + 1);
     };
 
+    // Assign non-Unc slots BEFORE Unc slots so a rolled femboy name always lands on a non-Unc bot
+    // while every Unc slot still strictly pulls from is_unc_allowed_name().
+    std::vector<std::string> chosen_names(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        if (tiers[static_cast<size_t>(i)] != "unc") {
+            chosen_names[static_cast<size_t>(i)] = take_name(false);
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        if (tiers[static_cast<size_t>(i)] == "unc") {
+            chosen_names[static_cast<size_t>(i)] = take_name(true);
+        }
+    }
+
     out.reserve(static_cast<size_t>(count));
     for (int i = 0; i < count; ++i) {
-        std::string tier = slot_spec[static_cast<size_t>(i)];
-        if (tier == "mixed") {
-            tier = roll_mixed_tier(rng, unc_cameos, unc_allowed);
-        }
-        const bool is_unc = (tier == "unc");
+        const std::string& tier = tiers[static_cast<size_t>(i)];
         LobbyBotEntry entry;
-        entry.name = take_name(is_unc);
+        entry.name = std::move(chosen_names[static_cast<size_t>(i)]);
         entry.tier = tier;
 
         const int pmode = cfg.loadout_prestige_mode;
@@ -1058,8 +1122,8 @@ inline bool should_trigger_lobby_poll(bool armed, bool cl_ingame, int req, int l
     return armed && !cl_ingame && req > 0 && req != last_req;
 }
 
-// Parses Lua's 11-field (back-compat 10-field) bw_lobby_roll_spec string:
-// "fill|fill_mode|skill|skill_own_team|loadout_rank|loadout_prestige|gametype|random_names|owner_pct|humans|unc_cameo_pct"
+// Parses Lua's 12-field (back-compat 10/11-field) bw_lobby_roll_spec string:
+// "fill|fill_mode|skill|skill_own_team|loadout_rank|loadout_prestige|gametype|random_names|owner_pct|humans|unc_cameo_pct|femboy_pct"
 // Avoids calling Dvar_GetVariantString (which calls va()/Sys_GetValue TLS) from a worker thread.
 inline bool parse_lobby_roll_spec(const std::string& spec, LobbyRollConfig* out) {
     if (!out) return false;
@@ -1098,8 +1162,18 @@ inline bool parse_lobby_roll_spec(const std::string& spec, LobbyRollConfig* out)
     if (parts.size() > 8) cfg.owner_name_share_pct = std::clamp(parse_i(parts[8], kDefaultOwnerNameSharePct), 0, 100);
     if (parts.size() > 9) cfg.human_count = std::clamp(parse_i(parts[9], 1), 1, kMaxLobbyPlayers);
     if (parts.size() > 10) cfg.unc_cameo_pct = std::clamp(parse_i(parts[10], 50), 0, 100);
+    if (parts.size() > 11 && !parts[11].empty()) {
+        cfg.femboy_chance_pct = std::clamp(parse_i(parts[11], 10), 0, 100);
+    }
     *out = std::move(cfg);
     return parts.size() >= 10;
+}
+
+// Monotonic positive wall-clock millisecond dvar for FPS-independent Private Match lobby UI pacing.
+// Strictly non-archived `set` (never `seta`); wraps safely below INT32_MAX for Lua Game.GetDvarInt.
+inline std::string format_lobby_clock_cmd(uint64_t elapsed_ms) {
+    const uint64_t wrapped = (elapsed_ms % 2000000000ULL) + 1ULL;
+    return "set bw_lobby_clock_ms \"" + std::to_string(wrapped) + "\"\n";
 }
 
 // ------------------------------------------------------------------ Custom usermaps
@@ -1273,6 +1347,167 @@ inline std::string format_stock_maps_filter_dvar_cmd(const std::vector<std::stri
     if (filter_active_out) *filter_active_out = active;
     if (new_missing_out) *new_missing_out = std::move(missing);
     return ss.str();
+}
+
+// ------------------------------------------------------------------ Auto-Updater bridge (LAN-only, zero networking)
+
+inline constexpr int64_t kUpdaterCheckCooldownSeconds = 6 * 3600;
+
+struct UpdateStatusSnapshot {
+    bool available = false;
+    std::string version_key;
+    std::string label;
+    std::string size_label;
+    std::string download_url;
+    std::string summary;
+};
+
+inline bool parse_update_status_json(const std::string& text, UpdateStatusSnapshot* out) {
+    JsonVal j;
+    if (!json_parse(text, &j) || j.type != JsonVal::kObj) return false;
+    UpdateStatusSnapshot s;
+    s.available = j.bool_or("available", false);
+    s.version_key = sanitize_cfg_value(j.str_or("version_key", ""));
+    s.label = sanitize_cfg_value(j.str_or("label", ""));
+    s.size_label = sanitize_cfg_value(j.str_or("size_label", ""));
+    if (s.size_label.empty()) {
+        const std::string mb = sanitize_cfg_value(j.str_or("download_mb", ""));
+        if (!mb.empty() && mb != "0") s.size_label = mb + " MB";
+    }
+    s.download_url = sanitize_cfg_value(j.str_or("download_url", ""));
+    s.summary = sanitize_cfg_value(j.str_or("summary", ""));
+    *out = std::move(s);
+    return true;
+}
+
+inline std::string format_update_status_dvar_cmds(const UpdateStatusSnapshot& s) {
+    std::ostringstream ss;
+    ss << "set bw_update_available \"" << (s.available ? "1" : "0") << "\"\n";
+    ss << "set bw_update_key \"" << sanitize_cfg_value(s.version_key) << "\"\n";
+    ss << "set bw_update_label \"" << sanitize_cfg_value(s.label) << "\"\n";
+    ss << "set bw_update_size \"" << sanitize_cfg_value(s.size_label) << "\"\n";
+    ss << "set bw_update_url \"" << sanitize_cfg_value(s.download_url) << "\"\n";
+    ss << "set bw_update_summary \"" << sanitize_cfg_value(s.summary) << "\"\n";
+    return ss.str();
+}
+
+inline std::string format_update_error_cmd(const std::string& err) {
+    return "set bw_update_error \"" + sanitize_cfg_value(err) + "\"\n";
+}
+
+// Edge-triggered latch for bw_update_req: fires once per non-empty action string, then
+// refuses re-triggering until the main thread clears bw_update_req back to "".
+struct UpdateReqLatch {
+    std::string latched;
+
+    std::string poll(const std::string& raw_val) {
+        const std::string v = trim_ascii_lower(raw_val);
+        if (v.empty()) {
+            latched.clear();
+            return {};
+        }
+        if (!latched.empty()) return {};
+        if (v == "check" || v == "skip" || v == "disable" || v == "apply") {
+            latched = v;
+            return v;
+        }
+        return {};
+    }
+};
+
+inline bool parse_iso8601_utc_seconds(const std::string& s, int64_t* unix_out) {
+    int Y = 0, M = 0, D = 0, h = 0, m = 0, sec = 0;
+    if (s.size() != 20 || s[4] != '-' || s[7] != '-' || s[10] != 'T' ||
+        s[13] != ':' || s[16] != ':' || s[19] != 'Z') {
+        return false;
+    }
+    if (std::sscanf(s.c_str(), "%4d-%2d-%2dT%2d:%2d:%2dZ", &Y, &M, &D, &h, &m, &sec) != 6) {
+        return false;
+    }
+    if (Y < 1970 || M < 1 || M > 12 || D < 1 || D > 31 || h < 0 || h > 23 || m < 0 || m > 59 || sec < 0 || sec > 60) {
+        return false;
+    }
+    int64_t y = Y - (M <= 2 ? 1 : 0);
+    const int64_t era = (y >= 0 ? y : y - 399) / 400;
+    const uint64_t yoe = static_cast<uint64_t>(y - era * 400);
+    const uint64_t doy = (153u * static_cast<uint64_t>(M + (M > 2 ? -3 : 9)) + 2u) / 5u + static_cast<uint64_t>(D) - 1u;
+    const uint64_t doe = yoe * 365u + yoe / 4u - yoe / 100u + doy;
+    const int64_t days = era * 146097 + static_cast<int64_t>(doe) - 719468;
+    *unix_out = days * 86400 + h * 3600 + m * 60 + sec;
+    return true;
+}
+
+inline fs::path get_bwr_updater_state_dir() {
+    char buf[MAX_PATH] = {};
+    const DWORD n = GetEnvironmentVariableA("LOCALAPPDATA", buf, MAX_PATH);
+    if (n > 0 && n < MAX_PATH) {
+        return fs::path(buf) / "BotWarfareReborn";
+    }
+    return {};
+}
+
+// Persist non-empty fs_basepath into %LOCALAPPDATA%\BotWarfareReborn\updater.json while
+// preserving auto_check, skipped_version, last_checked_utc, and last_attempted_apply_version.
+inline bool persist_updater_last_game_dir(const fs::path& state_dir, const std::string& game_dir) {
+    if (state_dir.empty() || game_dir.empty()) return false;
+    const fs::path prefs_path = state_dir / "updater.json";
+    JsonVal j = JsonVal::make_obj();
+    std::string existing;
+    if (read_file_text(prefs_path, &existing)) {
+        JsonVal parsed;
+        if (json_parse(existing, &parsed) && parsed.type == JsonVal::kObj) {
+            j = std::move(parsed);
+        }
+    }
+    if (j.str_or("last_game_dir", "") == game_dir) return true;
+    if (j.obj.find("auto_check") == j.obj.end()) j.obj["auto_check"] = JsonVal::make_bool(true);
+    if (j.obj.find("skipped_version") == j.obj.end()) j.obj["skipped_version"] = JsonVal::make_str("");
+    if (j.obj.find("last_checked_utc") == j.obj.end()) j.obj["last_checked_utc"] = JsonVal::make_str("");
+    if (j.obj.find("last_attempted_apply_version") == j.obj.end()) {
+        j.obj["last_attempted_apply_version"] = JsonVal::make_str("");
+    }
+    j.obj["last_game_dir"] = JsonVal::make_str(game_dir);
+    return write_file_atomic(prefs_path, json_dump(j) + "\n");
+}
+
+inline bool should_spawn_startup_update_check(const fs::path& state_dir, int64_t now_unix,
+                                              int64_t cooldown_sec = kUpdaterCheckCooldownSeconds) {
+    if (state_dir.empty()) return false;
+    std::string text;
+    if (!read_file_text(state_dir / "updater.json", &text)) {
+        return true;  // Default auto_check = true, never checked yet
+    }
+    JsonVal j;
+    if (!json_parse(text, &j) || j.type != JsonVal::kObj) return true;
+    if (!j.bool_or("auto_check", true)) return false;
+    const std::string last = j.str_or("last_checked_utc", "");
+    if (last.empty()) return true;
+    int64_t prev = 0;
+    if (!parse_iso8601_utc_seconds(last, &prev)) return true;
+    if (now_unix < prev) return true;
+    return (now_unix - prev) >= cooldown_sec;
+}
+
+inline std::vector<std::string> build_updater_apply_argv(const fs::path& updater_exe,
+                                                         uint32_t self_pid,
+                                                         const std::string& game_dir,
+                                                         const std::string& fs_game) {
+    std::vector<std::string> argv = {
+        updater_exe.string(),
+        "--apply",
+        "--wait-pid",
+        std::to_string(self_pid),
+    };
+    if (!game_dir.empty()) {
+        argv.push_back("--relaunch-game-dir");
+        argv.push_back(game_dir);
+    }
+    const std::string norm_mod = normalize_launch_fs_game(fs_game);
+    if (!norm_mod.empty() && is_safe_fs_game(norm_mod)) {
+        argv.push_back("--fs-game");
+        argv.push_back(norm_mod);
+    }
+    return argv;
 }
 
 }  // namespace bwded

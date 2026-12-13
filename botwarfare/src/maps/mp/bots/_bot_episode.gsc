@@ -2644,15 +2644,19 @@ body_tick_step( life )
         self.bot_body[ 6 ] = st[ 7 ];
         self.bot_body[ 8 ] = ( st[ 5 ] >= 0 );
         self.bot_body_vis_ent = st[ 5 ];
-        if ( !remote && isalive( self ) && !self inLastStand() && !isdefined( self.bot_brain_act ) )
+        if ( !remote && isalive( self ) && !isdefined( self.bot_brain_act ) )
         {
+            in_ls = self inLastStand();
             swapped = false;
-            if ( st.size >= 10 && st[ 8 ] == 1 )
+            if ( st.size >= 10 && st[ 8 ] == 1 && ( !in_ls || self getcurrentweapon() != "c4death_mp" ) )
                 swapped = self maps\mp\bots\_bot_streaks::t2d_exec_secondary_swap( st[ 9 ], gettime() );
-            if ( !swapped )
-                swapped = self maps\mp\bots\_bot_streaks::t2d_underbarrel_step( gettime(), st[ 5 ] );
-            if ( !swapped && getdvarint( "bots_offensive_launcher_play" ) >= 1 )
-                self maps\mp\bots\_bot_streaks::t2d_offensive_launcher_step( gettime(), st[ 5 ] );
+            if ( !in_ls )
+            {
+                if ( !swapped )
+                    swapped = self maps\mp\bots\_bot_streaks::t2d_underbarrel_step( gettime(), st[ 5 ] );
+                if ( !swapped && getdvarint( "bots_offensive_launcher_play" ) >= 1 )
+                    self maps\mp\bots\_bot_streaks::t2d_offensive_launcher_step( gettime(), st[ 5 ] );
+            }
         }
     }
     else

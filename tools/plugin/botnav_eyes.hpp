@@ -112,6 +112,48 @@ enum class RayQuality : std::uint8_t {
     Clear    = 2,
 };
 
+struct FoliageRayProbe {
+    float fraction = 1.0f;
+    std::uint32_t contents = 0u;
+    bool start_solid = false;
+    bool all_solid = false;
+    bool fault = false;
+    bool clear = true;
+};
+
+// Pure 3-stage foliage-aware sight ray resolver (2-trace open-air fast path, world+smodel foliage Degraded).
+template <class SightNoFoliageFn, class BulletFoliageFn, class BulletSkipFn, class FoliageProbeFn>
+inline RayQuality resolve_foliage_sight_ray(SightNoFoliageFn&& sight_no_foliage_fn,
+                                            BulletFoliageFn&& bullet_foliage_fn,
+                                            BulletSkipFn&& bullet_skip_no_foliage_fn,
+                                            FoliageProbeFn&& foliage_probe_fn,
+                                            std::uint32_t foliage_bit = 0x2u) {
+    if (!sight_no_foliage_fn()) return RayQuality::Blocked;
+    const FoliageRayProbe first = bullet_foliage_fn();
+    if (first.fault) return RayQuality::Blocked;
+#ifndef EYES_MUTANT_FOLIAGE_SKIPS_FASTPATH
+    if (!first.start_solid && !first.all_solid && !(first.fraction < 1.0f)) {
+        return RayQuality::Clear;
+    }
+#endif
+#ifdef EYES_MUTANT_FOLIAGE_START_SOLID_BLOCKS
+    if (first.start_solid || first.all_solid) return RayQuality::Blocked;
+#endif
+    const FoliageRayProbe bt = bullet_skip_no_foliage_fn();
+    if (bt.fault || !bt.clear) return RayQuality::Blocked;
+    bool hit_foliage = (first.contents & foliage_bit) != 0u;
+#ifndef EYES_MUTANT_FOLIAGE_DROPS_BEHIND_GLASS
+    if (!hit_foliage) {
+        const FoliageRayProbe fol = foliage_probe_fn();
+        if (fol.fault) return RayQuality::Blocked;
+        hit_foliage = (fol.fraction < 1.0f) || fol.start_solid || fol.all_solid;
+    }
+#else
+    (void)foliage_probe_fn;
+#endif
+    return hit_foliage ? RayQuality::Degraded : RayQuality::Clear;
+}
+
 struct Vec3f {
     float x = 0.0f;
     float y = 0.0f;

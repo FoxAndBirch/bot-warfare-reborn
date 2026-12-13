@@ -321,7 +321,7 @@ local function bw_nm_update_confirm()
     if BW_NMState.sel_fmode == "0" then
         unit = "Players"
     end
-    local line = "^2NEXT:  ^7" .. mname .. "  ^8-  ^3" .. gname .. "  ^8|  ^7" .. BW_NMState.sel_fill .. " " .. unit .. " ^8(^3" .. BW_NMState.sel_skill .. "^8)"
+    local line = "^2NEXT:  ^7" .. mname .. "  ^7-  ^3" .. gname .. "  ^7|  ^7" .. BW_NMState.sel_fill .. " " .. unit .. " ^7(^3" .. BW_NMState.sel_skill .. "^7)"
     if line ~= BW_NMState.last_confirm then
         BW_NMState.last_confirm = line
         BW_NMConfirmItem:SetText(line)
@@ -369,7 +369,7 @@ local function bw_nm_style_page_tabs()
     if p2_n > 0 and custom_n > 0 then
         if BW_NMMapHdrItem ~= nil then
             BW_NMMapHdrItem:SetRect(-286, -68, 148, 22, 2, 2)
-            BW_NMMapHdrItem:SetText("^8SELECT MAP  (" .. total_n .. ")")
+            BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. total_n .. ")")
         end
         if BW_NMPage1Btn ~= nil then
             BW_NMPage1Btn:SetRect(-134, -68, 136, 22, 2, 2)
@@ -383,7 +383,7 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage1Btn:SetText("^2PAGE 1: ^7" .. lbl1)
             else
                 BW_NMPage1Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage1Btn:SetText("^8PAGE 1: " .. lbl1)
+                BW_NMPage1Btn:SetText("^7PAGE 1: " .. lbl1)
             end
         end
         if BW_NMPage2Btn ~= nil then
@@ -398,7 +398,7 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage2Btn:SetText("^2PAGE 2: ^7" .. lbl2)
             else
                 BW_NMPage2Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage2Btn:SetText("^8PAGE 2: " .. lbl2)
+                BW_NMPage2Btn:SetText("^7PAGE 2: " .. lbl2)
             end
         end
         if BW_NMPage3Btn ~= nil then
@@ -409,13 +409,13 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage3Btn:SetText("^2PAGE 3: ^7CUSTOM (" .. custom_n .. ")")
             else
                 BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage3Btn:SetText("^8PAGE 3: CUSTOM (" .. custom_n .. ")")
+                BW_NMPage3Btn:SetText("^7PAGE 3: CUSTOM (" .. custom_n .. ")")
             end
         end
     elseif p2_n > 0 then
         if BW_NMMapHdrItem ~= nil then
             BW_NMMapHdrItem:SetRect(-286, -68, 210, 22, 2, 2)
-            BW_NMMapHdrItem:SetText("^8SELECT MAP  (" .. avail_n .. " maps)")
+            BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. avail_n .. " maps)")
         end
         if BW_NMPage1Btn ~= nil then
             BW_NMPage1Btn:SetRect(-68, -68, 174, 22, 2, 2)
@@ -429,7 +429,7 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage1Btn:SetText("^2PAGE 1:  ^7" .. lbl1)
             else
                 BW_NMPage1Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage1Btn:SetText("^8PAGE 1:  " .. lbl1)
+                BW_NMPage1Btn:SetText("^7PAGE 1:  " .. lbl1)
             end
         end
         if BW_NMPage2Btn ~= nil then
@@ -444,7 +444,7 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage2Btn:SetText("^2PAGE 2:  ^7" .. lbl2)
             else
                 BW_NMPage2Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage2Btn:SetText("^8PAGE 2:  " .. lbl2)
+                BW_NMPage2Btn:SetText("^7PAGE 2:  " .. lbl2)
             end
         end
         if BW_NMPage3Btn ~= nil then
@@ -453,7 +453,7 @@ local function bw_nm_style_page_tabs()
     elseif custom_n > 0 then
         if BW_NMMapHdrItem ~= nil then
             BW_NMMapHdrItem:SetRect(-286, -68, 210, 22, 2, 2)
-            BW_NMMapHdrItem:SetText("^8SELECT MAP  (" .. total_n .. " maps)")
+            BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. total_n .. " maps)")
         end
         if BW_NMPage1Btn ~= nil then
             BW_NMPage1Btn:SetRect(-68, -68, 174, 22, 2, 2)
@@ -463,7 +463,7 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage1Btn:SetText("^2BUILT-IN  ^7(" .. avail_n .. ")")
             else
                 BW_NMPage1Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage1Btn:SetText("^8BUILT-IN  (" .. avail_n .. ")")
+                BW_NMPage1Btn:SetText("^7BUILT-IN  (" .. avail_n .. ")")
             end
         end
         if BW_NMPage2Btn ~= nil then
@@ -477,13 +477,13 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage3Btn:SetText("^2CUSTOM  ^7(" .. custom_n .. ")")
             else
                 BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage3Btn:SetText("^8CUSTOM  (" .. custom_n .. ")")
+                BW_NMPage3Btn:SetText("^7CUSTOM  (" .. custom_n .. ")")
             end
         end
     else
         if BW_NMMapHdrItem ~= nil then
             BW_NMMapHdrItem:SetRect(-286, -68, 572, 22, 2, 2)
-            BW_NMMapHdrItem:SetText("^8SELECT MAP  (" .. avail_n .. " maps)")
+            BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. avail_n .. " maps)")
         end
         if BW_NMPage1Btn ~= nil then
             BW_NMPage1Btn:SetRect(-9999, -9999, 1, 1, 2, 2)
@@ -532,7 +532,7 @@ local function bw_nm_style_map_slot(slot, hovered)
             btn:SetBackColor(0.16, 0.48, 0.20, 0.96)
         end
         if played then
-            btn:SetText("^2> ^7" .. entry.name .. " ^8(Played)")
+            btn:SetText("^2> ^7" .. entry.name .. " ^7(Played)")
         else
             btn:SetText("^2> ^7" .. entry.name)
         end
@@ -542,7 +542,7 @@ local function bw_nm_style_map_slot(slot, hovered)
         else
             btn:SetBackColor(0.13, 0.17, 0.12, 0.94)
         end
-        btn:SetText("^3" .. entry.name .. " ^8(Played)")
+        btn:SetText("^3" .. entry.name .. " ^7(Played)")
     else
         if hovered then
             btn:SetBackColor(0.18, 0.25, 0.20, 0.96)
@@ -600,7 +600,7 @@ local function bw_nm_refresh()
     if fmode_v == "0" then
         fill_unit = "Players"
     end
-    local fill_disp = "^3" .. fill_v .. " ^8" .. fill_unit
+    local fill_disp = "^3" .. fill_v .. " ^7" .. fill_unit
     if fill_disp ~= BW_NMState.last_fill_disp then
         BW_NMState.last_fill_disp = fill_disp
         if BW_NMFillValItem ~= nil then
@@ -617,7 +617,7 @@ local function bw_nm_refresh()
     if cur ~= BW_NMState.last_cur then
         BW_NMState.last_cur = cur
         if BW_NMTitleSubItem ~= nil then
-            BW_NMTitleSubItem:SetText("^8Finished: ^7" .. cur)
+            BW_NMTitleSubItem:SetText("^7Finished: ^7" .. cur)
         end
     end
 
@@ -700,17 +700,21 @@ local function bw_nm_sb_set_visible(show)
 end
 
 local function bw_nm_sb_refresh()
+    if Game.GetDvarString("bw_ded_armed") ~= "1" then
+        bw_nm_sb_set_visible(false)
+        return
+    end
     local phase = Game.GetDvarString("bw_nm_phase")
     if phase == "sb" then
         local left = bw_nm_dvar("bw_nm_sb_left", "5")
-        local txt = "^2Next Match in ^3" .. left .. "s  ^8|  ^7Press ^3TAB ^7to skip"
+        local txt = "^2Next Match in ^3" .. left .. "s  ^7|  ^7Press ^3TAB ^7to skip"
         bw_nm_sb_set_visible(true)
         if txt ~= BW_NMState.sb_last_text then
             BW_NMState.sb_last_text = txt
             BW_NMSbText:SetText(txt)
         end
     elseif phase == "peek" then
-        local txt = "^7Viewing Scoreboard  ^8|  ^7Press ^3TAB ^7or ^3N ^7for Next Match"
+        local txt = "^7Viewing Scoreboard  ^7|  ^7Press ^3TAB ^7or ^3N ^7for Next Match"
         bw_nm_sb_set_visible(true)
         if txt ~= BW_NMState.sb_last_text then
             BW_NMState.sb_last_text = txt
@@ -766,6 +770,10 @@ local function bw_nm_build()
     BW_NMMenu = menu
 
     menu:OnOpen(function(m)
+        if Game.GetDvarString("bw_ded_armed") ~= "1" then
+            Game.CloseMenu(BW_NMMenuName)
+            return
+        end
         BW_NMState.frame_counter = 0
         BW_NMState.last_cur = nil
         BW_NMState.last_time = nil
@@ -803,7 +811,7 @@ local function bw_nm_build()
     BW_NMTitleSubItem = bw_nm_make_text(
         menu, -286, -191, 396, 16,
         UI.Fonts.NormalFont, 0.25, 0, 12, false,
-        "^8Finished: ^7Match Complete"
+        "^7Finished: ^7Match Complete"
     )
 
     BW_NMCountdownItem = bw_nm_make_text(
@@ -826,14 +834,14 @@ local function bw_nm_build()
     BW_NMConfirmItem = bw_nm_make_text(
         menu, -274, -167, 554, 28,
         UI.Fonts.NormalFont, 0.34, 0, 20, false,
-        "^2NEXT MATCH SET:  ^7This Map Again  ^8-  ^3Current Mode"
+        "^2NEXT MATCH SET:  ^7This Map Again  ^7-  ^3Current Mode"
     )
 
     -- Mode selector section (2 rows x 6 clickable pills = all 12 modes visible at once)
     bw_nm_make_text(
         menu, -286, -133, 572, 14,
         UI.Fonts.NormalFont, 0.23, 0, 11, false,
-        "^8GAME MODE  (click to select)"
+        "^7GAME MODE  (click to select)"
     )
 
     for i = 1, #BW_NMModes do
@@ -877,7 +885,7 @@ local function bw_nm_build()
     BW_NMMapHdrItem = bw_nm_make_text(
         menu, -286, -68, 210, 22,
         UI.Fonts.NormalFont, 0.24, 0, 15, false,
-        "^8SELECT MAP  (41 maps)"
+        "^7SELECT MAP  (41 maps)"
     )
 
     BW_NMPage1Btn = bw_nm_make_button(
@@ -897,7 +905,7 @@ local function bw_nm_build()
 
     BW_NMPage2Btn = bw_nm_make_button(
         menu, 112, -68, 174, 22, 12, 15, 0.26,
-        "^8PAGE 2:  M - V  (18)",
+        "^7PAGE 2:  M - V  (18)",
         0.10, 0.14, 0.12, 0.90,
         0.22, 0.56, 0.26, 0.98,
         function(m, b)
@@ -914,7 +922,7 @@ local function bw_nm_build()
 
     BW_NMPage3Btn = bw_nm_make_button(
         menu, -9999, -9999, 1, 1, 8, 15, 0.26,
-        "^8PAGE 3: CUSTOM (0)",
+        "^7PAGE 3: CUSTOM (0)",
         0.10, 0.14, 0.12, 0.90,
         0.22, 0.56, 0.26, 0.98,
         function(m, b)
@@ -977,7 +985,7 @@ local function bw_nm_build()
     bw_nm_make_text(
         menu, -280, 132, 58, 24,
         UI.Fonts.NormalFont, 0.24, 0, 16, false,
-        "^8TARGET:"
+        "^7TARGET:"
     )
 
     bw_nm_make_button(
@@ -994,7 +1002,7 @@ local function bw_nm_build()
     BW_NMFillValItem = bw_nm_make_text(
         menu, -194, 134, 86, 20,
         UI.Fonts.NormalFont, 0.25, 6, 15, false,
-        "^312 ^8Players"
+        "^312 ^7Players"
     )
 
     bw_nm_make_button(
@@ -1010,7 +1018,7 @@ local function bw_nm_build()
     bw_nm_make_text(
         menu, -74, 132, 50, 24,
         UI.Fonts.NormalFont, 0.24, 0, 16, false,
-        "^8SKILL:"
+        "^7SKILL:"
     )
 
     bw_nm_make_button(
@@ -1106,7 +1114,7 @@ local function bw_nm_build()
     bw_nm_make_text(
         menu, -286, 198, 572, 16,
         UI.Fonts.NormalFont, 0.23, 2, 12, false,
-        "^8Click any map & mode above, then PLAY SELECTED  |  ESC hides to view scoreboard (TAB or N reopens)"
+        "^7Click any map & mode above, then PLAY SELECTED  |  ESC hides to view scoreboard (TAB or N reopens)"
     )
 
     bw_nm_reload_avail_maps()
@@ -1120,6 +1128,9 @@ end
 -- team_marinesopfor) client-side. While bw_menu_open == "1", intercept that open
 -- on frame 1, close the pause menu, and send "bwmenu_esc" to _menu.gsc.
 local function bw_esc_on_pause_frame(menu_name)
+    if Game.GetDvarString("bw_ded_armed") ~= "1" then
+        return
+    end
     if BW_EscCooldown > 0 then
         BW_EscCooldown = BW_EscCooldown - 1
         return

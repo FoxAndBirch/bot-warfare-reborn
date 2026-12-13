@@ -22,9 +22,10 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 - **Infected Overhaul:**
   - Infected bots now coordinate melee rushes, line up sharper **Throwing Knife** picks, and place **Tactical Insertions** in forward spots to keep constant pressure on survivor holdouts.
 
-### 59-Map Navigation Upgrade
-- **Full 59-Map Re-Bake with Stance Clearance & Clean Step-Up Geometry:**
-  - Upgraded all 59 pre-baked maps with accurate standing, crouch, and prone headroom clearance plus ceiling-clamped `<= 18`-unit step-up transitions so bots move smoothly through vents, stairs, and low walkways without snagging.
+### 66-Map Navigation Upgrade & 7 New CoD4 Classics
+- **Full 66-Map Roster (41 Built-In + 25 Community Forum Ports):**
+  - Added full pre-baked 3D navigation, cover/vantage, and roof-shadow data for 7 additional classic CoD4 community forum ports (*Ambush*, *Countdown*, *Creek*, *Crossfire*, *District*, *Downpour*, and *Shipment*), expanding the shipped pre-baked roster from 59 to **66 maps** (25 community ports).
+  - Upgraded all pre-baked maps with accurate standing, crouch, and prone headroom clearance plus ceiling-clamped `<= 18`-unit step-up transitions so bots move smoothly through vents, stairs, and low walkways without snagging.
   - Fixed the **Arkaden** 2nd-floor walkway navigation and **Afghan** out-of-bounds edges so bots stay strictly inside playable space.
 
 ### Redesigned Menus, Loadout Controls & End-of-Match Flow
@@ -55,12 +56,12 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 
 ### Live Lobby Bots & Difficulty-Matched Progression
 - **Live Private Match Lobby Bots (Pure Lua):** Bots now trickle directly into your Private Match lobby list with real names, difficulty-matched levels, prestige icons, a live `N/18 Players` counter, and a **Shuffle Lobby** button. Pressing **START GAME** carries those exact same bots (matching names, ranks, prestiges, and skill tiers) straight into the match.
-- **Difficulty-Matched Bot Ranks & Scoreboard Parity (`bots_loadout_rank`, default `Match Skill`):** Bots automatically roll realistic levels and prestiges matched to their difficulty tier (low-level recruits for *Rookie* up to high Prestige and Master Prestige for *Elite*, *Legend*, and *Unc*), with a 4-way **Bot Ranks** control on Page 1 (`Match Skill`, `Random`, `Match Host`, `Prestige 20`) and reliable scoreboard rank syncing across initial connect and Search & Destroy round restarts.
+- **Difficulty-Matched Bot Ranks & Scoreboard Parity (`bots_loadout_rank`, default `Match Skill`):** Bots automatically roll realistic levels and prestiges matched to their difficulty tier (low-level recruits for *Rookie* up to high Prestige and Master Prestige for *Elite* and *Legend*, plus a broad prestige spread for *Unc*), with a 4-way **Bot Ranks** control on Page 1 (`Match Skill`, `Random`, `Match Host`, `Prestige 20`) and reliable scoreboard rank syncing across initial connect and Search & Destroy round restarts.
 
 ### Major New AI Systems (All Enabled by Default)
 - **6-Tier Difficulty System + `Unc` + Own-Team Level:**
   - Expanded the difficulty menu to **Mixed**, **Rookie**, **Casual**, **Regular** *(default)*, **Veteran**, **Elite**, **Legend**, **Unc**, **Unfair**, and **Perfect Aim No Brain** powered by a unified 5-skill profile (*Reflexes*, *Aim*, *Habits*, *Game Sense*, *Steadiness*).
-  - Added **Unc** mode: a calm, grounded 20-year-vet playstyle with corner slicing, zero jump-spam, zero tilt, and a battledad-weighted personality roster (plus rare *Unc* cameos in *Mixed* lobbies).
+  - Added **Unc** mode: a calm, methodical older-player playstyle with patient corner slicing, zero jump-spam, zero tilt, and a grounded personality roster (plus rare *Unc* cameos in *Mixed* lobbies).
   - Added **Own-Team Level** (`bots_skill_own_team`) on Page 1 so players can tune friendly bots separately from enemies in team modes (auto-ignored in FFA, Gun Game, OIC, and Juggernaut; Infected-aware).
   - Preserved full backward compatibility with legacy numeric `bots_skill 0..4` configs and text aliases (`easiest`/`easy`/`medium`/`hard`/`hardest`).
 - **Archetype & Weapon Expression:**

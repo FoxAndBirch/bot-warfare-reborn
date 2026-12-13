@@ -38,11 +38,15 @@ constexpr int32_t  kLinkTimeoutMs = 3500;
 constexpr int32_t  kLadderStallMs = 2500;
 constexpr int32_t  kDropStallMs = 1200;
 constexpr int32_t  kBrakeMaxMs = 350;
+constexpr int32_t  kOffGroundWedgeReplanMs = 500;
 constexpr int32_t  kStuckReplanMs = 1500;
 constexpr int32_t  kStuckFailMs = 3000;
 constexpr int32_t  kMaxReplans = 3;
 constexpr float    kBiasMinDist = 64.0f;   // fight legs: no bias this close to the target
 constexpr int32_t  kImpromptuAirFailsafeMs = 1000;
+constexpr int32_t  kPostUpwardClimbGuardMs = 5000;
+constexpr uint32_t kPmProne  = 0x1u;       // pm_flags: prone
+constexpr uint32_t kPmCrouch = 0x2u;       // pm_flags: ducked
 constexpr uint32_t kPmFrozen = 0x800u;     // pm_flags: freezecontrols
 // mover_memory: after this long at kWalkSpeed or faster on a ground walk, the stuck replans start again at 0 (proposed).
 constexpr int32_t  kWalkResetMs = 2000;
@@ -221,6 +225,11 @@ struct CorridorIn {
     // Default false -> 100% bit-identical to legacy when OFF.
     bool     late_crouch = false;
     bool     link_stance_fix = false;
+
+    // Tall jump-mantle facing, fatigue, close-takeoff & anti-hop fix.
+    // Default false preserves legacy behavior for callers that opt out.
+    int32_t  pm_time_ms = 0;            // ps+0x08 pm_time ms (jump_slowdown countdown when pm_flags & 0x2000)
+    bool     mantle_fix = false;
 };
 
 // Why the mover gave its order, and why it asked for a route (diagnostic trace). Output only:
@@ -301,6 +310,7 @@ struct CorridorOut {
     // Tier 4 corridor look-ahead point (chest height)
     bool       has_corridor_look = false;
     Vec3f      corridor_look_pt{};
+    bool       mantle_look_active = false;  // non-combat mantle facing (below live combat, above lost-sight/Tier-4 overrides)
 
     // Impromptu Jump-Arc mid-air state
     bool       impromptu_air_active = false;
@@ -484,6 +494,29 @@ public:
         return slots_[static_cast<std::size_t>(bot_ent)].link_phase == PHASE_IMPROMPTU_AIR;
     }
 
+    // Abort an active link cleanly without charging proc_fails or adding to avoid_links.
+    // When a BPR1 program is active and callbacks are supplied, tears down the native program via bpr_abort.
+    void abort_active_link(int bot_ent, const CorridorCallbacks* cb = nullptr, const char* why = "evade") noexcept {
+        if (bot_ent < 0 || bot_ent >= static_cast<int>(kMaxSlots)) return;
+        auto& s = slots_[static_cast<std::size_t>(bot_ent)];
+        if (s.bpr_active && cb && cb->bpr_abort) {
+            cb->bpr_abort(bot_ent, why ? why : "evade", cb->user);
+        }
+        s.bpr_active = false;
+        s.link_phase = PHASE_NONE;
+        s.link_start_ms = 0;
+        s.jump_pulsed = false;
+        s.last_jump_pulse_ms = -10000;
+        s.jump_retries = 0u;
+        s.glass_last_pulse_ms = -1;
+        s.glass_wait_start_ms = -1;
+        s.drop_stall_pos = Vec3f{};
+        s.drop_stall_ms = -1;
+        s.mantle_exec_start_ms = -1;
+        s.mantle_last_exec_ms = -1;
+        s.mantle_fatigue_wait_ms = 0;
+    }
+
     // For the black box only: what this bot's last step_bot() call wrote down. Empty for a number that's no slot. Read
     // it right after that call: map starts, rounds, spawns and disconnects don't clear it.
     const StepTrace& trace(int bot_ent) const noexcept {
@@ -496,6 +529,15 @@ public:
     bool is_stalled(int bot_ent) const noexcept {
         if (bot_ent < 0 || bot_ent >= static_cast<int>(kMaxSlots)) return false;
         return slots_[static_cast<std::size_t>(bot_ent)].is_stalled;
+    }
+
+    // Read-only query: true for 5000 ms after completing an upward ladder or catch climb (>48 u rise).
+    bool recent_upward_climb(int bot_ent, int32_t now_ms) const noexcept {
+        if (bot_ent < 0 || bot_ent >= static_cast<int>(kMaxSlots)) return false;
+        const int32_t done_ms = slots_[static_cast<std::size_t>(bot_ent)].last_upward_climb_done_ms;
+        if (done_ms < 0) return false;
+        const int32_t dt = now_ms - done_ms;
+        return dt >= 0 && dt <= kPostUpwardClimbGuardMs;
     }
 
     // W4 read-only stall duration query for teammate-blocked signal tracking (const: zero replay side effects).
@@ -564,11 +606,16 @@ private:
         bool       jump_pulsed = false;
         int32_t    last_jump_pulse_ms = -10000;
         uint8_t    jump_retries = 0u;
-        bool       glass_pulsed = false;
+        int32_t    glass_last_pulse_ms = -1;
+        int32_t    glass_wait_start_ms = -1;
+        int32_t    last_upward_climb_done_ms = -100000;
         int32_t    ladder_stall_ms = 0;
         float      ladder_last_z = 0.0f;
         Vec3f      drop_stall_pos{};
         int32_t    drop_stall_ms = -1;
+        int32_t    mantle_exec_start_ms = -1;
+        int32_t    mantle_last_exec_ms = -1;
+        int32_t    mantle_fatigue_wait_ms = 0;
 
         // PHASE_IMPROMPTU_AIR latch state
         Vec3f      impromptu_land{};
@@ -626,9 +673,13 @@ private:
         s.jump_pulsed = false;
         s.last_jump_pulse_ms = -10000;
         s.jump_retries = 0u;
-        s.glass_pulsed = false;
+        s.glass_last_pulse_ms = -1;
+        s.glass_wait_start_ms = -1;
         s.drop_stall_pos = Vec3f{};
         s.drop_stall_ms = -1;
+        s.mantle_exec_start_ms = -1;
+        s.mantle_last_exec_ms = -1;
+        s.mantle_fatigue_wait_ms = 0;
         s.replan_count = 0;
         s.stuck_replanned = false;
         s.replan_free = false;
@@ -658,6 +709,14 @@ private:
         const bool climbs = kind == LINK_LADDER || kind == LINK_CATCH;
         if (climbs && (in.pm_flags & 0x8u) != 0u) return true;
         if (kind == LINK_MANTLE && (in.pm_flags & 0x4u) != 0u) return true;
+#ifndef CORRIDOR_MUTANT_MANTLE_GOAL_SEQ_WIPES_RETRY
+        if (in.mantle_fix && kind == LINK_MANTLE && s.link_phase == PHASE_EXECUTE) {
+            if (!in.on_ground || s.jump_retries > 0u ||
+                (!other_way(s.active_link, in) && (s.mantle_fatigue_wait_ms > 0 || s.mantle_exec_start_ms >= 0))) {
+                return true;
+            }
+        }
+#endif
 #ifdef CORRIDOR_MUTANT_A_LINK_ON_THE_GROUND_IS_KEPT
         return s.link_phase == PHASE_EXECUTE || s.link_phase == PHASE_LADDER_RIDE;
 #else
@@ -673,12 +732,17 @@ private:
         reset_active_goal(s);
         s.bpr_active = before.bpr_active;
         s.link_phase = before.link_phase;
+        s.link_start_ms = before.link_start_ms;
         s.jump_pulsed = before.jump_pulsed;
         s.last_jump_pulse_ms = before.last_jump_pulse_ms;
         s.jump_retries = before.jump_retries;
-        s.glass_pulsed = before.glass_pulsed;
+        s.glass_last_pulse_ms = before.glass_last_pulse_ms;
+        s.glass_wait_start_ms = before.glass_wait_start_ms;
         s.drop_stall_pos = before.drop_stall_pos;
         s.drop_stall_ms = before.drop_stall_ms;
+        s.mantle_exec_start_ms = before.mantle_exec_start_ms;
+        s.mantle_last_exec_ms = before.mantle_last_exec_ms;
+        s.mantle_fatigue_wait_ms = before.mantle_fatigue_wait_ms;
         s.link_older = true;
         s.has_goal = true;
         s.goal_seq = in.goal_seq;
@@ -1090,11 +1154,15 @@ private:
         s.jump_pulsed = false;
         s.last_jump_pulse_ms = -10000;
         s.jump_retries = 0u;
-        s.glass_pulsed = false;
+        s.glass_last_pulse_ms = -1;
+        s.glass_wait_start_ms = -1;
         s.ladder_stall_ms = now_ms;
         s.ladder_last_z = nxt.point.z;
         s.drop_stall_pos = Vec3f{};
         s.drop_stall_ms = -1;
+        s.mantle_exec_start_ms = -1;
+        s.mantle_last_exec_ms = -1;
+        s.mantle_fatigue_wait_ms = 0;
 
         const bool needs_runup = (nxt.link_kind == LINK_CATCH || nxt.link_kind == LINK_JUMP ||
                                   nxt.link_kind == LINK_RUNJUMP) &&
@@ -1180,6 +1248,10 @@ private:
         }
         if (in.on_ground && !on_ladder && !on_mantle && d2_land <= 48.0f && land_z_ok && phase_ok) {
             ++stats_.proc_ok;
+            if ((lk.link_kind == LINK_LADDER || lk.link_kind == LINK_CATCH) &&
+                (lk.land.z - lk.point.z) > 48.0f) {
+                s.last_upward_climb_done_ms = in.now_ms;
+            }
             s.link_phase = PHASE_NONE;
             s.stuck_ref_pos = in.origin;
             s.stuck_ref_ms = in.now_ms;
@@ -1189,11 +1261,35 @@ private:
         // Timeout check: tall Rust/Highrise ladders (250-350 u) need height-scaled budget
         // matching _bot_nav_poly.gsc:1413; kLadderStallMs (2.5 s) catches genuinely stalled climbers!
         int32_t timeout_ms = kLinkTimeoutMs;
+        bool outer_timed_out = false;
         if (lk.link_kind == LINK_LADDER || lk.link_kind == LINK_CATCH) {
             const int32_t climb_ms = static_cast<int32_t>(std::fabs(lk.land.z - lk.point.z) * 25.0f) + 3500;
             timeout_ms = (climb_ms > 8000) ? climb_ms : 8000;
+            outer_timed_out = (in.now_ms - s.link_start_ms) >= timeout_ms;
+        } else if (in.mantle_fix && lk.link_kind == LINK_MANTLE) {
+            const bool hold_frozen_m = in.hold_frozen_clock && ((in.pm_flags & kPmFrozen) != 0u);
+            if (!hold_frozen_m) {
+#ifdef CORRIDOR_MUTANT_MANTLE_CLOCKS_FROM_APPROACH
+                outer_timed_out = (in.now_ms - s.link_start_ms) >= kLinkTimeoutMs;
+#else
+                if (s.mantle_exec_start_ms < 0) {
+                    outer_timed_out = (in.now_ms - s.link_start_ms) >= 8000;
+                } else {
+                    const int32_t exec_budget =
+                        2000 + (s.mantle_fatigue_wait_ms < 1800 ? s.mantle_fatigue_wait_ms : 1800);
+                    outer_timed_out = (in.now_ms - s.mantle_exec_start_ms) >= (exec_budget + 500);
+                }
+#endif
+            }
+        } else if (lk.link_kind == LINK_PANE) {
+            const bool hold_frozen_p = in.hold_frozen_clock && ((in.pm_flags & kPmFrozen) != 0u);
+            if (!hold_frozen_p) {
+                outer_timed_out = (in.now_ms - s.link_start_ms) >= timeout_ms;
+            }
+        } else {
+            outer_timed_out = (in.now_ms - s.link_start_ms) >= timeout_ms;
         }
-        if ((in.now_ms - s.link_start_ms) >= timeout_ms) {
+        if (outer_timed_out) {
             ++stats_.proc_fails;
             add_avoid_link(s, lk.link_id, in.now_ms, s.link_older);
             s.link_phase = PHASE_NONE;
@@ -1212,31 +1308,87 @@ private:
             const uint32_t pane_stance_flags = in.link_stance_fix ? detail::stance_to_fm_flags(lk.area_stance) : 0u;
 #endif
             const bool broken = cb.is_glass_broken ? cb.is_glass_broken(lk.link_id, lk.point, lk.land, cb.user) : false;
+            if (!broken && in.has_target && in.target_visible) {
+                add_avoid_link(s, lk.link_id, in.now_ms, false, kMantleCombatAbortAvoidMs);
+                s.link_phase = PHASE_NONE;
+                s.glass_last_pulse_ms = -1;
+                s.glass_wait_start_ms = -1;
+                drop_route(s, PlanCause{PlanWhy::kLinkFailed, lk.link_id});
+                out = CorridorOut{};
+                return false;
+            }
             const float d2_take = detail::dist2d(in.origin, lk.point);
             if (!broken) {
                 out.body_flags |= botbody::kBodyFlagGlassAhead;
-                if (d2_take > 40.0f) {
+                const float mid_x = 0.5f * (lk.point.x + lk.land.x);
+                const float mid_y = 0.5f * (lk.point.y + lk.land.y);
+                float dx = lk.land.x - lk.point.x;
+                float dy = lk.land.y - lk.point.y;
+                float len = std::sqrt(dx * dx + dy * dy);
+                if (len <= 1e-3f) {
+                    dx = mid_x - in.origin.x;
+                    dy = mid_y - in.origin.y;
+                    len = std::sqrt(dx * dx + dy * dy);
+                }
+                const float ux = (len > 1e-3f) ? (dx / len) : 1.0f;
+                const float uy = (len > 1e-3f) ? (dy / len) : 0.0f;
+                const bool is_prone = (in.pm_flags & kPmProne) != 0u;
+                const bool is_crouch = !is_prone && ((in.pm_flags & kPmCrouch) != 0u);
+                const float eye_z = in.origin.z + (is_prone ? 11.0f : (is_crouch ? 40.0f : 60.0f));
+#ifdef CORRIDOR_MUTANT_LINK_STANCE_DROPPED
+                const float aim_z = 52.0f;
+#else
+                const float aim_z = is_prone
+                                        ? 12.0f
+                                        : ((is_crouch || (in.link_stance_fix && lk.area_stance >= 2)) ? 34.0f : 52.0f);
+#endif
+                const Vec3f glass_aim_pt{mid_x + ux * 24.0f, mid_y + uy * 24.0f, lk.point.z + aim_z};
+                if (d2_take <= 80.0f) {
+                    out.has_corridor_look = true;
+                    out.corridor_look_pt = glass_aim_pt;
+                    out.mantle_look_active = true;
+                }
+                const bool frozen_now = (in.pm_flags & kPmFrozen) != 0u;
+                if (d2_take > 24.0f || in.target_visible || in.hold_fire_hands || frozen_now) {
+                    s.glass_wait_start_ms = -1;
+                }
+                if (d2_take > 24.0f) {
                     out.move_action = MOVE_SET_TARGET;
                     out.move_target = lk.point;
                     out.move_flags = kFmFlagLink | pane_stance_flags;
                 } else {
                     out.move_action = MOVE_FM_OFF;
                     out.move_flags = pane_stance_flags;
-                    if (!in.has_target && !in.hold_fire_hands && !s.glass_pulsed) {
-                        s.glass_pulsed = true;
-                        out.want_glass_melee = true;
-#ifdef CORRIDOR_MUTANT_LINK_STANCE_DROPPED
-                        const float aim_z = 42.0f;
+                    if (!in.target_visible && !in.hold_fire_hands && !frozen_now) {
+                        if (s.glass_wait_start_ms < 0) s.glass_wait_start_ms = in.now_ms;
+                        const Vec3f eye{in.origin.x, in.origin.y, eye_z};
+                        float want_p = 0.0f, want_y = 0.0f;
+                        botbody::planner_detail::vec_to_angles(
+                            botbody::planner_detail::v3_sub(glass_aim_pt, eye), want_p, want_y);
+                        const float dy_err = std::fabs(fastmove::angle_clamp_180(in.viewangles.y - want_y));
+                        const float dp_err = std::fabs(fastmove::angle_clamp_180(in.viewangles.x - want_p));
+                        const bool widened = (in.now_ms - s.glass_wait_start_ms) >= 400;
+#ifdef CORRIDOR_MUTANT_GLASS_BLIND_SWING
+                        (void)dy_err;
+                        (void)dp_err;
+                        (void)widened;
+                        const bool aligned = true;
 #else
-                        const float aim_z = (in.link_stance_fix && lk.area_stance >= 2) ? 34.0f : 42.0f;
+                        const bool aligned = widened ? (dy_err <= 30.0f && dp_err <= 30.0f)
+                                                     : (dy_err <= 18.0f && dp_err <= 25.0f);
 #endif
-                        out.glass_aim_pt = Vec3f{
-                            0.5f * (lk.point.x + lk.land.x),
-                            0.5f * (lk.point.y + lk.land.y),
-                            lk.point.z + aim_z};
-                        ++stats_.glass_melees;
-                    } else if ((in.now_ms - s.link_start_ms) >= 600) {
-                        s.glass_pulsed = false;  // allow one retry melee if pane still intact
+#ifdef CORRIDOR_MUTANT_GLASS_NO_RETRY_COOLDOWN
+                        const bool cd_ok = true;
+#else
+                        const bool cd_ok = (s.glass_last_pulse_ms < 0) ||
+                                           ((in.now_ms - s.glass_last_pulse_ms) >= 650);
+#endif
+                        if (aligned && cd_ok) {
+                            s.glass_last_pulse_ms = in.now_ms;
+                            out.want_glass_melee = true;
+                            out.glass_aim_pt = glass_aim_pt;
+                            ++stats_.glass_melees;
+                        }
                     }
                 }
                 return true;
@@ -1356,9 +1508,8 @@ private:
             }
 #endif
 #ifndef CORRIDOR_MUTANT_MANTLE_SINGLE_JUMP_STALL
-            // Playtest feel fix: if all 3 jump attempts failed or 2,000 ms elapsed without
-            // latching on_mantle, bail & avoid link cleanly BEFORE setting mantle view-lock bits on out!
-            if (!on_mantle && s.link_phase == PHASE_EXECUTE) {
+            // Legacy bailout when mantle_fix is OFF
+            if (!in.mantle_fix && !on_mantle && s.link_phase == PHASE_EXECUTE) {
                 const bool retries_spent = (s.jump_retries >= 3u) && ((in.now_ms - s.last_jump_pulse_ms) >= 450);
                 const bool mantle_timed_out = (in.now_ms - s.link_start_ms) >= 2000;
                 if (retries_spent || mantle_timed_out) {
@@ -1389,6 +1540,152 @@ private:
                 out.move_action = MOVE_SET_TARGET;
                 out.move_target = lk.land;
                 out.move_flags = kFmFlagLink;
+                return true;
+            }
+            if (in.mantle_fix) {
+                const float dz = lk.land.z - lk.point.z;
+                const bool is_tall_mantle = (dz > 60.0f);
+                const float d2_take = detail::dist2d(in.origin, lk.point);
+                float ax = 0.0f, ay = 0.0f;
+                detail::yaw_to_dir(lk.yaw, ax, ay);
+                const float dx_pt = in.origin.x - lk.point.x;
+                const float dy_pt = in.origin.y - lk.point.y;
+                const float signed_along = dx_pt * ax + dy_pt * ay;
+                const float abs_across = std::fabs(-dx_pt * ay + dy_pt * ax);
+                const float spd2d = std::sqrt(in.velocity.x * in.velocity.x + in.velocity.y * in.velocity.y);
+                const float vel_along = in.velocity.x * ax + in.velocity.y * ay;
+                const bool hold_frozen = in.hold_frozen_clock && ((in.pm_flags & kPmFrozen) != 0u);
+
+                const bool stay_approach = is_tall_mantle
+                    ? (d2_take > 16.0f &&
+                       !(signed_along >= -8.0f && abs_across <= 16.0f) &&
+                       !(spd2d < 35.0f && d2_take <= 24.0f && (in.now_ms - s.link_start_ms) >= 150))
+                    : (d2_take > 20.0f);
+                if (s.link_phase == PHASE_APPROACH && stay_approach) {
+                    if (d2_take <= 40.0f) {
+                        const float look_z = fastmove::clampf(lk.land.z, in.origin.z + 36.0f, in.origin.z + 75.0f);
+                        out.has_corridor_look = true;
+                        out.corridor_look_pt = Vec3f{in.origin.x + 64.0f * ax, in.origin.y + 64.0f * ay, look_z};
+                        out.mantle_look_active = true;
+                    }
+                    out.move_action = MOVE_SET_TARGET;
+                    out.move_target = lk.point;
+                    out.move_flags = kFmFlagLink;
+                    return true;
+                }
+
+                s.link_phase = PHASE_EXECUTE;
+                if (s.mantle_exec_start_ms < 0) {
+                    s.mantle_exec_start_ms = in.now_ms;
+                    s.mantle_last_exec_ms = in.now_ms;
+                }
+
+                // Engine pm_time jump-fatigue reach check (short-circuit !jump_slowdown so fresh legs never deadlock).
+                const bool jump_slowdown =
+                    ((in.pm_flags & 0x2000u) != 0u) && (in.pm_time_ms > 0) && (in.pm_time_ms <= 1800);
+                float avail_reach_u = 99.0f;
+                if (jump_slowdown) {
+                    const float div = (in.pm_time_ms < 1700)
+                        ? (1.0f + static_cast<float>(in.pm_time_ms) * (1.5f / 1700.0f))
+                        : 2.5f;
+                    avail_reach_u = 60.0f + 39.0f / div;
+                }
+#ifdef CORRIDOR_MUTANT_MANTLE_IGNORES_PM_TIME
+                (void)avail_reach_u;
+                (void)jump_slowdown;
+                const bool fatigue_ok = true;
+#else
+                const bool fatigue_ok = !is_tall_mantle || !jump_slowdown || (avail_reach_u >= dz + 2.0f);
+#endif
+                int32_t dt_exec = (s.mantle_last_exec_ms >= 0) ? (in.now_ms - s.mantle_last_exec_ms) : 0;
+                if (dt_exec < 0) dt_exec = 0;
+                else if (dt_exec > 100) dt_exec = 100;
+                s.mantle_last_exec_ms = in.now_ms;
+                if (s.jump_retries == 0u && in.on_ground && !fatigue_ok && !hold_frozen) {
+                    s.mantle_fatigue_wait_ms += dt_exec;
+                    if (s.mantle_fatigue_wait_ms > 1800) s.mantle_fatigue_wait_ms = 1800;
+                }
+
+#ifdef CORRIDOR_MUTANT_MANTLE_CLOCKS_FROM_APPROACH
+                const int32_t exec_el = in.now_ms - s.link_start_ms;
+#else
+                const int32_t exec_el = (s.mantle_exec_start_ms >= 0) ? (in.now_ms - s.mantle_exec_start_ms) : 0;
+#endif
+                const int32_t exec_budget_ms =
+                    2000 + (s.mantle_fatigue_wait_ms < 1800 ? s.mantle_fatigue_wait_ms : 1800);
+#ifdef CORRIDOR_MUTANT_MANTLE_HOP_LOOPS_TALL
+                const bool tall_retry_impossible = false;
+#else
+                const bool tall_retry_impossible =
+                    (dz > 75.0f) && (s.jump_retries >= 1u) && in.on_ground &&
+                    ((in.now_ms - s.last_jump_pulse_ms) >= 450);
+#endif
+                const bool retries_spent =
+                    tall_retry_impossible ||
+                    ((s.jump_retries >= 3u) && ((in.now_ms - s.last_jump_pulse_ms) >= 450));
+                const bool mantle_timed_out =
+                    !hold_frozen && (s.mantle_exec_start_ms >= 0) && (exec_el >= exec_budget_ms);
+                if (retries_spent || mantle_timed_out) {
+                    ++stats_.proc_fails;
+                    add_avoid_link(s, lk.link_id, in.now_ms, s.link_older);
+                    s.link_phase = PHASE_NONE;
+                    drop_route(s, PlanCause{PlanWhy::kLinkFailed, lk.link_id});
+                    out = CorridorOut{};
+                    return false;
+                }
+
+                // Continuous non-combat mantle facing through alignment, fatigue wait, and airborne jump-hold.
+                const float look_z = fastmove::clampf(lk.land.z, in.origin.z + 36.0f, in.origin.z + 75.0f);
+#ifdef CORRIDOR_MUTANT_MANTLE_DROPS_AIRBORNE_LOOK
+                const bool emit_mantle_look = in.on_ground && (s.jump_retries == 0u);
+#else
+                const bool emit_mantle_look = true;
+#endif
+                if (emit_mantle_look) {
+                    out.has_corridor_look = true;
+                    out.corridor_look_pt = Vec3f{in.origin.x + 64.0f * ax, in.origin.y + 64.0f * ay, look_z};
+                    out.mantle_look_active = true;
+                }
+
+                const float yaw_err = std::fabs(fastmove::angle_clamp_180(in.viewangles.y - lk.yaw));
+#ifdef CORRIDOR_MUTANT_MANTLE_JUMPS_SIDEWAYS
+                (void)yaw_err;
+                const bool yaw_ok = true;
+#else
+                const bool yaw_ok = (yaw_err <= 48.0f);
+#endif
+#ifdef CORRIDOR_MUTANT_MANTLE_EARLY_JUMP
+                (void)abs_across;
+                (void)vel_along;
+                (void)d2_take;
+                const bool close_ok = !is_tall_mantle || (signed_along >= -8.0f);
+#else
+                const bool close_ok = !is_tall_mantle ||
+                                      ((signed_along >= 2.0f) && abs_across <= 14.0f) ||
+                                      (vel_along < 45.0f && abs_across <= 14.0f && d2_take <= 24.0f && exec_el >= 50);
+#endif
+                const bool stance_ok = ((in.pm_flags & 0x3u) == 0u);
+                const bool hands_ok = !in.hold_fire_hands;
+                const uint8_t max_retries =
+#ifdef CORRIDOR_MUTANT_MANTLE_HOP_LOOPS_TALL
+                    3u;
+#else
+                    (dz > 75.0f) ? 1u : 3u;
+#endif
+                uint32_t mf = kFmFlagLink;
+                if (in.on_ground && !hold_frozen && s.jump_retries < max_retries &&
+                    (in.now_ms - s.last_jump_pulse_ms) >= 450 &&
+                    fatigue_ok && yaw_ok && close_ok && stance_ok && hands_ok) {
+                    mf |= kFmFlagJump;
+                    s.jump_pulsed = true;
+                    s.last_jump_pulse_ms = in.now_ms;
+                    ++s.jump_retries;
+                } else if (!in.on_ground && s.jump_pulsed && (in.now_ms - s.last_jump_pulse_ms) <= 350) {
+                    mf |= kFmFlagJump;
+                }
+                out.move_action = MOVE_SET_TARGET;
+                out.move_target = lk.land;
+                out.move_flags = mf;
                 return true;
             }
             const float d2_take = detail::dist2d(in.origin, lk.point);
@@ -1568,6 +1865,7 @@ CorridorOut CorridorStepper::step_bot(int bot_ent, const CorridorIn& in, const C
             cb.bpr_abort(bot_ent, "corridor_idle", cb.user);
         }
         reset_active_goal(s);
+        if (!in.alive) s.last_upward_climb_done_ms = -100000;
 #ifndef CORRIDOR_MUTANT_A_DEATH_KEEPS_FAILED_LINKS
         if (in.mover_memory && !in.alive) s.avoid_count = 0u;  // a spawn or a new round clears them too
 #endif
@@ -1682,6 +1980,14 @@ CorridorOut CorridorStepper::step_bot(int bot_ent, const CorridorIn& in, const C
             }
             // An earlier goal waited for this link, and it has landed or just ended.
             if (s.goal_wait_from_ms >= 0) count_goal_wait(s, in.now_ms);
+            if ((s.link_phase == PHASE_EXECUTE || s.link_phase == PHASE_LADDER_RIDE) &&
+                (s.active_link.link_kind == LINK_LADDER || s.active_link.link_kind == LINK_CATCH) &&
+                (s.active_link.land.z - s.active_link.point.z) > 48.0f &&
+                in.on_ground && !on_ladder &&
+                detail::dist2d(in.origin, s.active_link.land) <= 48.0f &&
+                std::fabs(in.origin.z - s.active_link.land.z) <= 40.0f) {
+                s.last_upward_climb_done_ms = in.now_ms;
+            }
             reset_active_goal(s);
             s.has_goal = true;
             s.goal_seq = in.goal_seq;
@@ -2050,9 +2356,15 @@ CorridorOut CorridorStepper::step_bot(int bot_ent, const CorridorIn& in, const C
             out.move_action = MOVE_FM_OFF;
             return out;
         }
-        if (stuck_dt >= kStuckReplanMs && !s.stuck_replanned) {
+        const bool off_ground_wedged =
+            (nxt.kind == NEXT_WALK) && !in.has_target &&
+            (in.pm_flags & (kPmFrozen | 0xCu)) == 0u &&
+            !in.on_ground && std::fabs(in.velocity.z) <= 25.0f &&
+            (in.velocity.x * in.velocity.x + in.velocity.y * in.velocity.y) < 15.0f * 15.0f;
+        const int32_t stall_replan_ms = off_ground_wedged ? kOffGroundWedgeReplanMs : kStuckReplanMs;
+        if (stuck_dt >= stall_replan_ms && (!s.stuck_replanned || stuck_count < kMaxReplans)) {
             s.stuck_replanned = true;
-            drop_route(s, PlanCause{PlanWhy::kStall, 0u, stuck_dt, kStuckReplanMs});
+            drop_route(s, PlanCause{PlanWhy::kStall, 0u, stuck_dt, stall_replan_ms});
             trace_replan(s, OrderWhy::kWaitReplanStall, tr);
             ++stuck_count;
             ++stats_.stuck_replans;

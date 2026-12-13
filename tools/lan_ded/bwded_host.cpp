@@ -1240,33 +1240,63 @@ int run_selftest() {
         static_a.names.assign(owner_pool.begin(), owner_pool.begin() + 12);
         const int static_ov = pair_overlap12(static_a, static_a);
 
-        // Verify femboy_chance_pct=100 guarantees 1 femboy in first 12, and femboy_chance_pct=0 suppresses femboy
+        // Verify strict match-level femboy policy across 0%, 10% (500 seeds), and 100% (count=6, 17, 24)
+        // plus Nasenbluten classification into femboy_fam so it is gated identically.
         const int fem_fam = find_lean_family_idx("femboy");
-        bool fem_policy_ok = (fem_fam >= 0);
-        for (int t = 0; t < 6 && fem_policy_ok; ++t) {
-            const uint64_t fseed = 0xFE0B010000000001ULL + static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ULL;
-            const GeneratedRoster r100 = generate_session_roster(24, owner_pool, kDefaultOwnerNameSharePct, fseed, 100);
-            int fem12 = 0;
-            for (size_t i = 0; i < 12 && i < r100.names.size(); ++i) {
-                if (classify_name_family(r100.names[i]) == fem_fam) ++fem12;
-            }
+        bool fem_policy_ok = (fem_fam >= 0) &&
+                             (classify_name_family("nasenbluten") == fem_fam) &&
+                             (classify_name_family("Nasenbluten") == fem_fam) &&
+                             (classify_name_family("[TTV] Nasenbluten") == fem_fam) &&
+                             (classify_name_family("KnifeCat") == fem_fam) &&
+                             !is_femboy_name("Kowalski");
+        // 0% -> 0 femboy names across 50 seeds (even with Nasenbluten in owner_pool)
+        for (int t = 0; t < 50 && fem_policy_ok; ++t) {
+            const uint64_t fseed = 0xFE0B000000000001ULL + static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ULL;
             const GeneratedRoster r0 = generate_session_roster(24, owner_pool, kDefaultOwnerNameSharePct, fseed, 0);
-            int fem0 = 0;
             for (const auto& nm : r0.names) {
-                if (classify_name_family(nm) == fem_fam) ++fem0;
+                if (classify_name_family(nm) == fem_fam || is_femboy_name(nm)) fem_policy_ok = false;
             }
-            if (fem12 != 1 || fem0 != 0) fem_policy_ok = false;
         }
+        // 100% -> EXACTLY 1 femboy name for count=6, count=17, and count=24 (never 0, never >=2, not always slot 0)
+        std::set<size_t> fem_slots_6;
+        for (int t = 0; t < 50 && fem_policy_ok; ++t) {
+            const uint64_t fseed = 0xFE0B010000000001ULL + static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ULL;
+            for (size_t cnt : {size_t(6), size_t(17), size_t(24)}) {
+                const GeneratedRoster r100 = generate_session_roster(cnt, owner_pool, kDefaultOwnerNameSharePct, fseed, 100);
+                int fcnt = 0;
+                for (size_t i = 0; i < r100.names.size(); ++i) {
+                    if (classify_name_family(r100.names[i]) == fem_fam || is_femboy_name(r100.names[i])) {
+                        ++fcnt;
+                        if (cnt == 6) fem_slots_6.insert(i);
+                    }
+                }
+                if (fcnt != 1) fem_policy_ok = false;
+            }
+        }
+        if (fem_slots_6.size() < 3) fem_policy_ok = false;  // shuffled, never stuck on slot 0
+        // 10% across 500 seeds -> empirical rate 4%..18% (20..90/500), every lobby has 0 or 1 (never >=2)
+        int fem10_hits = 0;
+        for (int t = 0; t < 500 && fem_policy_ok; ++t) {
+            const uint64_t fseed = 0xFE0B100000000001ULL + static_cast<uint64_t>(t) * 0x9E3779B97F4A7C15ULL;
+            const GeneratedRoster r10 = generate_session_roster(17, owner_pool, kDefaultOwnerNameSharePct, fseed, 10);
+            int fcnt = 0;
+            for (const auto& nm : r10.names) {
+                if (classify_name_family(nm) == fem_fam || is_femboy_name(nm)) ++fcnt;
+            }
+            if (fcnt > 1) fem_policy_ok = false;
+            if (fcnt == 1) ++fem10_hits;
+        }
+        if (fem10_hits < 20 || fem10_hits > 90) fem_policy_ok = false;
 
         char detail[256];
         std::snprintf(detail, sizeof(detail),
-                      "exp_ov=%.3f obs=(%d,%d,%d)/12 static_bad=%d/12 fams=%d/%d spread=(%d,%d,%d) neut=(%d,%d,%d) maxrep=(%d,%d,%d) fem_ok=%d",
+                      "exp_ov=%.3f obs=(%d,%d,%d)/12 static_bad=%d/12 fams=%d/%d spread=(%d,%d,%d) neut=(%d,%d,%d) maxrep=(%d,%d,%d) fem_ok=%d fem10=%d/500",
                       exp_ov, ov01, ov12, ov02, static_ov, fam_ok_count, kLeanFamilyCount,
                       rosters[0].distinct_families_first12, rosters[1].distinct_families_first12,
                       rosters[2].distinct_families_first12,
                       rosters[0].neutral_first12, rosters[1].neutral_first12, rosters[2].neutral_first12,
                       rosters[0].max_family_repeat_first12, rosters[1].max_family_repeat_first12,
-                      rosters[2].max_family_repeat_first12, fem_policy_ok ? 1 : 0);
+                      rosters[2].max_family_repeat_first12, fem_policy_ok ? 1 : 0, fem10_hits);
         check("c18-s7-three-12bot-sessions-overlap-and-spread",
               owner_parsed_ok && fmt_ok && fem_policy_ok && fam_ok_count == kLeanFamilyCount && all_valid && all_spread_ok &&
               static_ov == 12 && ov01 <= 3 && ov12 <= 3 && ov02 <= 3 && exp_ov < 0.2,
@@ -2018,6 +2048,141 @@ int run_selftest() {
               spawned && stopped && !exited_gracefully && !pid_alive(hung_pid));
     }
 
+    // Case 35: Dual-manifest v2 (manifest.json + data_manifest.json) + Core-owned botchat.default.txt
+    // plus backwards-compatible legacy v1 verification.
+    {
+        const auto write_core_v2 = [&](const fs::path& root, int min_mdv,
+                                       bool include_data_manifest, int mdv,
+                                       const std::string& extra_dm_entry = "") {
+            const fs::path b = root / "plugins" / "bwded";
+            fs::create_directories(b / "data", ec);
+            fs::create_directories(root / "storage" / "iw5" / "admin", ec);
+            write_file_atomic(root / "storage" / "iw5" / "z_svr_bots.iwd", "fake-pack");
+            write_file_atomic(b / "botnav.dll.bin", "FAKE_BOTNAV_V2");
+            write_file_atomic(b / "botplay_adapter.gsc", "// adapter v2\n");
+            write_file_atomic(b / "botchat.default.txt", "gg\nhf\n");
+            write_file_atomic(b / "nextmatch.json", "{\"bots_nm_n\":\"1\",\"bots_nm_m0\":\"mp_paris Resistance\"}\n");
+            write_file_atomic(b / "data" / "mp_paris.bna", "FAKE_BNA_V2");
+
+            JsonVal core = JsonVal::make_obj();
+            core.obj["version"] = JsonVal::make_int(2);
+            core.obj["core_version"] = JsonVal::make_str("1.2.0");
+            core.obj["min_map_data_version"] = JsonVal::make_int(min_mdv);
+            JsonVal cf = JsonVal::make_obj();
+            cf.obj["botnav.dll.bin"] = JsonVal::make_str(sha256_file(b / "botnav.dll.bin"));
+            cf.obj["botplay_adapter.gsc"] = JsonVal::make_str(sha256_file(b / "botplay_adapter.gsc"));
+            cf.obj["botchat.default.txt"] = JsonVal::make_str(sha256_file(b / "botchat.default.txt"));
+            core.obj["files"] = std::move(cf);
+            write_file_atomic(b / "manifest.json", json_dump(core) + "\n");
+
+            if (include_data_manifest) {
+                JsonVal dm = JsonVal::make_obj();
+                dm.obj["version"] = JsonVal::make_int(1);
+                dm.obj["map_data_version"] = JsonVal::make_int(mdv);
+                JsonVal df = JsonVal::make_obj();
+                df.obj["data/mp_paris.bna"] = JsonVal::make_str(sha256_file(b / "data" / "mp_paris.bna"));
+                df.obj["nextmatch.json"] = JsonVal::make_str(sha256_file(b / "nextmatch.json"));
+                if (!extra_dm_entry.empty()) {
+                    df.obj[extra_dm_entry] = JsonVal::make_str(sha256_file(b / "botnav.dll.bin"));
+                }
+                dm.obj["files"] = std::move(df);
+                write_file_atomic(b / "data_manifest.json", json_dump(dm) + "\n");
+            }
+        };
+
+        // 35a. v2 happy path: verifies both manifests, copies plugins/bwded/botchat.default.txt -> plugins/botnav/botchat.default.txt
+        const fs::path r35a = tmp / "c35a";
+        write_core_v2(r35a, 1, true, 2);
+        const SessionLayout l35a = make_layout(r35a, 27567, "mp_paris", "bw_session_27567");
+        SessionRequest req35;
+        req35.port = 27567; req35.map_name = "mp_paris"; req35.gametype = "war"; req35.recipe_name = "bw_session_27567";
+        Manifest mf35a; SessionMarker mk35a; std::string err35a;
+        const bool ok_pre = preflight(l35a, req35, &mf35a, &err35a, false);
+        const bool ok_stg = ok_pre && stage_session(l35a, req35, mf35a, &mk35a, &err35a);
+        const bool chat_copied = fs::is_regular_file(l35a.data_dir / "botchat.default.txt", ec) &&
+                                 sha256_file(l35a.data_dir / "botchat.default.txt") == sha256_file(l35a.bundle_dir / "botchat.default.txt");
+        const bool bna_copied = fs::is_regular_file(l35a.data_dir / "mp_paris.bna", ec);
+        const TakeOutReport rep35a = take_out(l35a, mk35a, {}, 2, 10);
+        check("c35a-dual-manifest-v2-happy-path",
+              ok_pre && ok_stg && mf35a.version == 2 && mf35a.has_data_manifest &&
+              mf35a.core_version == "1.2.0" && mf35a.map_data_version == 2 &&
+              chat_copied && bna_copied && rep35a.errors.empty() && root_has_zero_staged(l35a),
+              err35a);
+
+        // 35b. v2 missing data_manifest.json fails preflight with clear Map Data Pack missing error
+        const fs::path r35b = tmp / "c35b";
+        write_core_v2(r35b, 1, false, 0);
+        const SessionLayout l35b = make_layout(r35b, 27568, "mp_paris", "bw_session_27568");
+        Manifest mf35b; std::string err35b;
+        const bool ok35b = load_and_verify_manifest(l35b, &mf35b, &err35b);
+        check("c35b-v2-missing-data-manifest-refused",
+              !ok35b && err35b.find("Map Data Pack missing") != std::string::npos, err35b);
+
+        // 35c. Reject duplicate key, non-data path, path traversal, and outdated map_data_version
+        const fs::path r35c_nondata = tmp / "c35c_nondata";
+        write_core_v2(r35c_nondata, 1, true, 2, "botnav.dll.bin");
+        Manifest mf_tmp; std::string err_nondata;
+        const bool ok_nondata = load_and_verify_manifest(make_layout(r35c_nondata, 27569, "mp_paris", "r"), &mf_tmp, &err_nondata);
+
+        const fs::path r35c_dup = tmp / "c35c_dup";
+        write_core_v2(r35c_dup, 1, true, 2);
+        {
+            const fs::path b = r35c_dup / "plugins" / "bwded";
+            std::string mtxt;
+            read_file_text(b / "manifest.json", &mtxt);
+            JsonVal mj;
+            json_parse(mtxt, &mj);
+            mj.obj["files"].obj["nextmatch.json"] = JsonVal::make_str(sha256_file(b / "nextmatch.json"));
+            write_file_atomic(b / "manifest.json", json_dump(mj) + "\n");
+        }
+        std::string err_dup;
+        const bool ok_dup = load_and_verify_manifest(make_layout(r35c_dup, 27569, "mp_paris", "r"), &mf_tmp, &err_dup);
+
+        const fs::path r35c_trav = tmp / "c35c_trav";
+        write_core_v2(r35c_trav, 1, true, 2, "data/../evil.bna");
+        std::string err_trav;
+        const bool ok_trav = load_and_verify_manifest(make_layout(r35c_trav, 27569, "mp_paris", "r"), &mf_tmp, &err_trav);
+
+        const fs::path r35c_old = tmp / "c35c_old";
+        write_core_v2(r35c_old, 3, true, 2);
+        std::string err_old;
+        const bool ok_old = load_and_verify_manifest(make_layout(r35c_old, 27569, "mp_paris", "r"), &mf_tmp, &err_old);
+
+        check("c35c-v2-rejects-unsafe-dup-outdated-data-manifest",
+              !ok_nondata && !ok_dup && !ok_trav && !ok_old &&
+              err_dup.find("duplicate") != std::string::npos &&
+              err_old.find("outdated") != std::string::npos,
+              "nondata=" + err_nondata + " dup=" + err_dup + " trav=" + err_trav + " old=" + err_old);
+
+        // 35d. Legacy v1 manifest with data/botchat.default.txt and no data_manifest.json keeps working unchanged
+        const fs::path r35d = tmp / "c35d";
+        make_fake_root(r35d);
+        write_file_atomic(r35d / "plugins" / "bwded" / "data" / "mp_paris.bna", "legacy paris bna\n");
+        write_file_atomic(r35d / "plugins" / "bwded" / "data" / "botchat.default.txt", "legacy chat\n");
+        {
+            const fs::path b = r35d / "plugins" / "bwded";
+            JsonVal j = JsonVal::make_obj();
+            j.obj["version"] = JsonVal::make_int(1);
+            JsonVal f = JsonVal::make_obj();
+            f.obj["botnav.dll.bin"] = JsonVal::make_str(sha256_file(b / "botnav.dll.bin"));
+            f.obj["bottickfix.dll.bin"] = JsonVal::make_str(sha256_file(b / "bottickfix.dll.bin"));
+            f.obj["botplay_adapter.gsc"] = JsonVal::make_str(sha256_file(b / "botplay_adapter.gsc"));
+            f.obj["data/mp_paris.bna"] = JsonVal::make_str(sha256_file(b / "data" / "mp_paris.bna"));
+            f.obj["data/botchat.default.txt"] = JsonVal::make_str(sha256_file(b / "data" / "botchat.default.txt"));
+            j.obj["files"] = std::move(f);
+            write_file_atomic(b / "manifest.json", json_dump(j) + "\n");
+        }
+        const SessionLayout l35d = make_layout(r35d, 27570, "mp_paris", "bw_session_27570");
+        req35.port = 27570; req35.recipe_name = "bw_session_27570";
+        Manifest mf35d; SessionMarker mk35d; std::string err35d;
+        const bool ok35d = preflight(l35d, req35, &mf35d, &err35d, false) &&
+                           stage_session(l35d, req35, mf35d, &mk35d, &err35d);
+        const bool v1_chat_ok = fs::is_regular_file(l35d.data_dir / "botchat.default.txt", ec);
+        take_out(l35d, mk35d, {}, 2, 10);
+        check("c35d-legacy-v1-manifest-backwards-compat",
+              ok35d && mf35d.version == 1 && !mf35d.has_data_manifest && v1_chat_ok, err35d);
+    }
+
     fs::remove_all(tmp, ec);
     std::printf("SELFTEST: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;
@@ -2076,13 +2241,22 @@ int run_bundle_selftest(const fs::path& source) {
     size_t right = 0;
     std::map<std::string, size_t> by_map;
     size_t longest = 0;
+    bool has_data_chat = false;
     for (const auto& [rel, sha] : mf.files) {
         const std::string name = data_entry_name(rel);
         if (name.empty()) continue;
+        if (name == "botchat.default.txt") has_data_chat = true;
         ++listed;
         if (sha256_file(l.data_dir / name) == sha) ++right;
         if (name.rfind("mp_", 0) == 0) ++by_map[name.substr(0, name.find('.'))];
         longest = std::max(longest, ("FAILED: " + no_server("Damaged file: " + rel)).size());
+    }
+    if (!has_data_chat) {
+        auto rcit = mf.files.find("botchat.default.txt");
+        if (rcit != mf.files.end()) {
+            ++listed;
+            if (sha256_file(l.data_dir / "botchat.default.txt") == rcit->second) ++right;
+        }
     }
     const size_t placed = tree_hashes(l.data_dir).size();
     check("every listed data file placed, with its hash", listed > 0 && right == listed && placed == listed + 1,

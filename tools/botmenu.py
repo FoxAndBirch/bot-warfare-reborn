@@ -54,6 +54,11 @@ RE_LUA_INT_DVAR_AS_STRING = re.compile(
     r'(party_partyPlayerCountNum|party_maxplayers|sv_maxclients|dedicated|cl_ingame)'
     r'["\']\s*\)'
 )
+# Custom set-created BWR/bot dvars are type-7 strings; Game.GetDvarInt returns dvar->current.integer
+# (the raw const char* string-pool pointer address, NOT atoi(str)). Must use Game.GetDvarString.
+RE_LUA_CUSTOM_DVAR_AS_INT = re.compile(
+    r'Game\.GetDvarInt\s*\(\s*["\']((?:bw_|bots_|bwig_|bwnm_)[A-Za-z0-9_]+)["\']\s*\)'
+)
 # Per-frame Kaguya C++->Lua callbacks leak VA on Plutonium IW5; show/hide via SetRect instead.
 RE_LUA_ISVISIBLE = re.compile(r":IsVisible\s*\(")
 RE_LUA_ONFRAME = re.compile(r":OnFrame\s*\(")
@@ -65,6 +70,9 @@ RE_LUA_LOCAL_MENU_NEW = re.compile(r"\blocal\s+([A-Za-z_][A-Za-z0-9_]*)\s*=\s*UI
 RE_LUA_SETPOPUP_TRUE = re.compile(r":SetPopup\s*\(\s*true\s*\)")
 # -scores is only in the keybind action table, not a Cmd_AddCommand console command.
 RE_LUA_EXEC_MINUS_SCORES = re.compile(r'Game\.ExecuteCommand\s*\([^)\n]*-scores')
+# IW5 color codes ^0 (black), ^8 (map/faction team color, turns black in lobbies), and ^9 (dark grey)
+# become unreadable on dark menu cards; shipped UI strings must use ^7/^3/^2 instead.
+RE_LUA_DARK_COLOR_CODE = re.compile(r"\^[089]")
 RE_NM_MAP_ROW = re.compile(r'\{\s*id\s*=\s*"([^"]+)"\s*,\s*name\s*=\s*"([^"]+)"\s*\}')
 RE_NM_MODE_ROW = re.compile(r'\{\s*id\s*=\s*"([^"]+)"\s*,\s*name\s*=\s*"([^"]+)"\s*,\s*short\s*=\s*"([^"]+)"\s*\}')
 
@@ -773,6 +781,46 @@ def strip_lua_comments_and_strings(source: str) -> list[tuple[int, str]]:
     return out
 
 
+def _lua_string_literals(source: str) -> list[tuple[int, str]]:
+    """Return (1-based line_no, quoted_string_body) for every string literal outside Lua comments."""
+    out: list[tuple[int, str]] = []
+    in_block = False
+    for lineno, raw in enumerate(source.splitlines(), 1):
+        i = 0
+        n = len(raw)
+        while i < n:
+            if in_block:
+                end_pos = raw.find("]]", i)
+                if end_pos < 0:
+                    break
+                in_block = False
+                i = end_pos + 2
+                continue
+            ch = raw[i]
+            if ch == "-" and i + 1 < n and raw[i + 1] == "-":
+                if raw[i + 2 : i + 4] == "[[":
+                    in_block = True
+                    i += 4
+                    continue
+                break
+            if ch in ('"', "'"):
+                q = ch
+                i += 1
+                start = i
+                while i < n:
+                    if raw[i] == "\\" and i + 1 < n:
+                        i += 2
+                        continue
+                    if raw[i] == q:
+                        out.append((lineno, raw[start:i]))
+                        i += 1
+                        break
+                    i += 1
+                continue
+            i += 1
+    return out
+
+
 def lua_source_problems(label: str, source: str) -> list[str]:
     """Enforce zero-stdlib core Lua 5.3 + proper GetDvarInt usage for Plutonium IW5 UI scripts."""
     problems: list[str] = []
@@ -822,10 +870,23 @@ def lua_source_problems(label: str, source: str) -> list[str]:
                 f"{label}:{lineno}: engine int dvar '{m.group(1)}' read via Game.GetDvarString "
                 "(must use Game.GetDvarInt)"
             )
+        m_custom = RE_LUA_CUSTOM_DVAR_AS_INT.search(code_line)
+        if m_custom:
+            problems.append(
+                f"{label}:{lineno}: custom type-7 string dvar '{m_custom.group(1)}' read via Game.GetDvarInt "
+                "(returns string pointer address, not integer; must use Game.GetDvarString)"
+            )
         if RE_LUA_EXEC_MINUS_SCORES.search(code_line):
             problems.append(
                 f"{label}:{lineno}: forbidden Game.ExecuteCommand('-scores') "
                 "(-scores is keybind-only, not a console command; bwded.dll calls CG_ScoresUp(0))"
+            )
+    for lineno, body in _lua_string_literals(source):
+        m_dark = RE_LUA_DARK_COLOR_CODE.search(body)
+        if m_dark:
+            problems.append(
+                f"{label}:{lineno}: forbidden dark/team-dependent IW5 color code '{m_dark.group(0)}' "
+                "in UI string (^0/^8/^9 turn unreadable on dark cards; use ^7/^3/^2 instead)"
             )
     return problems
 
@@ -1214,8 +1275,8 @@ menu_flip( dvar, now )
     print(f"  {'PASS' if read_default_ok else 'FAIL'}  parses read-time-default menu row")
     lua_clean = not lua_source_problems(
         "clean.lua",
-        '-- type(x) tonumber(x) string.gsub math.floor\n'
-        'local s = "pairs(t) os.clock()"\n'
+        '-- type(x) tonumber(x) string.gsub math.floor ^0 ^8 ^9\n'
+        'local s = "pairs(t) os.clock() ^7white ^3amber ^2green"\n'
         'local n = Game.GetDvarInt("party_partyPlayerCountNum")\n'
         'local t = "" .. n\n',
     )
@@ -1234,8 +1295,13 @@ menu_flip( dvar, now )
         'banner:OnFrame(fn)\n'
         'row:SetRect(-281.333, 35, 281, 19.5, 3, 1)\n'
         'local m = UI.MenuOverlay.new("menu_xboxlive_privatelobby")\n'
-        'Game.ExecuteCommand("-scores")\n',
-    )) == 14
+        'Game.ExecuteCommand("-scores")\n'
+        'local clk = Game.GetDvarInt("bw_lobby_clock_ms")\n'
+        'local fill = Game.GetDvarInt("bots_manage_fill")\n'
+        'local c0 = "^0black"\n'
+        'local c8 = "^8team"\n'
+        'local c9 = "^9grey"\n',
+    )) == 19
     lua_guard_ok = lua_clean and lua_catches_stdlib
     print(f"  {'PASS' if lua_guard_ok else 'FAIL'}  enforces zero-stdlib Plutonium Lua & GetDvarInt gate")
     nm_good = not nextmatch_lua_problems(

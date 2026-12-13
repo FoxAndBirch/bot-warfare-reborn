@@ -274,6 +274,9 @@ struct PlannerIn {
     float    flinch_view_kick_scale = 1.0f;  // engine gclient+0x584 (0.5f with Focus proficiency, 1.0f normal)
     float    ambush_initial_err_deg = 0.0f;  // one-shot hit-time ambush turn angle (>25 deg)
     float    ambush_initial_dir_yaw = 0.0f;  // signed hit-time yaw delta toward attacker
+    bool     mantle_look_active = false;     // non-combat mantle facing priority (below live combat, above Tier-4/lost-sight)
+    bool     is_c4death = false;             // Dead Man's Hand detonator (c4death_mp: clip=0, 400 u omnidirectional blast)
+    bool     c4death_ally_in_blast = false;  // Hardcore FF-on: living teammate within 400 u of in.origin
 
 #ifdef BODY_MUTANT_KILLTAIL_SNAPPED_TO_RESPAWN
     // Mutant-only hook: simulates reading a respawned entity's new origin during kill_tail!
@@ -301,6 +304,7 @@ enum SecondarySwapReason : uint8_t {
     SWAP_LMG_EMPTY_RUSH      = 5u,  // Heavy LMG caught empty/low in CQC rush instead of 5 s box reload
     SWAP_LAUNCHER_CLOSE_RUSH = 6u,  // Offensive launcher caught inside launcher_safe_dist -> swap to gun
     SWAP_SHORT_GUN_OUT_OF_RNG = 7u, // Wasteland: short-range gun past 1.35x reach -> longer secondary
+    SWAP_LAST_STAND_UNUSABLE = 8u,  // Final Stand downed with Riot Shield, non-gun launcher, or empty primary
 };
 
 constexpr float kSniperCloseRushDistU  = 320.0f;
@@ -974,6 +978,15 @@ private:
         bool       kill_tail_latched = false;
         Vec3f      kill_tail_frozen_pt{};
         int32_t    kill_tail_until_ms = 0;
+        bool       had_live_vis_for_kill = false;
+        bool       last_live_firing = false;
+        bool       last_live_want_ads = false;
+        bool       last_live_fire_midfire_ok = false;
+        float      last_live_fire_cone_req = 0.99f;
+        bool       has_last_live_aim_pt = false;
+        Vec3f      last_live_aim_pt{};
+        float      last_live_comfort_p = 0.0f;
+        float      last_live_comfort_y = 0.0f;
         bool       post_kill_dip_active = false;
         Vec3f      post_kill_dip_pt{};
         int32_t    post_kill_dip_until_ms = 0;
@@ -1044,6 +1057,18 @@ private:
         int32_t    last_sg_fire_ent = -1;
         uint32_t   rng_state = 0x9E3779B9u;
     };
+
+    static void reset_kill_tail_continuity(SlotState& s) noexcept {
+        s.had_live_vis_for_kill = false;
+        s.last_live_firing = false;
+        s.last_live_want_ads = false;
+        s.last_live_fire_midfire_ok = false;
+        s.last_live_fire_cone_req = 0.99f;
+        s.has_last_live_aim_pt = false;
+        s.last_live_aim_pt = Vec3f{};
+        s.last_live_comfort_p = 0.0f;
+        s.last_live_comfort_y = 0.0f;
+    }
 
     static void reset_panic_state(SlotState& s) noexcept {
         s.panic_fire_start_ms = -1;
@@ -1186,6 +1211,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         s.tier4_saccade_valid = false;
         s.air_firing = false;
         s.smoke_spray_end_ms = 0;
+        reset_kill_tail_continuity(s);
         s.last_view_tier = VIEW_YIELD_REMOTE;
         if (is_remote) ++stats_.remote_yields;
         out_slot.aim_plan = plan;
@@ -1216,6 +1242,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         s.tier4_saccade_valid = false;
         s.air_firing = false;
         s.smoke_spray_end_ms = 0;
+        reset_kill_tail_continuity(s);
         s.last_view_tier = VIEW_HARD_MOVEMENT_LOCK;
         ++stats_.hard_locks;
         state_out.goal_status = kGoalStatusLinkActive;
@@ -1247,6 +1274,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         s.tier4_saccade_valid = false;
         s.air_firing = false;
         s.smoke_spray_end_ms = 0;
+        reset_kill_tail_continuity(s);
         s.last_view_tier = VIEW_HANDS_HARD_OVERRIDE;
         out_slot.aim_plan = plan;
         out_slot.btn_cmd = bcmd;
@@ -1274,6 +1302,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         s.unscoping_to_turn = false;
         s.burst_reset_until_ms = 0;
         s.air_firing = false;
+        reset_kill_tail_continuity(s);
         ++s.plan_seq;
 #endif
         s.last_is_air = in.is_air;
@@ -1289,10 +1318,15 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
     const bool prone = (in.pm_flags & 0x1u) != 0u;
     const bool crouch = (in.pm_flags & 0x2u) != 0u;
 
-    // Frozen-3D kill_tail check (never touches respawned victim coordinates!; strictly OFF in OIC W2)
-    const bool kt_live = !flashed && !in.oic_one_shot && in.kill_tail_active && (in.now_ms < in.kill_tail_until_ms) &&
-                         (in.clip_ammo > 0) && !in.is_riotshield;
+    // Frozen-3D kill_tail check (never touches respawned victim coordinates!; strictly OFF in OIC W2 and c4death)
+    const bool kt_live = !flashed && !in.oic_one_shot && !in.is_c4death && in.kill_tail_active &&
+                         (in.now_ms < in.kill_tail_until_ms) && (in.clip_ammo > 0) && !in.is_riotshield;
+#ifdef BODY_MUTANT_MANTLE_OVERRIDDEN_BY_LOST_SIGHT
     const bool target_vis_live = !flashed && in.has_target && in.target_visible;
+#else
+    const bool target_vis_live = !flashed && in.has_target && in.target_visible &&
+                                 !(in.mantle_look_active && in.oor_hold_fire_stalk);
+#endif
     // After-fire and its point only count for the enemy at whom the bot fired, and only in that life. Before, it
     // turned back to the enemy before this one, and even fired there (step 1).
 #if defined(BODY_MUTANT_AFTER_FIRE_AT_THE_LAST_ENEMY)
@@ -1311,20 +1345,27 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
     const bool lost_hold_over = in.lost_hold_ms >= 0 && in.target_no_trace_ms > in.lost_hold_ms &&
                                 !(after_own && in.now_ms < s.after_until_ms);
 #endif
+#ifdef BODY_MUTANT_MANTLE_OVERRIDDEN_BY_LOST_SIGHT
     const bool target_lost_look = !flashed && in.has_target && !in.target_visible &&
                                   (in.target_no_trace_ms > 0) &&
                                   (in.target_no_trace_ms <= prof.no_trace_look_ms) && !lost_hold_over;
+#else
+    const bool target_lost_look = !flashed && !in.mantle_look_active && in.has_target && !in.target_visible &&
+                                  (in.target_no_trace_ms > 0) &&
+                                  (in.target_no_trace_ms <= prof.no_trace_look_ms) && !lost_hold_over;
+#endif
 
     // v3 Step 1: 150-200 ms Post-Kill Settle Dip (trigger up, subtle downward mouse relax!)
     if (!target_vis_live && !target_lost_look && !kt_live && s.kill_tail_latched) {
         s.kill_tail_latched = false;
+        reset_kill_tail_continuity(s);
         s.post_kill_dip_active = true;
         s.post_kill_dip_pt = s.kill_tail_frozen_pt;
         s.post_kill_dip_until_ms = in.now_ms + 175;
         ++s.plan_seq;
     }
-    const bool post_kill_dip_live = !flashed && !target_vis_live && !target_lost_look && !kt_live &&
-                                    s.post_kill_dip_active && (in.now_ms < s.post_kill_dip_until_ms);
+    const bool post_kill_dip_live = !flashed && !in.mantle_look_active && !target_vis_live && !target_lost_look &&
+                                    !kt_live && s.post_kill_dip_active && (in.now_ms < s.post_kill_dip_until_ms);
     if (target_vis_live || target_lost_look || kt_live || !post_kill_dip_live) {
         if (!post_kill_dip_live) s.post_kill_dip_active = false;
     }
@@ -1498,6 +1539,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             return state_out;
         }
 
+        bool kt_was_firing = false;
         if (target_vis_live) {
             s.kill_tail_latched = false;
             s.post_kill_dip_active = false;
@@ -1525,6 +1567,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 s.unscoping_to_turn = false;  // reset on target change
                 s.melee_panic_since_ms = -1;
                 reset_panic_state(s);
+                reset_kill_tail_continuity(s);
             }
             state_out.target_ent = in.target_ent;
             if (!in.is_air) {
@@ -1564,6 +1607,9 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 aim_pt.z -= in.target_is_crouched ? 2.5f : 5.0f;
             }
 #endif
+            s.had_live_vis_for_kill = true;
+            s.has_last_live_aim_pt = true;
+            s.last_live_aim_pt = aim_pt;
 
             float tp = 0.0f, ty = 0.0f;
             planner_detail::vec_to_angles(planner_detail::v3_sub(aim_pt, pred_eye), tp, ty);
@@ -1609,7 +1655,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 // Restored p.spin 360 flair (Quickscoper/Gremlin on unaware targets; 0% on Unc calm_feet)
                 const bool calm_feet_spin = prof.has_skill_v32 && prof.skill_v32.calm_feet;
                 if (prof.use_sheet && prof.has_style_v2 && prof.style_v2.spin_360_pct > 0u &&
-                    !calm_feet_spin && in.target_unaware && !in.is_air &&
+                    !calm_feet_spin && !last_stand && !in.is_c4death && in.target_unaware && !in.is_air &&
                     dist_sq >= 180.0f * 180.0f && in.clip_ammo > 0) {
                     std::uint32_t sh = (s.plan_seq * 2654435761u) ^
                                        (static_cast<std::uint32_t>(in.target_ent) * 2246822519u) ^
@@ -1899,8 +1945,13 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
 #else
                 const float deg_sc = dcp.spread_mult;
 #endif
-                tp = detail::clamp_pitch(tp + s.latched_comfort_p * deg_sc);
-                ty = fastmove::angle_clamp_180(ty + s.latched_comfort_y * deg_sc);
+                s.last_live_comfort_p = s.latched_comfort_p * deg_sc;
+                s.last_live_comfort_y = s.latched_comfort_y * deg_sc;
+                tp = detail::clamp_pitch(tp + s.last_live_comfort_p);
+                ty = fastmove::angle_clamp_180(ty + s.last_live_comfort_y);
+            } else {
+                s.last_live_comfort_p = 0.0f;
+                s.last_live_comfort_y = 0.0f;
             }
             // Apply beginner miss offset (walks linearly to 0 over miss_walk_ms while firing).
             if (!in.is_launcher && prof.use_sheet && prof.sheet.miss_side_u > 0.0f && prof.sheet.miss_walk_ms > 0) {
@@ -2067,7 +2118,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             // Frozen-3D kill_confirm_delay point (structurally ZERO entnum chase!)
             if (!s.kill_tail_latched) {
                 s.kill_tail_latched = true;
-                s.kill_tail_frozen_pt = in.kill_tail_pt;
+                s.kill_tail_frozen_pt = s.has_last_live_aim_pt ? s.last_live_aim_pt : in.kill_tail_pt;
                 s.kill_tail_until_ms = in.kill_tail_until_ms;
             }
             aim_pt = s.kill_tail_frozen_pt;
@@ -2080,13 +2131,16 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             dist_sq = planner_detail::v3_len_sq(planner_detail::v3_sub(aim_pt, in.eye));
             float tp = 0.0f, ty = 0.0f;
             planner_detail::vec_to_angles(planner_detail::v3_sub(aim_pt, in.eye), tp, ty);
-            plan.target_pitch = detail::clamp_pitch(tp + in.recoil_pitch_off);
-            plan.target_yaw = fastmove::angle_clamp_180(ty + in.recoil_yaw_off);
+            plan.target_pitch = detail::clamp_pitch(
+                tp + (s.has_last_live_aim_pt ? s.last_live_comfort_p : 0.0f) + in.recoil_pitch_off);
+            plan.target_yaw = fastmove::angle_clamp_180(
+                ty + (s.has_last_live_aim_pt ? s.last_live_comfort_y : 0.0f) + in.recoil_yaw_off);
             plan.target_vel_pitch = 0.0f;
             plan.target_vel_yaw = 0.0f;
             bcmd.kill_tail_until_ms = s.kill_tail_until_ms;
             state_out.body_flags |= kBodyFlagKillTailActive;
-            allow_tail_fire = true;
+            kt_was_firing = !s.had_live_vis_for_kill || s.last_live_firing;
+            allow_tail_fire = kt_was_firing;
             ++stats_.kill_tail_plans;
         } else {
             // Lost target: hold frozen after_point through no_trace_look_ms / shoot_after_ms, but only if the bot
@@ -2097,7 +2151,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             planner_detail::vec_to_angles(planner_detail::v3_sub(aim_pt, in.eye), tp, ty);
             plan.target_pitch = detail::clamp_pitch(tp + in.recoil_pitch_off);
             plan.target_yaw = fastmove::angle_clamp_180(ty + in.recoil_yaw_off);
-            allow_tail_fire = !in.oic_one_shot && after_own && (in.now_ms < s.after_until_ms);
+            allow_tail_fire = !in.oic_one_shot && !in.is_c4death && after_own && (in.now_ms < s.after_until_ms);
         }
 
         // Apply latched ABCurves-ProDMP v3 parameters (guaranteed deterministic for this plan_seq!)
@@ -2236,9 +2290,15 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         }
 
         // ---- Combat Buttons Decision (yielded completely when hold_fire_hands == 1)
+        bool live_midfire_allow = false;
+        float live_cone_req = 0.99f;
+        bool live_can_fire = false;
         if (!hold_fire_hands) {
             bcmd.combat_btn_active = 1u;
-            const bool can_ads_weap = !in.is_shotgun && !in.is_akimbo && !in.is_riotshield &&
+            if (in.is_c4death) {
+                bcmd.fire_btn_mask = kCombatBtnAttack;
+            }
+            const bool can_ads_weap = !in.is_shotgun && !in.is_akimbo && !in.is_riotshield && !in.is_c4death &&
                                       ((in.fire_policy & kFirePolicyAllowAds) != 0u);
             float hip2 = (cfg_.noads_dist * in.cal_hip) * (cfg_.noads_dist * in.cal_hip);
             if (in.has_steady_aim) hip2 *= 1.4f;
@@ -2268,10 +2328,11 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 if (panic_sniper_noscope || panic_launcher_bypass) {
                     want_ads = false;
                 }
+                s.last_live_want_ads = want_ads;
                 if (want_ads) s.ads_seen = true;
                 if (!orient_only || !want_ads) s.prev_pre_ads = false;
             } else if (kt_live) {
-                want_ads = can_ads_weap && s.ads_seen;
+                want_ads = can_ads_weap && (s.had_live_vis_for_kill ? s.last_live_want_ads : s.ads_seen);
                 s.prev_pre_ads = false;
             } else {
                 want_ads = can_ads_weap && s.ads_seen && (in.target_no_trace_ms <= prof.no_trace_ads_ms);
@@ -2306,8 +2367,19 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 bcmd.hold_mask |= kCombatBtnHoldBreath;
             }
 
-            // Instantaneous aim cone dot against live view
-            const float dot = planner_detail::cone_dot_angles(aim_pt, in.eye, cur_p, cur_y);
+            // Instantaneous aim cone dot against authoritative viewangles when prone / Last Stand
+            // (or when live_view diverges >3 deg from engine viewangles due to prone clamp).
+#ifdef BODY_MUTANT_PRONE_DOT_USES_UNCLAMPED_VIEW
+            const float fire_view_p = cur_p;
+            const float fire_view_y = cur_y;
+#else
+            const bool use_engine_fire_view =
+                prone || last_stand ||
+                (std::fabs(fastmove::angle_clamp_180(cur_y - in.viewangles.y)) > 3.0f);
+            const float fire_view_p = use_engine_fire_view ? in.viewangles.x : cur_p;
+            const float fire_view_y = use_engine_fire_view ? in.viewangles.y : cur_y;
+#endif
+            const float dot = planner_detail::cone_dot_angles(aim_pt, in.eye, fire_view_p, fire_view_y);
 #ifdef BODY_MUTANT_DOUBLE_TAX_1000MS
             // Mutant M6: ignores target_fire_ready (Eyes already paid notice floor) -> double reaction_ms tax!
             const bool reaction_ok = target_vis_live ? (!orient_only && (in.target_trace_ms > prof.reaction_ms)) : allow_tail_fire;
@@ -2370,7 +2442,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 const bool panic_ready = !blind_corner_panic || mp.panic_hesitation_ms <= 0 ||
                                          (s.melee_panic_since_ms >= 0 &&
                                           (in.now_ms - s.melee_panic_since_ms) >= mp.panic_hesitation_ms);
-                if (!in.is_air && target_vis_live && !orient_only && reaction_ok &&
+                if (!in.is_air && !last_stand && !in.is_c4death && target_vis_live && !orient_only && reaction_ok &&
                     ((in.fire_policy & kFirePolicyAllowMelee) != 0u) &&
                     dot > melee_cone_req && in_melee_reach && panic_ready && in.now_ms >= s.melee_next_ms) {
                     ++s.pulse_gen;
@@ -2431,18 +2503,47 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             const bool spin_hold_fire = state_out.spin_360_active &&
                                         ((in.now_ms - s.spin_360_start_ms) < 270);
 
-            // Gunfire gate
-            bool can_fire = !did_melee && !orient_only && !spin_hold_fire && reaction_ok &&
-                            ((in.fire_policy & kFirePolicyAllowFire) != 0u) &&
-                            (in.clip_ammo > 0) && (!in.is_reloading || shell_snap_cancel) && !in.is_riotshield;
-            if (can_fire) {
-                // Range gate (_bot_trigger.gsc:88-97)
-                if (in.is_shotgun) {
-                    const float r = cfg_.max_shotgun_dist * in.cal_reach;
-                    if (dist_sq > r * r) can_fire = false;
-                } else if (in.is_akimbo) {
-                    const float r = cfg_.max_akimbo_dist * in.cal_range;
-                    if (dist_sq > r * r) can_fire = false;
+            // Gunfire / Dead Man's Hand detonation gate
+            bool can_fire = false;
+            if (in.is_c4death) {
+                can_fire = !did_melee && !orient_only && !spin_hold_fire && reaction_ok &&
+                           target_vis_live && ((in.fire_policy & kFirePolicyAllowFire) != 0u);
+                if (can_fire) {
+                    // True 3D blast sphere from in.origin (stock radiusdamage(self.origin, 400, 100, 100, self),
+                    // detonateDelay = 230 ms).
+                    const float c4_dx = in.target_pt.x - in.origin.x;
+                    const float c4_dy = in.target_pt.y - in.origin.y;
+                    const float c4_dz = in.target_pt.z - in.origin.z;
+                    const float c4_dist_now = std::sqrt(c4_dx * c4_dx + c4_dy * c4_dy + c4_dz * c4_dz);
+                    const float c4_px = (in.target_pt.x + in.target_vel.x * 0.23f) - in.origin.x;
+                    const float c4_py = (in.target_pt.y + in.target_vel.y * 0.23f) - in.origin.y;
+                    const float c4_pz = (in.target_pt.z + in.target_vel.z * 0.23f) - in.origin.z;
+                    const float c4_dist_pred = std::sqrt(c4_px * c4_px + c4_py * c4_py + c4_pz * c4_pz);
+                    const bool c4_under_fire = in.target_firing_at_me ||
+                        (in.now_ms >= in.took_damage_ms && (in.now_ms - in.took_damage_ms) <= 500);
+                    bool c4_in_blast = false;
+                    if (in.target_head_only_peek && (in.target_pt.z > in.origin.z + 36.0f)) {
+                        c4_in_blast = (c4_dist_now <= 240.0f);
+                    } else if (c4_dist_now <= 250.0f) {
+                        c4_in_blast = true;
+                    } else if (c4_dist_now <= 360.0f) {
+                        c4_in_blast = (c4_dist_pred <= 350.0f) || (c4_under_fire && c4_dist_pred <= 375.0f);
+                    }
+                    if (!c4_in_blast) can_fire = false;
+                }
+            } else {
+                can_fire = !did_melee && !orient_only && !spin_hold_fire && reaction_ok &&
+                           ((in.fire_policy & kFirePolicyAllowFire) != 0u) &&
+                           (in.clip_ammo > 0) && (!in.is_reloading || shell_snap_cancel) && !in.is_riotshield;
+                if (can_fire) {
+                    // Range gate (_bot_trigger.gsc:88-97)
+                    if (in.is_shotgun) {
+                        const float r = cfg_.max_shotgun_dist * in.cal_reach;
+                        if (dist_sq > r * r) can_fire = false;
+                    } else if (in.is_akimbo) {
+                        const float r = cfg_.max_akimbo_dist * in.cal_range;
+                        if (dist_sq > r * r) can_fire = false;
+                    }
                 }
             }
 
@@ -2512,7 +2613,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                     }
                 }
 #endif
-                if (in.is_riotshield && target_vis_live && !in.is_air) {
+                if (in.is_riotshield && !last_stand && target_vis_live && !in.is_air) {
 #ifndef BODY_MUTANT_SHIELD_NO_RELOAD_SWAP
                     if (cand_swap == SWAP_NONE && secondary_ok && in.target_reloading &&
                         !did_melee && dist_sq > prof.knife_dist_sq) {
@@ -2526,6 +2627,11 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                     !in.is_riotshield && !in.is_shotgun &&
                     in.gun_window_range_u > 100.0f && in.gun_window_range_u < 1500.0f &&
                     target_dist_u > 1.35f * in.gun_window_range_u;
+                if (cand_swap == SWAP_NONE && last_stand && !in.is_c4death && secondary_ok && !did_melee &&
+                    (in.is_riotshield || (in.is_launcher && !in.is_offensive_launcher) ||
+                     (in.clip_ammo <= 0 && !in.is_reloading))) {
+                    cand_swap = SWAP_LAST_STAND_UNUSABLE;
+                }
                 if (cand_swap == SWAP_NONE && short_gun_far && secondary_ok && in.secondary_longer_reach && !did_melee) {
                     cand_swap = SWAP_SHORT_GUN_OUT_OF_RNG;
                 }
@@ -2535,8 +2641,9 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 const botskill::WeaponHandlingParams wh = use_v32_habits
                     ? botskill::weapon_handling_params(prof.skill_v32.habits)
                     : botskill::WeaponHandlingParams{0, 1.0f, 0.0f};
-                const int32_t eff_swap_delay_ms =
-                    (use_v32_habits ? wh.swap_delay_ms : 0) + (sg_midburst_grace ? 350 : 0);
+                const int32_t eff_swap_delay_ms = (cand_swap == SWAP_LAST_STAND_UNUSABLE)
+                    ? 0
+                    : ((use_v32_habits ? wh.swap_delay_ms : 0) + (sg_midburst_grace ? 350 : 0));
                 if (cand_swap != SWAP_NONE) {
                     if (s.swap_cond_since_ms < 0) s.swap_cond_since_ms = in.now_ms;
                     if ((!use_v32_habits && !sg_midburst_grace) ||
@@ -2548,7 +2655,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                     s.swap_cond_since_ms = -1;
                 }
 
-                if (in.is_riotshield && target_vis_live && !in.is_air) {
+                if (in.is_riotshield && !last_stand && target_vis_live && !in.is_air) {
 #ifndef BODY_MUTANT_SHIELD_NO_CROUCH_ADVANCE
                     const bool took_recent_hit = (in.now_ms >= in.took_damage_ms) &&
                                                  ((in.now_ms - in.took_damage_ms) <= 1500);
@@ -2568,7 +2675,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                     }
 #endif
                 }
-                if (use_v32_habits && target_vis_live && !in.is_air && !did_melee &&
+                if (use_v32_habits && !last_stand && !in.is_c4death && target_vis_live && !in.is_air && !did_melee &&
                     !state_out.want_secondary_swap &&
                     dist_sq >= (180.0f * 180.0f) && dist_sq <= (950.0f * 950.0f)) {
                     std::uint32_t uh = (s.plan_seq * 3266489917u) ^
@@ -2687,12 +2794,23 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                         eager_cone_deg = et.max_cone_deg;
                     }
                 }
+                const bool ads_midfire_ok = (cfg_.ads_midfire_dist > 0.0f) && !in.is_sniper && !in.is_launcher &&
+                                            !in.is_shotgun &&
+                                            (dist_sq < cfg_.ads_midfire_dist * cfg_.ads_midfire_dist);
+                live_midfire_allow = (ads_midfire_ok || cqc_hip_into_ads || unfair_instant_ads ||
+                                      eager_midfire || panic_multi_bullet) &&
+                                     !in.is_sniper && !in.is_launcher;
+#ifndef BODY_MUTANT_KILLTAIL_DROPS_MIDFIRE
+                const bool kt_carry_midfire = kt_live && kt_was_firing && s.last_live_fire_midfire_ok &&
+                                              !in.oic_one_shot && !in.is_sniper && !in.is_launcher;
+#else
+                const bool kt_carry_midfire = false;
+#endif
                 const bool midfire_ok = in.oic_one_shot
                     ? cqc_hip_into_ads
                     : (cqc_hip_into_ads || unfair_instant_ads || eager_midfire ||
                        panic_multi_bullet || panic_sniper_noscope || panic_launcher_bypass ||
-                       ((cfg_.ads_midfire_dist > 0.0f) && !in.is_sniper && !in.is_launcher && !in.is_shotgun &&
-                        (dist_sq < cfg_.ads_midfire_dist * cfg_.ads_midfire_dist)));
+                       ads_midfire_ok || kt_carry_midfire);
                 const bool gate_ok = !want_ads || (in.ads_frac >= 1.0f) || last_stand || prone || midfire_ok || drag_scope_arm;
                 if (!gate_ok) can_fire = false;
             }
@@ -2743,7 +2861,19 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 } else if (eager_midfire && eager_cone_deg > 8.11f) {
                     cone_req = std::cos(eager_cone_deg * fastmove::kDeg2Rad);
                 }
-                if (dot <= cone_req) can_fire = false;
+#ifndef BODY_MUTANT_KILLTAIL_SNAPS_CONE
+                if (kt_live && kt_was_firing) {
+                    if (s.last_live_fire_cone_req < cone_req) {
+                        cone_req = s.last_live_fire_cone_req;
+                    }
+                    if (in.is_full_auto && !in.is_sniper && !in.is_launcher && !in.is_shotgun && !in.oic_one_shot) {
+                        const float kt_auto_cone = std::cos(14.0f * fastmove::kDeg2Rad);
+                        if (kt_auto_cone < cone_req) cone_req = kt_auto_cone;
+                    }
+                }
+#endif
+                live_cone_req = cone_req;
+                if (!in.is_c4death && dot <= cone_req) can_fire = false;
             }
 #ifdef BODY_MUTANT_AIR_DUMP_IGNORED
             const bool air_dump = false;
@@ -2768,7 +2898,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                     bar *= rbp.shake_mult;
                     burst_pause_ms = rbp.pause_ms;
                 }
-                if (sight_shake > bar && in.now_ms >= s.burst_reset_until_ms) {
+                if (!kt_live && sight_shake > bar && in.now_ms >= s.burst_reset_until_ms) {
                     s.burst_reset_until_ms = in.now_ms + burst_pause_ms;
                 }
                 if (in.now_ms < s.burst_reset_until_ms) {
@@ -2777,14 +2907,14 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             } else if (cqc_panic_spray || air_dump) {
                 s.burst_reset_until_ms = 0;
             }
-            if (can_fire && ((!air_dump && in.recoil_hold_fire) || launcher_settling)) {
+            if (can_fire && !in.is_c4death && ((!air_dump && in.recoil_hold_fire) || launcher_settling)) {
                 can_fire = false;
             }
 
             // 50 ms Launcher Self-Blast Guard (H-025, 200 ms throttled, ZERO traces at 3 ms!)
             // panic_launcher_bypass skips self-blast guard for 1 panicked dumb-fire rocket (FF stays strictly ON!).
 #ifndef BODY_MUTANT_LAUNCHER_SELF_BLAST
-            if (can_fire && in.is_launcher && !panic_launcher_bypass && cfg_.launcher_safe_dist > 0.0f && cb.launcher_hit_dist) {
+            if (can_fire && in.is_launcher && !in.is_c4death && !panic_launcher_bypass && cfg_.launcher_safe_dist > 0.0f && cb.launcher_hit_dist) {
                 if (s.launcher_safe_cache_ms < 0 || (in.now_ms - s.launcher_safe_cache_ms) > 200) {
                     s.launcher_safe_cache_ms = in.now_ms;
                     const float hit_d = cb.launcher_hit_dist(in.eye, aim_pt, bot_ent, cb.user);
@@ -2797,10 +2927,19 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             }
 #endif
 
-            // 50 ms Friendly-Fire Muzzle-Line Trace (_bot_trigger.gsc:305-315, ZERO traces at 3 ms!)
-            // MUST NEVER be bypassed during Bloodlust spray-transfer OR CQC Panic Spray!
+            // 50 ms Friendly-Fire guard (ZERO traces at 3 ms!):
+            // - For c4death_mp (omnidirectional 400 u sphere): skip forward bullet ray in Core,
+            //   and block on 360-deg 400 u teammate proximity when Hardcore FF is ON.
+            // - For guns/launchers: forward muzzle-line trace using fire_view_p/y (never bypassed!).
 #ifndef BODY_MUTANT_FF_SHOOTS_TEAMMATE
-            bool check_ff = can_fire && in.teambased && (cb.friendly_in_line != nullptr);
+            if (can_fire && in.is_c4death) {
+                if (((in.special_flags & kSpecialFlagFriendlyFireOn) != 0u) && in.c4death_ally_in_blast) {
+                    can_fire = false;
+                    bcmd.ff_blocked = 1u;
+                    ++stats_.ff_blocks;
+                }
+            }
+            bool check_ff = can_fire && !in.is_c4death && in.teambased && (cb.friendly_in_line != nullptr);
 #ifdef BODY_MUTANT_BLOODLUST_FF_BYPASS
             // Mutant M7: mistakenly skips FF check during Bloodlust spray-transfer!
             if (bloodlust_spray_active) check_ff = false;
@@ -2815,7 +2954,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
 #endif
             if (check_ff) {
                 const float d = std::sqrt(dist_sq > 1.0f ? dist_sq : 1.0f);
-                const Vec3f fwd = planner_detail::angles_to_forward(cur_p, cur_y);
+                const Vec3f fwd = planner_detail::angles_to_forward(fire_view_p, fire_view_y);
                 const Vec3f end_pt = planner_detail::v3_add(in.eye, planner_detail::v3_scale(fwd, d));
                 if (cb.friendly_in_line(in.eye, end_pt, bot_ent, cb.user)) {
                     can_fire = false;
@@ -2828,8 +2967,12 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             (void)cqc_panic_spray;
 #endif
 
+            live_can_fire = can_fire;
             if (can_fire) {
-                if (in.is_full_auto) {
+                if (in.is_c4death) {
+                    bcmd.hold_mask |= kCombatBtnAttack;
+                    state_out.firing_now = true;
+                } else if (in.is_full_auto) {
                     bcmd.hold_mask |= bcmd.fire_btn_mask;
                     if (in.is_akimbo) bcmd.hold_mask |= kCombatBtnDualLeft;
                     state_out.firing_now = true;
@@ -2888,7 +3031,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 }
 
                 // Latch frozen shoot_after_point on genuine visible gunfire acceptance
-                if (target_vis_live && state_out.firing_now) {
+                if (target_vis_live && state_out.firing_now && !in.is_c4death) {
                     s.after_valid = true;
                     s.after_point = in.target_pt;
                     s.after_ent = in.target_ent;
@@ -2911,6 +3054,26 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                 }
             }
         }
+        if (target_vis_live) {
+            if (state_out.firing_now) {
+                s.last_live_firing = true;
+                s.last_live_fire_midfire_ok = live_midfire_allow;
+                s.last_live_fire_cone_req = live_cone_req;
+            } else if (in.is_full_auto || !live_can_fire || (in.weapon_ready && in.now_ms >= s.semi_next_ms)) {
+                s.last_live_firing = false;
+                s.last_live_fire_midfire_ok = false;
+                s.last_live_fire_cone_req = 0.99f;
+            }
+        } else if (target_lost_look && !state_out.firing_now &&
+                   (in.is_full_auto || !allow_tail_fire || !live_can_fire ||
+                    (in.weapon_ready && in.now_ms >= s.semi_next_ms))) {
+            s.last_live_firing = false;
+            s.last_live_fire_midfire_ok = false;
+            s.last_live_fire_cone_req = 0.99f;
+            s.has_last_live_aim_pt = false;
+            s.last_live_comfort_p = 0.0f;
+            s.last_live_comfort_y = 0.0f;
+        }
 
         s.last_view_tier = VIEW_COMBAT_AIM;
         out_slot.aim_plan = plan;
@@ -2927,7 +3090,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         const bool ss_ammo_ok = (in.clip_ammo > 2) && !in.is_reloading;
 #endif
         const bool ss_eligible =
-            !flashed && !hold_fire_hands && ss_ammo_ok &&
+            !flashed && !in.mantle_look_active && !hold_fire_hands && ss_ammo_ok &&
             ((in.fire_policy & kFirePolicyAllowFire) != 0u) &&
             ((in.special_flags & kSpecialFlagPlantDefuse) == 0u) &&
             !in.is_riotshield && !in.is_launcher && !in.is_sniper && !in.is_bolt_action;
@@ -3017,17 +3180,26 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
     s.unscoping_to_turn = false;  // reset on Tier 3 exit
     s.air_firing = false;
     reset_panic_state(s);
+    reset_kill_tail_continuity(s);
     bcmd.combat_btn_active = 0u;
 
     const float speed2d = std::sqrt(in.velocity.x * in.velocity.x + in.velocity.y * in.velocity.y);
     const bool moving_any = (speed2d > 35.0f);  // covers careful pace=2 walking AND sprint !
     const bool sprinting = (in.pm_flags & 0x4000u) != 0u;
 
+    const bool mantle_look = in.mantle_look_active && in.has_corridor_look;
     bool have_look = false;
     bool is_soft_override = false;
     bool using_belief_preaim = false;
     Vec3f look_target{};
+#ifdef BODY_MUTANT_MANTLE_OVERRIDDEN_BY_BELIEF
     if (in.look_mode == kLookModeOverrideSoft && in.has_look_pt) {
+#else
+    if (mantle_look) {
+        have_look = true;
+        look_target = in.corridor_look_pt;
+    } else if (in.look_mode == kLookModeOverrideSoft && in.has_look_pt) {
+#endif
         have_look = true;
         is_soft_override = true;
         look_target = in.look_pt;
@@ -3075,7 +3247,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
     const float pre_ads_prob_min = (prof.use_sheet && prof.has_skill_v32)
         ? botskill::pre_ads_min_prob_for(prof.skill_v32.habits)
         : 0.45f;
-    if (!flashed && !hold_fire_hands && pre_ads_bot && !sprinting && speed2d < 210.0f &&
+    if (!flashed && !in.mantle_look_active && !hold_fire_hands && pre_ads_bot && !sprinting && speed2d < 210.0f &&
         in.has_belief_preaim && in.belief_preaim_prob >= pre_ads_prob_min &&
         !in.is_shotgun && !in.is_akimbo && !in.is_riotshield &&
         ((in.fire_policy & kFirePolicyAllowAds) != 0u)) {
@@ -3087,7 +3259,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
             bcmd.pre_ads_active = 1u;
         }
     }
-    if (!state_out.pre_ads_want && in.offangle_pre_ads &&
+    if (!state_out.pre_ads_want && in.offangle_pre_ads && !in.mantle_look_active &&
         !flashed && !hold_fire_hands && !sprinting && speed2d < 210.0f &&
         !in.is_shotgun && !in.is_akimbo && !in.is_riotshield &&
         ((in.fire_policy & kFirePolicyAllowAds) != 0u)) {
@@ -3104,7 +3276,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
          prof.archetype_id == 12u || prof.archetype_id == 15u || prof.archetype_id == 19u);
     const bool calm_feet_ads = prof.use_sheet && prof.has_skill_v32 && prof.skill_v32.calm_feet;
     const bool midair_ads_bot = (prof.use_sheet ? prof.sheet.midair_ads : jump_peek_arch) && !calm_feet_ads;
-    if (!state_out.pre_ads_want && in.impromptu_midair_ads && midair_ads_bot &&
+    if (!state_out.pre_ads_want && in.impromptu_midair_ads && !in.mantle_look_active && midair_ads_bot &&
         !flashed && !hold_fire_hands && !sprinting &&
         !in.is_shotgun && !in.is_akimbo && !in.is_riotshield &&
         ((in.fire_policy & kFirePolicyAllowAds) != 0u)) {
@@ -3118,7 +3290,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         float lp = 0.0f, ly = 0.0f;
         planner_detail::vec_to_angles(planner_detail::v3_sub(look_target, in.eye), lp, ly);
         // Archetype/skill crosshair placement height (0 deg high-skill/Sweat/Sniper vs +4..+8 deg low-skill/Actual Bot)
-        if (!is_soft_override) {
+        if (!is_soft_override && !mantle_look) {
             lp = detail::clamp_pitch(lp + (prof.use_sheet
                 ? prof.sheet.droop_deg
                 : planner_detail::tier4_crosshair_droop_deg(prof.skill_band, prof.archetype_id)));
@@ -3164,7 +3336,11 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
                                         (dy_t4 > 45.0f) && ((in.now_ms - s.tier4_last_update_ms) >= 350);
         bool do_update = false;
         bool bump_seq = false;
-        if (entering_tier4 || sharp_corner || moving_belief_turn) {
+        if (mantle_look) {
+            do_update = entering_tier4 || (dy_t4 >= 6.0f) || (dp_t4 >= 8.0f);
+            // Never bump plan_seq on pitch-only dp_t4 so vertical jump rise never restarts ABCurve mid-air.
+            bump_seq = entering_tier4 || (dy_t4 >= 12.0f);
+        } else if (entering_tier4 || sharp_corner || moving_belief_turn) {
             do_update = true;
             bump_seq = true;
         } else if (is_soft_override) {
@@ -3216,9 +3392,11 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
         plan.plan_seq = s.plan_seq;
         plan.target_pitch = s.tier4_hold_pitch;
         plan.target_yaw = s.tier4_hold_yaw;
-        plan.flick_dur_s = moving_any
-            ? fastmove::clampf(static_cast<float>(prof.look_turn_ms) * 0.001f, 0.18f, 0.36f)
-            : fastmove::clampf(static_cast<float>(prof.look_turn_ms) * 0.001f, 0.26f, 0.48f);
+        plan.flick_dur_s = mantle_look
+            ? fastmove::clampf(static_cast<float>(prof.look_turn_ms) * 0.001f, 0.12f, 0.22f)
+            : (moving_any
+                   ? fastmove::clampf(static_cast<float>(prof.look_turn_ms) * 0.001f, 0.18f, 0.36f)
+                   : fastmove::clampf(static_cast<float>(prof.look_turn_ms) * 0.001f, 0.26f, 0.48f));
         plan.overshoot_frac = 0.0f;
         plan.arc_kappa = 0.0f;
         plan.spring_params.aim_time = plan.flick_dur_s;
@@ -3456,6 +3634,7 @@ struct RearGlanceIn {
     Vec3f    look_pt{};
     bool     has_target = false;
     bool     target_visible = false;
+    bool     tier3_lost_look_active = false;
     Vec3f    target_pt{};
 };
 
@@ -3468,7 +3647,7 @@ struct RearGlanceOut {
 inline RearGlanceOut step_rear_glance_cap(int32_t& glance_ms, const RearGlanceIn& r, int32_t dt_ms = 50) noexcept {
     RearGlanceOut out{};
     if (!r.has_corridor_look || !r.moving_in_transit || r.goal_dist_2d <= 220.0f ||
-        r.kill_tail_active || r.exempt) {
+        r.kill_tail_active || r.exempt || (r.has_target && r.target_visible)) {
         glance_ms = 0;
         return out;
     }
@@ -3481,33 +3660,40 @@ inline RearGlanceOut step_rear_glance_cap(int32_t& glance_ms, const RearGlanceIn
     }
     const float cx = cdx / clen;
     const float cy = cdy / clen;
+#ifdef BODY_MUTANT_REAR_GLANCE_RAW_LOST
     const bool stale_lost = (r.has_target && !r.target_visible);
-    bool looking_rear = false;
+#else
+    const bool stale_lost = (r.has_target && !r.target_visible && r.tier3_lost_look_active);
+#endif
+    bool rear_target = false;
     if (stale_lost) {
         const float tdx = r.target_pt.x - r.origin.x;
         const float tdy = r.target_pt.y - r.origin.y;
         const float tlen = std::sqrt(tdx * tdx + tdy * tdy);
         if (tlen > 1.0f && ((tdx * cx + tdy * cy) / tlen) < -0.2588f) {
-            looking_rear = true;
+            rear_target = true;
         }
     }
-    if (!looking_rear && r.look_mode == kLookModeOverrideSoft) {
+    bool rear_soft = false;
+    if (r.look_mode == kLookModeOverrideSoft) {
         const float ldx = r.look_pt.x - r.origin.x;
         const float ldy = r.look_pt.y - r.origin.y;
         const float llen = std::sqrt(ldx * ldx + ldy * ldy);
         if (llen > 1.0f && ((ldx * cx + ldy * cy) / llen) < -0.2588f) {
-            looking_rear = true;
+            rear_soft = true;
         }
     }
+    // Tier 3 lost-target look takes priority over Tier 4 soft look; only judge the active look source.
+    const bool looking_rear = stale_lost ? rear_target : rear_soft;
     if (!looking_rear) {
         glance_ms = 0;
         return out;
     }
     glance_ms += (dt_ms > 0) ? dt_ms : 50;
     if (glance_ms > 1400) {
-        out.demote_look = true;
+        if (rear_soft) out.demote_look = true;
         out.clear_pre_ads = true;
-        if (stale_lost) out.expire_lost_hold = true;
+        if (rear_target) out.expire_lost_hold = true;
     }
     return out;
 }

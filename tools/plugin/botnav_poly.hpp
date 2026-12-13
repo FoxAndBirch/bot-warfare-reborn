@@ -60,6 +60,28 @@ struct SpeedCap {
     double max_sprint = std::numeric_limits<double>::infinity();
     bool active() const { return std::isfinite(max_walk) || std::isfinite(max_sprint); }
 };
+
+// Smooth health-aware + post-upward-climb fall-damage soft cost (seconds) for LinkExtra.
+// Keeps healthy moderate drops (health >= 85, dmax <= 35, remaining >= 55) free (+0.0 s) while
+// smoothly penalizing wounded/heavy drops and 5 s post-climb reversals without breaking 1-exit escapes.
+inline double fall_damage_link_extra_s(int dmax, int health, bool recent_upward_climb, bool in_fight) noexcept {
+    if (dmax <= 0) return 0.0;
+#ifdef ROUTEEXTRA_MUTANT_FALL_DAMAGE_ZERO
+    (void)health;
+    (void)recent_upward_climb;
+    (void)in_fight;
+    return 0.0;
+#else
+    if (recent_upward_climb && !in_fight) {
+        return 4.0 + 0.35 * static_cast<double>(dmax);
+    }
+    const int rem = health - dmax;
+    if (health >= 85 && dmax <= 35 && rem >= 55) return 0.0;
+    const int excess = (std::max)(0, (std::max)(dmax - 35, (std::max)(85 - health, 55 - rem)));
+    if (excess <= 0) return 0.0;
+    return 2.0 + 0.65 * static_cast<double>(excess);
+#endif
+}
 // Q12's eight layers (reference planner): layer k is named by opts bit k (k 0-3) or bit k + 12
 // (k 4-7), so every opts value in use before keeps its meaning. kOptsValid is every bit Q2 / Q4 / Q13 opts may carry.
 constexpr std::uint32_t kLayerMask = 0x000F000Fu;
@@ -1075,6 +1097,7 @@ public:
         route_searches = 0;
         route_cap_fallbacks = 0;
         last_search_pops = 0;
+        last_first_cap = 0;
         area_cells_.assign(na, {});            // Q5: each area's cells in cell index order
         for (std::uint32_t k = 0; k < f.cells.size(); ++k)
             if (f.cells[k].area != kNoArea) area_cells_[f.cells[k].area].push_back(k);
@@ -1206,6 +1229,7 @@ public:
     long route_searches = 0;    // Q2 and Q13 searches made; a refusal before the search makes none
     long route_cap_fallbacks = 0;  // route() searches that hit the A* pop cap and ran fast closed-set fallback
     std::uint32_t last_search_pops = 0;  // pops in the last route() search (diagnostic / test)
+    std::uint32_t last_first_cap = 0;    // first-pass pop cap used in the last route() search (diagnostic / test)
     std::uint32_t search_pop_cap_override = 0;  // 0 = default auto caps; non-zero = force pop cap in tests
     // (2) stored in-area edges: OFF by default. Measured back to back on the final floors, they were no faster on
     // Rust and 10-15% slower on Highrise (memory traffic outweighs the sqrt saved), for 2.4 / 4.5 MB. Same answers.
@@ -3112,7 +3136,11 @@ Route Planner::route_projected(const V3& sp, const Projection& from_proj, const 
     static constexpr std::uint32_t kSoftFallbackMaxPops = 5500u;
     static constexpr std::uint32_t kFallbackMaxPops     = 12000u;
     static constexpr double kFallbackHSpeed             = 100.0;  // closed-set weighted A* (w = 1.90x over kRun)
+#ifdef ROUTEEXTRA_MUTANT_LINK_EXTRA_SHRINKS_HUGE_POP_CAP
     const bool static_penalized = (extra_on_ && !extra_fn_) || (portal_extra.fn != nullptr) || (link_extra.fn != nullptr);
+#else
+    const bool static_penalized = (extra_on_ && !extra_fn_) || (portal_extra.fn != nullptr);
+#endif
     const bool huge = (nodes.size() > kHugeGraphNodes);
     std::uint32_t first_cap = 0u;
     std::uint32_t pen_cap = 0u;
@@ -3126,6 +3154,7 @@ Route Planner::route_projected(const V3& sp, const Projection& from_proj, const 
         else if (huge) first_cap = kPlainPopsHuge;
     }
 #endif
+    last_first_cap = first_cap;
     search(rt_, sp, tp, sa, ta, true, true, avoid, opts, kInf, cap, portal_extra, first_cap,
            0.0, false, false, (extra_on_ && extra_fn_) ? pen_cap : 0u, link_extra);
     last_search_pops = rt_.last_pops;

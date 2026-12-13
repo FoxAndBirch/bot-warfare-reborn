@@ -21,7 +21,7 @@ Grab **`BotWarfareReborn-<ver>-DedicatedServer.zip`** from the GitHub Releases p
     bottickfix.dedicated      # Required marker: arms 3 ms bot ticking on dedicated servers
     botnav/
       botchat.default.txt     # Shipped banter lines
-      mp_*.bna / .bnm1 / ...  # Pre-baked 59-map 3D navigation & cover data
+      mp_*.bna / .bnm1 / ...  # Pre-baked 66-map 3D navigation & cover data
   storage/
     iw5/
       z_svr_bots.iwd          # Core mod scripts
@@ -115,7 +115,7 @@ Set `bots_skill` to any tier name below (legacy numbers `0..4` also still work):
 | `"veteran"` | Strong regular: crisp peeks, cooked/dodged grenades, Betty ducks, sidearm swaps, class counters. |
 | `"elite"` | Top-of-scoreboard pub player: sharp utility, coordinated trades, camper memory. |
 | `"legend"` | Human-limit pub star: tightest fair reactions, still cleanly flankable with zero wallhacks. |
-| `"unc"` | Calm battledad veteran: slices corners, zero jump-spam, never tilts, grounded loadouts. |
+| `"unc"` | Older, calmer, methodical player: slower reflexes with sharp map sense, slices corners, zero jump-spam, never tilts, grounded loadouts. |
 | `"unfair"` | Arcade challenge mode off the human ladder: instant reactions and pinpoint aim. |
 | `"aim_only"` | Perfect aim paired with rookie-level movement and habits. |
 
@@ -243,12 +243,12 @@ Edit `storage/iw5/bots.txt` with one name per line. Plutonium reads names from t
 Copy `plugins/botnav/botchat.default.txt` to `storage/iw5/botchat.txt` and edit freely. `botnav.dll` always checks `storage/iw5/botchat.txt` first and never overwrites it during updates.
 
 ### Custom Maps & Ported Classics
-BWR ships bot navigation data (never map `.ff` files) for all 59 pre-baked maps inside `plugins/botnav/`:
+BWR ships bot navigation data (never map `.ff` files) for all 66 pre-baked maps inside `plugins/botnav/`:
 - **36 MW3 Launch, DLC & Face Off Maps** (including *Terminal*)
 - **5 Plutonium IW5 Built-In Classics:** *Favela*, *Highrise*, *Rust*, *Skidrow*, and *Nuketown*
-- **18 Optional Community Forum Ports (MW2 & CoD4 Classics):** *Afghan*, *Bailout*, *Carnival*, *Crash*, *Derail*, *Estate*, *Fuel*, *Invasion*, *Karachi*, *Overgrown*, *Salvage*, *Scrapyard*, *Storm*, *Sub Base*, *Trailer Park*, *Underpass*, *Vacant*, and *Wasteland*. Download the map `.ff` files you want to host from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) and drop them into `storage/iw5/usermaps/<mapname>/`. Any map files you don't install simply remain unused.
+- **25 Optional Community Forum Ports (MW2 & CoD4 Classics):** *Afghan*, *Ambush*, *Bailout*, *Carnival*, *Countdown*, *Crash*, *Creek*, *Crossfire*, *Derail*, *District*, *Downpour*, *Estate*, *Fuel*, *Invasion*, *Karachi*, *Overgrown*, *Salvage*, *Scrapyard*, *Shipment*, *Storm*, *Sub Base*, *Trailer Park*, *Underpass*, *Vacant*, and *Wasteland*. Download the map `.ff` files you want to host from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) and drop them into `storage/iw5/usermaps/<mapname>/`. Any map files you don't install simply remain unused.
 
-For additional community custom maps beyond those 59:
+For additional community custom maps beyond those 66:
 1. Bake nav files using **BWR Map Studio** (or grab a map's `.bna`/`.bnm1` pack).
 2. Drop the nav files into `usermaps/<mapname>/botnav/` (or `plugins/botnav/`).
 3. Add the map to `sv_maprotation`. Any map without baked nav data falls back safely without crashing.

@@ -330,7 +330,7 @@ local function bw_ig_style_slot(slot, hovered_part)
             main_b:SetBackColor(0.10, 0.14, 0.12, 0.94)
         end
         if val == "" then
-            main_b:SetText("^8...")
+            main_b:SetText("^7...")
         else
             main_b:SetText("^3" .. val)
         end
@@ -369,7 +369,7 @@ local function bw_ig_style_slot(slot, hovered_part)
             else
                 main_b:SetBackColor(0.13, 0.14, 0.14, 0.94)
             end
-            main_b:SetText("^8" .. disp)
+            main_b:SetText("^7" .. disp)
         end
     elseif row.kind == "nm_now" then
         dec_b:SetRect(-9999, -9999, 1, 1, 2, 2)
@@ -499,7 +499,7 @@ local function bw_ig_refresh(force_rows)
     if hdr ~= BW_IGState.last_hdr then
         BW_IGState.last_hdr = hdr
         if BW_IGHdrItem ~= nil then
-            BW_IGHdrItem:SetText("^8" .. hdr)
+            BW_IGHdrItem:SetText("^7" .. hdr)
         end
     end
 
@@ -508,7 +508,7 @@ local function bw_ig_refresh(force_rows)
         BW_IGState.last_msg = msg
         if BW_IGMsgItem ~= nil then
             if msg == "" then
-                BW_IGMsgItem:SetText("^8Click any control above to update bots live")
+                BW_IGMsgItem:SetText("^7Click any control above to update bots live")
             else
                 BW_IGMsgItem:SetText("^2" .. msg)
             end
@@ -523,7 +523,7 @@ local function bw_ig_refresh(force_rows)
     end
     local tgt_txt = "^3" .. fill_v .. " ^7" .. tgt_unit
     if fill_v == "0" then
-        tgt_txt = "^80 (Off)"
+        tgt_txt = "^70 (Off)"
     end
     if tgt_txt ~= BW_IGState.last_target then
         BW_IGState.last_target = tgt_txt
@@ -573,6 +573,10 @@ local function bw_ig_build()
     BW_IGMenu = menu
 
     menu:OnOpen(function(m)
+        if Game.GetDvarString("bw_ded_armed") ~= "1" then
+            Game.CloseMenu(BW_IGMenuName)
+            return
+        end
         BW_IGState.frame_counter = 0
         BW_IGState.last_hdr = nil
         BW_IGState.last_msg = nil
@@ -604,7 +608,7 @@ local function bw_ig_build()
     BW_IGHdrItem = bw_ig_make_text(
         menu, -296, -195, 488, 16,
         UI.Fonts.NormalFont, 0.25, 0, 12, false,
-        "^8Live Bot Controls"
+        "^7Live Bot Controls"
     )
     -- Single throttled 1-in-6 frame poller (drives bwig_ready + dirty-checked UI sync + game_ended close)
     BW_IGHdrItem:OnFrame(function(m, item)
@@ -629,7 +633,7 @@ local function bw_ig_build()
     bw_ig_make_text(
         menu, -296, -171, 102, 24,
         UI.Fonts.NormalFont, 0.25, 0, 17, false,
-        "^8BOT TARGET:"
+        "^7BOT TARGET:"
     )
 
     bw_ig_make_button(
@@ -820,13 +824,13 @@ local function bw_ig_build()
     BW_IGMsgItem = bw_ig_make_text(
         menu, -296, 196, 380, 18,
         UI.Fonts.NormalFont, 0.25, 2, 13, false,
-        "^8Click any control above to update bots live"
+        "^7Click any control above to update bots live"
     )
 
     bw_ig_make_text(
         menu, 92, 196, 204, 18,
         UI.Fonts.NormalFont, 0.24, 202, 13, true,
-        "^8Works over killcams  |  N or ESC close"
+        "^7Works over killcams  |  N or ESC close"
     )
 
     bw_ig_style_tabs()

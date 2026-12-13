@@ -7,15 +7,23 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. v1.0.0)"
+        description: "Release version label (e.g. v1.2.0)"
         required: false
         default: "dev"
+      map_data_version:
+        description: "Map Data Pack integer version bundled in this release (defaults to vars.MAP_DATA_VERSION or 1)"
+        required: false
+        default: ""
       map_data_pack_url:
-        description: "Optional URL to pre-baked 59-map nav data ZIP (defaults to vars.MAP_DATA_PACK_URL)"
+        description: "Optional URL to pre-baked Map Data Pack ZIP (defaults to vars.MAP_DATA_PACK_URL)"
         required: false
         default: ""
       map_data_pack_sha256:
         description: "Expected SHA-256 hex digest of map data ZIP (defaults to vars.MAP_DATA_PACK_SHA256)"
+        required: false
+        default: ""
+      summary:
+        description: "Short 1-line release summary for latest.json"
         required: false
         default: ""
       launch_mode:
@@ -33,7 +41,7 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set release version
+      - name: Set release metadata
         id: meta
         shell: pwsh
         run: |
@@ -44,7 +52,15 @@ jobs:
           } else {
             $ver = "dev"
           }
+          $isPrerelease = if ($ver -match "-") { "true" } else { "false" }
+          $makeLatest = if ($isPrerelease -eq "true") { "false" } else { "true" }
+          $mdv = "${{ inputs.map_data_version }}"
+          if (-not $mdv) { $mdv = "${{ vars.MAP_DATA_VERSION }}" }
+          if (-not $mdv) { $mdv = "1" }
           echo "version=$ver" >> $env:GITHUB_OUTPUT
+          echo "prerelease=$isPrerelease" >> $env:GITHUB_OUTPUT
+          echo "make_latest=$makeLatest" >> $env:GITHUB_OUTPUT
+          echo "map_data_version=$mdv" >> $env:GITHUB_OUTPUT
 
       - name: Set up Python 3.12
         uses: actions/setup-python@v5
@@ -93,7 +109,7 @@ jobs:
         with:
           arch: x86
 
-      - name: Compile native x86 C++ plugins and LAN host
+      - name: Compile native x86 C++ plugins, LAN host, and bwr-updater.exe
         shell: pwsh
         run: |
           $ErrorActionPreference = "Stop"
@@ -130,11 +146,13 @@ jobs:
           cl.exe /nologo /std:c++20 /EHa /MT /W3 /O2 /LD /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incPlugin tools/plugin/bottickfix.cpp /link /DLL /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/plugin/bottickfix.dll
           if ($LASTEXITCODE -ne 0) { throw "bottickfix.dll build failed." }
 
-          # 3. bwded.dll and bwded-host.exe
+          # 3. bwded.dll, bwded-host.exe, and bwr-updater.exe
           cl.exe /nologo /std:c++20 /EHa /MT /W3 /O2 /LD /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwded_shim.cpp /link /DLL /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/lan_ded/bwded.dll
           if ($LASTEXITCODE -ne 0) { throw "bwded.dll build failed." }
           cl.exe /nologo /std:c++20 /EHsc /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwded_host.cpp /link /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/lan_ded/bwded-host.exe
           if ($LASTEXITCODE -ne 0) { throw "bwded-host.exe build failed." }
+          cl.exe /nologo /std:c++20 /EHsc /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwr_updater.cpp /link /MACHINE:X86 /SUBSYSTEM:WINDOWS /Brepro /PDBALTPATH:%_PDB% /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='false'" winhttp.lib bcrypt.lib shell32.lib user32.lib gdi32.lib comctl32.lib advapi32.lib /OUT:tools/lan_ded/bwr-updater.exe
+          if ($LASTEXITCODE -ne 0) { throw "bwr-updater.exe build failed." }
 
           # Verify undecorated on_initialize export on all three DLLs
           foreach ($dll in @("tools/plugin/botnav.dll", "tools/plugin/bottickfix.dll", "tools/lan_ded/bwded.dll")) {
@@ -159,6 +177,7 @@ jobs:
               Path("tools/plugin/bottickfix.dll"),
               Path("tools/lan_ded/bwded.dll"),
               Path("tools/lan_ded/bwded-host.exe"),
+              Path("tools/lan_ded/bwr-updater.exe"),
           ]
           pdb_re = re.compile(rb'[A-Za-z]:[\\/][^\x00"\'\r\n<>|]{1,260}\.pdb')
           bad = []
@@ -177,7 +196,7 @@ jobs:
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw "Binary hygiene check failed." }
 
-      - name: Download and verify pre-baked 59-map navigation data pack
+      - name: Download and verify pre-baked Map Data Pack
         shell: pwsh
         env:
           MAP_DATA_PACK_URL: ${{ inputs.map_data_pack_url || vars.MAP_DATA_PACK_URL }}
@@ -188,18 +207,24 @@ jobs:
           New-Item -ItemType Directory -Force -Path "build/map-data" | Out-Null
           if (-not $env:MAP_DATA_PACK_URL) {
             if ("${{ github.ref_type }}" -eq "tag") {
-              throw "MAP_DATA_PACK_URL and MAP_DATA_PACK_SHA256 repository variables (or workflow inputs) are required for tagged releases so the 59-map nav pack (.bna/.bnm1/.bvo1/.btz/.btc1/.bsk1) is bundled."
+              throw "MAP_DATA_PACK_URL and MAP_DATA_PACK_SHA256 repository variables (or workflow inputs) are required for tagged releases."
             }
-            Write-Warning "No MAP_DATA_PACK_URL configured for non-tag dev run; packaging without 59-map nav data."
+            Write-Warning "No MAP_DATA_PACK_URL configured for non-tag dev run; packaging without map nav data."
             exit 0
           }
           if (-not $env:MAP_DATA_PACK_SHA256) {
             throw "MAP_DATA_PACK_SHA256 is required whenever MAP_DATA_PACK_URL is set."
           }
           $dlZip = Join-Path $env:RUNNER_TEMP "bwr-map-data.zip"
-          $headers = @{ "User-Agent" = "bot-warfare-reborn-ci" }
-          if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
-          Invoke-WebRequest -Uri $env:MAP_DATA_PACK_URL -OutFile $dlZip -Headers $headers
+          if ($env:MAP_DATA_PACK_URL.Trim() -match '^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+)$') {
+            $env:GH_TOKEN = $env:GITHUB_TOKEN
+            gh release download $Matches[2] --repo $Matches[1] --pattern ([System.Uri]::UnescapeDataString($Matches[3])) --output $dlZip --clobber
+            if ($LASTEXITCODE -ne 0) { throw "gh release download failed for $($env:MAP_DATA_PACK_URL)" }
+          } else {
+            $headers = @{ "User-Agent" = "bot-warfare-reborn-ci" }
+            if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
+            Invoke-WebRequest -Uri $env:MAP_DATA_PACK_URL -OutFile $dlZip -Headers $headers
+          }
           $gotSha = (Get-FileHash -Path $dlZip -Algorithm SHA256).Hash.ToLowerInvariant()
           $wantSha = $env:MAP_DATA_PACK_SHA256.Trim().ToLowerInvariant()
           if ($gotSha -ne $wantSha) {
@@ -212,11 +237,19 @@ jobs:
           }
           Write-Host "Verified SHA-256 ($gotSha) and staged $count pre-baked map navigation data file(s)"
 
-      - name: Package DedicatedServer and Portable ZIPs + SHA256SUMS.txt
+      - name: Package Full Setup, Core Setup, Core Portable, DedicatedServer, latest.json & SHA256SUMS.txt
         shell: pwsh
+        env:
+          BWR_VERSION: ${{ steps.meta.outputs.version }}
+          BWR_MAP_DATA_VERSION: ${{ steps.meta.outputs.map_data_version }}
+          BWR_MAP_DATA_URL: ${{ inputs.map_data_pack_url || vars.MAP_DATA_PACK_URL }}
+          BWR_MAP_DATA_SHA256: ${{ inputs.map_data_pack_sha256 || vars.MAP_DATA_PACK_SHA256 }}
+          BWR_SUMMARY: ${{ inputs.summary }}
+          BWR_LAUNCH_MODE: ${{ inputs.launch_mode || 'option1' }}
+          RELEASE_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_PEM }}
         run: |
           $ErrorActionPreference = "Stop"
-          $ver = "${{ steps.meta.outputs.version }}"
+          $ver = $env:BWR_VERSION
           $outDir = "release-out"
           New-Item -ItemType Directory -Force -Path $outDir | Out-Null
 
@@ -225,7 +258,7 @@ jobs:
             Get-ChildItem -Path "build/map-data" -Recurse -File | Where-Object { $navExts -contains $_.Extension.ToLowerInvariant() }
           } else { @() }
 
-          # 1. DedicatedServer ZIP (zero client files; matches server.cfg.example layout)
+          # 1. DedicatedServer ZIP (Full server-only pack)
           $dedStage = Join-Path $outDir "ded-stage"
           New-Item -ItemType Directory -Force -Path "$dedStage/storage/iw5/scripts/mp", "$dedStage/plugins/botnav" | Out-Null
           Copy-Item "botwarfare/dist/shortened/z_svr_bots.iwd" "$dedStage/storage/iw5/z_svr_bots.iwd"
@@ -243,35 +276,48 @@ jobs:
           Copy-Item "tools/plugin/bottickfix.dll" "$dedStage/plugins/bottickfix.dll"
           New-Item -ItemType File -Force -Path "$dedStage/plugins/botnav.dedicated" | Out-Null
           New-Item -ItemType File -Force -Path "$dedStage/plugins/bottickfix.dedicated" | Out-Null
-          if (Test-Path "server.cfg.example") {
-            Copy-Item "server.cfg.example" "$dedStage/server.cfg.example"
-          }
-          if (Test-Path "DEDICATED-SERVER.md") {
-            Copy-Item "DEDICATED-SERVER.md" "$dedStage/DEDICATED-SERVER.md"
+          foreach ($doc in @("server.cfg.example", "DEDICATED-SERVER.md", "botwarfare/LICENSE")) {
+            if (Test-Path $doc) { Copy-Item $doc "$dedStage/" }
           }
           $dedZip = Join-Path $outDir "BotWarfareReborn-$ver-DedicatedServer.zip"
           Compress-Archive -Path "$dedStage/*" -DestinationPath $dedZip -Force
 
-          # 2. Portable Player ZIP (includes SHA-256 plugins/bwded/manifest.json for bwded-host.exe preflight)
+          # 2. Full Stage (Core + MapData with dual-manifest v2 + Core-owned botchat.default.txt)
           $portStage = Join-Path $outDir "portable-stage"
+          $coreStage = Join-Path $outDir "core-stage"
           $bundleDir = "$portStage/plugins/bwded"
-          New-Item -ItemType Directory -Force -Path "$portStage/storage/iw5/ui_mp", "$bundleDir/data" | Out-Null
-          Copy-Item "botwarfare/dist/shortened/z_svr_bots.iwd" "$portStage/storage/iw5/z_svr_bots.iwd"
-          if (Test-Path "botwarfare/assets/bots.txt") {
-            Copy-Item "botwarfare/assets/bots.txt" "$portStage/storage/iw5/bots.txt"
+          $coreBundleDir = "$coreStage/plugins/bwded"
+          New-Item -ItemType Directory -Force -Path "$portStage/storage/iw5/ui_mp", "$bundleDir/data", "$coreStage/storage/iw5/ui_mp", "$coreBundleDir" | Out-Null
+
+          foreach ($rootDir in @($portStage, $coreStage)) {
+            $bdir = "$rootDir/plugins/bwded"
+            Copy-Item "botwarfare/dist/shortened/z_svr_bots.iwd" "$rootDir/storage/iw5/z_svr_bots.iwd"
+            if (Test-Path "botwarfare/assets/bots.txt") {
+              Copy-Item "botwarfare/assets/bots.txt" "$rootDir/storage/iw5/bots.txt"
+            }
+            Copy-Item "botwarfare/ui/*.lua" "$rootDir/storage/iw5/ui_mp/"
+            if ($env:BWR_LAUNCH_MODE -eq "option1") {
+              Copy-Item "tools/lan_ded/bwded.dll" "$rootDir/plugins/bwded.dll"
+            }
+            Copy-Item "tools/lan_ded/bwded-host.exe" "$bdir/bwded-host.exe"
+            Copy-Item "tools/lan_ded/bwr-updater.exe" "$bdir/bwr-updater.exe"
+            Copy-Item "tools/plugin/botnav.dll" "$bdir/botnav.dll.bin"
+            Copy-Item "tools/plugin/bottickfix.dll" "$bdir/bottickfix.dll.bin"
+            Copy-Item "tools/plugin/botnav_adapter.gsc" "$bdir/botplay_adapter.gsc"
+            if (Test-Path "tools/lan_ded/bwded_hold.gsc") {
+              Copy-Item "tools/lan_ded/bwded_hold.gsc" "$bdir/bwded_hold.gsc"
+            }
+            if (Test-Path "tools/plugin/botchat.default.txt") {
+              Copy-Item "tools/plugin/botchat.default.txt" "$bdir/botchat.default.txt"
+            }
+            if (-not (Test-Path "READ_ME_FIRST.txt")) { throw "Missing required READ_ME_FIRST.txt." }
+            Copy-Item "READ_ME_FIRST.txt" "$rootDir/READ ME FIRST.txt"
+            foreach ($doc in @("README.md", "botwarfare/LICENSE")) {
+              if (-not (Test-Path $doc)) { throw "Missing required release doc: $doc" }
+              Copy-Item $doc "$rootDir/"
+            }
           }
-          Copy-Item "botwarfare/ui/*.lua" "$portStage/storage/iw5/ui_mp/"
-          Copy-Item "tools/lan_ded/bwded.dll" "$portStage/plugins/bwded.dll"
-          Copy-Item "tools/lan_ded/bwded-host.exe" "$bundleDir/bwded-host.exe"
-          Copy-Item "tools/plugin/botnav.dll" "$bundleDir/botnav.dll.bin"
-          Copy-Item "tools/plugin/bottickfix.dll" "$bundleDir/bottickfix.dll.bin"
-          Copy-Item "tools/plugin/botnav_adapter.gsc" "$bundleDir/botplay_adapter.gsc"
-          if (Test-Path "tools/lan_ded/bwded_hold.gsc") {
-            Copy-Item "tools/lan_ded/bwded_hold.gsc" "$bundleDir/bwded_hold.gsc"
-          }
-          if (Test-Path "tools/plugin/botchat.default.txt") {
-            Copy-Item "tools/plugin/botchat.default.txt" "$bundleDir/data/botchat.default.txt"
-          }
+
           foreach ($nf in $navFiles) {
             Copy-Item $nf.FullName "$bundleDir/data/$($nf.Name)" -Force
           }
@@ -279,8 +325,10 @@ jobs:
           if ($nmCandidate) {
             Copy-Item $nmCandidate.FullName "$bundleDir/nextmatch.json" -Force
           }
-          # Write plugins/bwded/manifest.json covering every bundle file required by bwded-host.exe preflight
+
+          # Write split manifest.json (v2, Core) + data_manifest.json (v1, Map Data + nextmatch.json)
           $env:BWR_BUNDLE_DIR = $bundleDir
+          $env:BWR_CORE_BUNDLE_DIR = $coreBundleDir
           @'
           import hashlib
           import json
@@ -288,53 +336,150 @@ jobs:
           from pathlib import Path
 
           bundle = Path(os.environ["BWR_BUNDLE_DIR"])
-          files = {}
+          core_bundle = Path(os.environ["BWR_CORE_BUNDLE_DIR"])
+          core_ver = os.environ["BWR_VERSION"].lstrip("vV")
+          mdv = int(os.environ.get("BWR_MAP_DATA_VERSION", "1"))
+
+          core_files = {}
+          data_files = {}
           for fp in sorted(bundle.rglob("*")):
               if not fp.is_file():
                   continue
               rel = fp.relative_to(bundle).as_posix()
-              if rel in ("bwded-host.exe", "manifest.json"):
+              if rel in ("bwded-host.exe", "bwr-updater.exe", "manifest.json", "data_manifest.json"):
                   continue
-              files[rel] = hashlib.sha256(fp.read_bytes()).hexdigest()
-          for req in ("botnav.dll.bin", "botplay_adapter.gsc"):
-              assert req in files, f"missing required manifest entry: {req}"
-          manifest_path = bundle / "manifest.json"
-          manifest_path.write_text(
-              json.dumps({"version": 1, "files": files}, indent=2) + "\n",
-              encoding="utf-8",
-              newline="\n",
-          )
-          print(f"Wrote {manifest_path} ({len(files)} entries)")
-          '@ | python -
-          if ($LASTEXITCODE -ne 0) { throw "Failed to generate plugins/bwded/manifest.json." }
-          if (-not (Test-Path "READ_ME_FIRST.txt")) { throw "Missing required READ_ME_FIRST.txt." }
-          Copy-Item "READ_ME_FIRST.txt" "$portStage/READ ME FIRST.txt"
-          foreach ($doc in @("README.md", "botwarfare/LICENSE")) {
-            if (-not (Test-Path $doc)) { throw "Missing required release doc: $doc" }
-            Copy-Item $doc "$portStage/"
-          }
-          $portZip = Join-Path $outDir "BotWarfareReborn-$ver-Portable.zip"
-          Compress-Archive -Path "$portStage/*" -DestinationPath $portZip -Force
+              digest = hashlib.sha256(fp.read_bytes()).hexdigest()
+              if rel.startswith("data/") or rel == "nextmatch.json":
+                  data_files[rel] = digest
+              else:
+                  core_files[rel] = digest
 
-          # 3. Inno Setup 6 Windows Installer (BotWarfareReborn-<ver>-Setup.exe)
-          $launchMode = "${{ inputs.launch_mode || 'option1' }}"
+          for req in ("botnav.dll.bin", "botplay_adapter.gsc"):
+              assert req in core_files, f"missing required core manifest entry: {req}"
+
+          core_mf = {
+              "version": 2,
+              "core_version": core_ver,
+              "min_map_data_version": 1,
+              "files": dict(sorted(core_files.items())),
+          }
+          core_mf_txt = json.dumps(core_mf, indent=2) + "\n"
+          (bundle / "manifest.json").write_text(core_mf_txt, encoding="utf-8", newline="\n")
+          (core_bundle / "manifest.json").write_text(core_mf_txt, encoding="utf-8", newline="\n")
+
+          if data_files:
+              data_mf = {
+                  "version": 1,
+                  "map_data_version": mdv,
+                  "files": dict(sorted(data_files.items())),
+              }
+              (bundle / "data_manifest.json").write_text(
+                  json.dumps(data_mf, indent=2) + "\n", encoding="utf-8", newline="\n"
+              )
+          print(f"Wrote split manifests: core={len(core_files)} entries, data={len(data_files)} entries")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Failed to generate split manifests." }
+
+          # Core-Portable ZIP (~11 MB; pairs cleanly with MapData-vN.zip)
+          $corePortZip = Join-Path $outDir "BotWarfareReborn-$ver-Core-Portable.zip"
+          Compress-Archive -Path "$coreStage/*" -DestinationPath $corePortZip -Force
+
+          # 3. Inno Setup 6 Windows Installers: Full Setup.exe AND Core-Setup.exe
           $isccCmd = Get-Command ISCC.exe -ErrorAction SilentlyContinue
           $iscc = if ($isccCmd) { $isccCmd.Source } else { "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" }
           if (-not (Test-Path $iscc)) {
             throw "Inno Setup compiler ISCC.exe not found at $iscc"
           }
           $portStageAbs = (Resolve-Path $portStage).Path
+          $coreStageAbs = (Resolve-Path $coreStage).Path
           $outDirAbs = (Resolve-Path $outDir).Path
-          & $iscc "/DAppVersion=$ver" "/DStageDir=$portStageAbs" "/DBWR_LAUNCH_MODE=$launchMode" "/O$outDirAbs" "installer/bwr.iss"
-          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed building BotWarfareReborn-$ver-Setup.exe." }
+
+          & $iscc "/DAppVersion=$ver" "/DStageDir=$portStageAbs" "/DBWR_LAUNCH_MODE=$($env:BWR_LAUNCH_MODE)" "/DBWR_INCLUDE_MAPDATA=1" "/O$outDirAbs" "installer/bwr.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed building Full Setup.exe." }
+          & $iscc "/DAppVersion=$ver" "/DStageDir=$coreStageAbs" "/DBWR_LAUNCH_MODE=$($env:BWR_LAUNCH_MODE)" "/DBWR_INCLUDE_MAPDATA=0" "/O$outDirAbs" "installer/bwr.iss"
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed building Core-Setup.exe." }
+
           $setupExe = Join-Path $outDir "BotWarfareReborn-$ver-Setup.exe"
-          if (-not (Test-Path $setupExe)) {
-            throw "Expected installer was not produced: $setupExe"
+          $coreSetupExe = Join-Path $outDir "BotWarfareReborn-$ver-Core-Setup.exe"
+          foreach ($reqExe in @($setupExe, $coreSetupExe)) {
+            if (-not (Test-Path $reqExe)) { throw "Expected installer was not produced: $reqExe" }
           }
 
-          # 4. SHA256SUMS.txt
+          # 4. Generate latest.json + ECDSA-P256 latest.json.sig + SHA256SUMS.txt
+          $env:BWR_OUT_DIR = $outDirAbs
+          @'
+          import datetime
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          out_dir = Path(os.environ["BWR_OUT_DIR"])
+          tag = os.environ["BWR_VERSION"]
+          ver = tag.lstrip("vV")
+          repo = "FoxAndBirch/bot-warfare-reborn"
+          mdv = int(os.environ.get("BWR_MAP_DATA_VERSION", "1"))
+          md_url = os.environ.get("BWR_MAP_DATA_URL", "").strip()
+          md_sha = os.environ.get("BWR_MAP_DATA_SHA256", "").strip().lower()
+          summary = os.environ.get("BWR_SUMMARY", "").strip() or f"Bot Warfare Reborn {tag}"
+
+          def file_info(name: str) -> dict:
+              fp = out_dir / name
+              raw = fp.read_bytes()
+              return {
+                  "filename": name,
+                  "url": f"https://github.com/{repo}/releases/download/{tag}/{name}",
+                  "sha256": hashlib.sha256(raw).hexdigest(),
+                  "size_bytes": len(raw),
+              }
+
+          core_setup_name = f"BotWarfareReborn-{tag}-Core-Setup.exe"
+          core_port_name = f"BotWarfareReborn-{tag}-Core-Portable.zip"
+          latest = {
+              "schema_version": 1,
+              "key_id": "foxandbirch-release-2026-1",
+              "repo": repo,
+              "version": ver,
+              "tag": tag,
+              "published_at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+              "release_url": f"https://github.com/{repo}/releases/tag/{tag}",
+              "summary": summary,
+              "installer": file_info(core_setup_name),
+              "portable": file_info(core_port_name),
+              "min_map_data_version": 1,
+          }
+          if md_url and md_sha:
+              md_name = md_url.rsplit("/", 1)[-1]
+              dl_zip = Path(os.environ.get("RUNNER_TEMP", ".")) / "bwr-map-data.zip"
+              md_size = dl_zip.stat().st_size if dl_zip.is_file() else 1
+              latest["map_data"] = {
+                  "version": mdv,
+                  "summary": f"Map Data Pack v{mdv}",
+                  "filename": md_name,
+                  "url": md_url,
+                  "sha256": md_sha,
+                  "size_bytes": md_size,
+              }
+          (out_dir / "latest.json").write_text(json.dumps(latest, indent=2) + "\n", encoding="utf-8", newline="\n")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Failed to generate latest.json." }
+
+          if ($env:RELEASE_SIGNING_PRIVATE_KEY_PEM) {
+            python tools/sign_release.py --sign --in "$outDir/latest.json" --out "$outDir/latest.json.sig"
+            if ($LASTEXITCODE -ne 0) { throw "Failed to sign latest.json." }
+            $pubHex = (python tools/sign_release.py --pub-from-key).Trim()
+            if ($LASTEXITCODE -ne 0 -or -not $pubHex) { throw "Failed to derive public key hex." }
+            python tools/sign_release.py --verify --pub-hex $pubHex --in "$outDir/latest.json" --sig "$outDir/latest.json.sig"
+            if ($LASTEXITCODE -ne 0) { throw "Signature verification of latest.json failed." }
+          } elseif ("${{ github.ref_type }}" -eq "tag") {
+            throw "RELEASE_SIGNING_PRIVATE_KEY_PEM secret is required for tagged releases."
+          } else {
+            Write-Warning "RELEASE_SIGNING_PRIVATE_KEY_PEM not configured for non-tag dev run; skipping latest.json.sig."
+          }
+
+          $sumFiles = @($setupExe, $coreSetupExe, $corePortZip, $dedZip)
           $sumLines = @()
-          foreach ($f in @($setupExe, $dedZip, $portZip)) {
+          foreach ($f in $sumFiles) {
             $hash = (Get-FileHash -Path $f -Algorithm SHA256).Hash.ToLowerInvariant()
             $name = Split-Path -Leaf $f
             $sumLines += "$hash  $name"
@@ -349,14 +494,20 @@ jobs:
           path: |
             release-out/*.exe
             release-out/*.zip
+            release-out/latest.json
+            release-out/latest.json.sig
             release-out/SHA256SUMS.txt
 
       - name: Publish GitHub Release
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          prerelease: ${{ steps.meta.outputs.prerelease == 'true' }}
+          make_latest: ${{ steps.meta.outputs.make_latest }}
           files: |
             release-out/*.exe
             release-out/*.zip
+            release-out/latest.json
+            release-out/latest.json.sig
             release-out/SHA256SUMS.txt
           generate_release_notes: true

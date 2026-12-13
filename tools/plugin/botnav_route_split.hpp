@@ -50,7 +50,10 @@ constexpr float kDetour = 1.75f;            // legacy max_detour_ds() default
 constexpr float kDetourUrgency = 0.70f;     // how much of the extra urgency takes away
 constexpr float kShortWayDs = 45.0f;
 constexpr float kShortWaySlackDs = 20.0f;
-constexpr double kOffLaneS = 2.5;           // seconds, for the route planner's area costs
+constexpr float kClimbPenaltyDs = 35.0f;       // +3.5 s for unneeded upward ladder/catch detours
+constexpr float kHighDropPenaltyDs = 45.0f;    // +4.5 s for damaging high drops when avoid_fall_dmg
+constexpr float kHazardDetourSlackDs = 80.0f;  // +8.0 s slack when shortest path hits climb/drop hazard
+constexpr double kOffLaneS = 2.5;              // seconds, for the route planner's area costs
 constexpr std::uint32_t kMaxCorridors = 4u; // K=4 diverse corridor discovery
 constexpr float kMidDiversityPenalty = 2.8f;
 constexpr float kMaxCorridorJaccard = 0.70f;
@@ -165,6 +168,8 @@ struct Request {
     float        variety_temp = 0.0f;             // 0.0 = tight/deterministic, 0.45 = roam/FFA, 0.30 = non-urgent obj/S&D
     const float* attrition_heat = nullptr;        // per zone [0..4] from BeliefEngine::attrition_array(ctx)
     float        attrition_weight = 0.0f;         // Game-Sense scaled attrition multiplier (curve3(gs, 0.25, 0.55, 0.90))
+    bool         penalize_unneeded_climbs = false;// penalize upward ladder/catch detours above target floor
+    bool         avoid_fall_dmg = false;          // penalize >=128 u non-walk drops (wounded or recent climb)
     std::uint64_t seed = 1u;
     std::int32_t now_ms = 0;
 };
@@ -192,11 +197,26 @@ struct Plan {
 };
 
 // Extra seconds for the route planner to enter this area while the plan steers. Never negative, so its search stays
-// exact. An area that belongs to no zone costs nothing extra.
-inline double area_extra_s(const BtzGraph& g, const Plan& p, std::uint32_t area) noexcept {
+// exact. An area that belongs to no zone costs nothing extra. Scales by clamped area crossing time so polygon
+// subdivision cannot inflate an off-lane zone's penalty.
+inline double area_extra_s(const BtzGraph& g, const Plan& p, std::uint32_t area,
+                           double cross_s_area) noexcept {
     if (!p.steer) return 0.0;
     const std::uint8_t z = g.zone_of_area(area);
-    return (z == kNoZone || p.on_lane(z)) ? 0.0 : kOffLaneS;
+    if (z == kNoZone || p.on_lane(z)) return 0.0;
+#ifdef ROUTESPLIT_MUTANT_FLAT_OFFLANE_AREA_PENALTY
+    (void)cross_s_area;
+    return kOffLaneS;
+#else
+    const double s = std::isfinite(cross_s_area)
+        ? (cross_s_area < 0.15 ? 0.15 : (cross_s_area > 1.50 ? 1.50 : cross_s_area))
+        : 1.0;
+    return kOffLaneS * s;
+#endif
+}
+
+inline double area_extra_s(const BtzGraph& g, const Plan& p, std::uint32_t area) noexcept {
+    return area_extra_s(g, p, area, 1.0);
 }
 
 inline float max_detour_ds(float short_ds, float urgency, float detour = kDetour) noexcept {
@@ -222,7 +242,9 @@ public:
             return best;
         }
         SearchWork work;
-        const auto one = [](std::uint8_t, std::uint16_t, float&) noexcept { return 1.0f; };
+        const auto one = [](std::uint8_t, std::uint16_t, const botnav::btz::BtzExitDisk*, float&) noexcept {
+            return 1.0f;
+        };
         int shortest_lbl = -1;
         const std::uint16_t sp_ds = g.walk_time_ds(r.start, r.target);
         const float sp_bound = (sp_ds < 65000u) ? (static_cast<float>(sp_ds) + 1.0f) : 1e9f;
@@ -241,6 +263,7 @@ public:
         bool path_hits_hot_exit = false;
         bool path_hits_hot_zone = false;
         bool path_hits_extra_zone = false;
+        bool path_hits_hazard = false;
         bool has_any_extra_zone = false;
         if (r.extra_zone_cost) {
             for (std::uint32_t zi = 0u; zi < nz; ++zi) {
@@ -251,9 +274,18 @@ public:
             }
         }
         for (std::uint32_t i = 0u; i + 1u < best.n; ++i) {
+            const std::uint8_t fz = best.zones[i];
             const std::uint16_t eid = best.exits[i];
             const std::uint8_t tz = best.zones[i + 1u];
             const bool is_mid = (i + 2u < best.n);
+            const auto* fzd = g.zone(fz);
+            const auto fsl = g.exit_slice(fz);
+            if (fzd && eid >= fzd->exit_start && static_cast<std::size_t>(eid - fzd->exit_start) < fsl.second) {
+                if (exit_hazard_ds(g, r, fsl.first[eid - fzd->exit_start]) > 0.0f) {
+                    path_hits_danger = true;
+                    path_hits_hazard = true;
+                }
+            }
             const float eh = (r.exit_death_heat && eid < r.exit_death_len) ? r.exit_death_heat[eid] : 0.0f;
             const float raw_kb = (r.death_heat && tz < nz && r.death_heat[tz] > 0.0f) ? r.death_heat[tz] : 0.0f;
             const float zh = clamp01(raw_kb);
@@ -314,7 +346,16 @@ public:
             }
         }
 #endif
+#ifndef ROUTESPLIT_MUTANT_HAZARD_NO_DETOUR_SLACK
+        if (path_hits_hazard && eff_detour < 2.25f) {
+            eff_detour = 2.25f;
+        }
+        best.max_ds = max_detour_ds(best.short_ds, r.urgency, eff_detour) +
+                      (path_hits_hazard ? kHazardDetourSlackDs : 0.0f);
+#else
+        (void)path_hits_hazard;
         best.max_ds = max_detour_ds(best.short_ds, r.urgency, eff_detour);
+#endif
 
         best.peers = count_claims(g, r);
         const float w = r.cohesion * r.coord;
@@ -378,7 +419,8 @@ public:
         }
         const float peer_w = wt.peers * eff_w;
         const std::uint64_t bot_seed = r.seed ^ (static_cast<std::uint64_t>(r.bot) << 32);
-        const auto base_cost = [&](std::uint8_t to, std::uint16_t exit, float& add_ds) noexcept {
+        const auto base_cost = [&](std::uint8_t to, std::uint16_t exit,
+                                   const botnav::btz::BtzExitDisk* ex, float& add_ds) noexcept {
             add_ds = 0.0f;
             float load = exit < kMaxExits ? exit_load_[exit] : 0.0f;
             if (load <= 0.0f && to != r.start && to != r.target) load = zone_load_[to];
@@ -391,6 +433,9 @@ public:
                 }
             }
 #endif
+            if (ex != nullptr) {
+                add_ds += exit_hazard_ds(g, r, *ex);
+            }
             return z_base[to] + peer_w * load + kJitter * unit(bot_seed ^ exit);
         };
 
@@ -403,11 +448,13 @@ public:
                 const auto* uz = g.zone(u);
                 const auto ex = g.exit_slice(u);
                 float t = 0.0f;
+                const botnav::btz::BtzExitDisk* ex_ptr = nullptr;
                 if (uz && eid >= uz->exit_start && static_cast<std::size_t>(eid - uz->exit_start) < ex.second) {
-                    t = static_cast<float>(ex.first[eid - uz->exit_start].travel_ds);
+                    ex_ptr = &ex.first[eid - uz->exit_start];
+                    t = static_cast<float>(ex_ptr->travel_ds);
                 }
                 float add_ds = 0.0f;
-                const float mult = base_cost(v, eid, add_ds);
+                const float mult = base_cost(v, eid, ex_ptr, add_ds);
                 tot += t * mult + add_ds;
             }
             return tot;
@@ -443,8 +490,9 @@ public:
         float cand_cost[kMaxCorridors];
         std::uint32_t n_cands = 0u;
 
-        const auto cost_with_div = [&](std::uint8_t to, std::uint16_t exit, float& add_ds) noexcept {
-            const float bc = base_cost(to, exit, add_ds);
+        const auto cost_with_div = [&](std::uint8_t to, std::uint16_t exit,
+                                       const botnav::btz::BtzExitDisk* ex, float& add_ds) noexcept {
+            const float bc = base_cost(to, exit, ex, add_ds);
             const float dp = (to < nz && to != r.start && to != r.target) ? div_pen[to] : 0.0f;
             return bc + dp;
         };
@@ -586,6 +634,38 @@ public:
 
 private:
     static bool valid(int bot) noexcept { return bot >= 0 && bot < kMaxBots; }
+
+    static float exit_hazard_ds(const BtzGraph& g, const Request& r,
+                                const botnav::btz::BtzExitDisk& ex) noexcept {
+        float add = 0.0f;
+#ifndef ROUTESPLIT_MUTANT_IGNORES_CLIMB_PENALTY
+        if (r.penalize_unneeded_climbs &&
+            (ex.link_kind == botnav::btz::kLinkLadder || ex.link_kind == botnav::btz::kLinkCatch) &&
+            (ex.p1[2] - ex.p0[2]) > 24.0f) {
+            const auto* to_z = g.zone(ex.to_zone);
+            const auto* tgt_z = g.zone(r.target);
+            if (to_z && tgt_z && to_z->center[2] > tgt_z->center[2] + 64.0f) {
+                add += kClimbPenaltyDs;
+            }
+        }
+#endif
+#ifndef ROUTESPLIT_MUTANT_IGNORES_HIGH_DROP_PENALTY
+        if (r.avoid_fall_dmg) {
+            const bool is_drop_kind =
+                (ex.link_kind == botnav::btz::kLinkDrop ||
+                 ex.link_kind == botnav::btz::kLinkRunOff ||
+                 ex.link_kind == botnav::btz::kLinkJump ||
+                 ex.link_kind == botnav::btz::kLinkRunJump);
+            if (is_drop_kind && (ex.p0[2] - ex.p1[2]) >= 128.0f) {
+                add += kHighDropPenaltyDs;
+            }
+        }
+#endif
+        (void)g;
+        (void)r;
+        (void)ex;
+        return add;
+    }
 
     static float clamp01(float v) noexcept { return !(v > 0.0f) ? 0.0f : (v > 1.0f ? 1.0f : v); }
 
@@ -771,7 +851,7 @@ private:
                 if (ds >= w.min_pop_ds[v] - 1e-4f) continue;
                 const auto id = static_cast<std::uint16_t>(zd->exit_start + k);
                 float add_ds = 0.0f;
-                const float mult = cost(v, id, add_ds);
+                const float mult = cost(v, id, &ex.first[k], add_ds);
                 const float total = ulbl.cost + t * mult + add_ds;
 
                 const std::uint8_t cnt = w.lbl_count[v];

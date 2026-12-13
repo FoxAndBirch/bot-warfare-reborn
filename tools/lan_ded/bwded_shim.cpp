@@ -16,6 +16,7 @@
 #include "bwded_dvars.inc"
 
 #include <atomic>
+#include <ctime>
 #include <mutex>
 #include <thread>
 
@@ -522,24 +523,240 @@ void register_shim_commands_main_thread() {
     log_line("registered main-thread commands: bw_ded_ping, bw_ded_stop, bw_ded_return, bw_ded_restore, bw_ded_roll_lobby, bw_ded_refresh_usermaps, bw_ded_nm_open");
 }
 
-// Polls bw_lobby_roll_req on g_arm_thread using only thread-safe engine calls
+// ------------------------------------------------------------------ Auto-Updater Bridge (LAN-only, zero networking)
+
+std::mutex g_update_mu;
+bool g_update_status_loaded = false;
+fs::file_time_type g_update_status_mtime{};
+std::string g_last_update_key;
+
+std::wstring shim_utf8_to_wide(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return {};
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return w;
+}
+
+std::wstring shim_quote_arg_w(const std::wstring& a) {
+    if (!a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos) return a;
+    std::wstring out = L"\"";
+    size_t bs = 0;
+    for (wchar_t c : a) {
+        if (c == L'\\') {
+            ++bs;
+        } else if (c == L'"') {
+            out.append(bs * 2 + 1, L'\\');
+            out.push_back(L'"');
+            bs = 0;
+        } else {
+            out.append(bs, L'\\');
+            bs = 0;
+            out.push_back(c);
+        }
+    }
+    out.append(bs * 2, L'\\');
+    out.push_back(L'"');
+    return out;
+}
+
+bool spawn_detached_visible_w(const std::vector<std::string>& argv, const fs::path& cwd, std::string* err) {
+    if (argv.empty()) {
+        if (err) *err = "empty argv";
+        return false;
+    }
+    std::wstring cmdline;
+    for (size_t i = 0; i < argv.size(); ++i) {
+        if (i) cmdline.push_back(L' ');
+        cmdline += shim_quote_arg_w(shim_utf8_to_wide(argv[i]));
+    }
+    std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
+    mutable_cmd.push_back(L'\0');
+
+    STARTUPINFOW si = {};
+    si.cb = sizeof(si);
+    PROCESS_INFORMATION pi = {};
+    const std::wstring cwd_w = cwd.wstring();
+    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE,
+                        CREATE_NEW_PROCESS_GROUP, nullptr,
+                        cwd_w.empty() ? nullptr : cwd_w.c_str(), &si, &pi)) {
+        if (err) *err = "could not launch bwr-updater.exe (err=" + std::to_string(GetLastError()) + ")";
+        return false;
+    }
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return true;
+}
+
+void poll_update_status_file(bool force) {
+    const fs::path state_dir = get_bwr_updater_state_dir();
+    if (state_dir.empty()) return;
+    const fs::path status_path = state_dir / "update_status.json";
+    std::error_code ec;
+    const bool exists = fs::is_regular_file(status_path, ec);
+    if (!exists) {
+        bool need_clear = false;
+        {
+            std::lock_guard<std::mutex> lk(g_update_mu);
+            if (g_update_status_loaded) {
+                g_update_status_loaded = false;
+                g_last_update_key.clear();
+                need_clear = true;
+            }
+        }
+        if (need_clear) {
+            queue_cmd(format_update_status_dvar_cmds(UpdateStatusSnapshot{}));
+        }
+        return;
+    }
+    const auto mtime = fs::last_write_time(status_path, ec);
+    if (ec) return;
+    {
+        std::lock_guard<std::mutex> lk(g_update_mu);
+        if (!force && g_update_status_loaded && mtime == g_update_status_mtime) return;
+    }
+    std::string text;
+    if (!read_file_text(status_path, &text)) return;
+    UpdateStatusSnapshot snap;
+    if (!parse_update_status_json(text, &snap)) return;
+    {
+        std::lock_guard<std::mutex> lk(g_update_mu);
+        g_update_status_loaded = true;
+        g_update_status_mtime = mtime;
+        g_last_update_key = snap.version_key;
+    }
+    queue_cmd(format_update_status_dvar_cmds(snap));
+    log_line("update_status published: available=" + std::string(snap.available ? "1" : "0") +
+             " label=" + snap.label);
+}
+
+void maybe_launch_startup_update_check() {
+    const fs::path state_dir = get_bwr_updater_state_dir();
+    if (state_dir.empty()) return;
+    const std::string game_dir = seh_read_string_dvar("fs_basepath");
+    if (!game_dir.empty()) {
+        persist_updater_last_game_dir(state_dir, game_dir);
+    }
+    poll_update_status_file(/*force=*/true);
+    const fs::path updater_exe = g_plugins_dir / "bwded" / "bwr-updater.exe";
+    std::error_code ec;
+    if (!fs::is_regular_file(updater_exe, ec)) return;
+    const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
+    if (!should_spawn_startup_update_check(state_dir, now_sec)) return;
+    uint32_t pid = 0;
+    std::string err;
+    if (spawn_hidden({updater_exe.string(), "--check-only"}, g_plugins_dir / "bwded", nullptr, &pid, &err)) {
+        log_line("spawned startup bwr-updater.exe --check-only pid=" + std::to_string(pid));
+    } else {
+        log_line("startup bwr-updater.exe --check-only failed: " + err);
+    }
+}
+
+void handle_update_request_action(const std::string& action) {
+    const fs::path updater_exe = g_plugins_dir / "bwded" / "bwr-updater.exe";
+    std::error_code ec;
+    const bool has_updater = fs::is_regular_file(updater_exe, ec);
+
+    if (action == "check") {
+        queue_cmd(format_update_error_cmd(""));
+        if (!has_updater) {
+            queue_cmd(format_update_error_cmd("bwr-updater.exe not found under plugins/bwded/"));
+            return;
+        }
+        uint32_t pid = 0;
+        std::string err;
+        if (spawn_hidden({updater_exe.string(), "--check-only", "--force"},
+                         g_plugins_dir / "bwded", nullptr, &pid, &err)) {
+            log_line("spawned manual bwr-updater.exe --check-only --force pid=" + std::to_string(pid));
+        } else {
+            queue_cmd(format_update_error_cmd("Update check failed: " + err));
+        }
+        return;
+    }
+
+    if (action == "skip") {
+        std::string key;
+        {
+            std::lock_guard<std::mutex> lk(g_update_mu);
+            key = g_last_update_key;
+        }
+        queue_cmd("set bw_update_available \"0\"\n" + format_update_error_cmd(""));
+        if (has_updater && !key.empty()) {
+            uint32_t pid = 0;
+            std::string err;
+            spawn_hidden({updater_exe.string(), "--skip-version", key},
+                         g_plugins_dir / "bwded", nullptr, &pid, &err);
+        }
+        log_line("update skipped: " + key);
+        return;
+    }
+
+    if (action == "disable") {
+        queue_cmd("set bw_update_available \"0\"\n" + format_update_error_cmd(""));
+        if (has_updater) {
+            uint32_t pid = 0;
+            std::string err;
+            spawn_hidden({updater_exe.string(), "--disable-auto-check"},
+                         g_plugins_dir / "bwded", nullptr, &pid, &err);
+        }
+        log_line("automatic update checks disabled by user");
+        return;
+    }
+
+    if (action == "apply") {
+        if (!has_updater) {
+            queue_cmd(format_update_error_cmd("Updater not found: plugins/bwded/bwr-updater.exe"));
+            return;
+        }
+        // 1. Stop and wait for any active bwded-host.exe before closing MW3
+        stop_and_wait_host(6000);
+        // 2. SEH-read game directory + optional validated fs_game
+        const std::string game_dir = seh_read_string_dvar("fs_basepath");
+        const std::string raw_mod = seh_read_string_dvar("fs_game");
+        const std::vector<std::string> argv = build_updater_apply_argv(
+            updater_exe, GetCurrentProcessId(), game_dir, raw_mod);
+        // 3. Launch detached visible bwr-updater.exe; queue quit ONLY if CreateProcessW succeeds
+        std::string err;
+        if (!spawn_detached_visible_w(argv, g_plugins_dir / "bwded", &err)) {
+            log_line("bwr-updater.exe --apply launch failed: " + err);
+            queue_cmd(format_update_error_cmd(err));
+            return;
+        }
+        log_line("launched bwr-updater.exe --apply; queueing clean MW3 quit");
+        queue_cmd(format_update_error_cmd("") + "quit\n");
+    }
+}
+
+// Polls bw_lobby_roll_req on g_arm_thread every ~50 ms using only thread-safe engine calls
 // (Dvar_GetBool, Dvar_GetInt, Dvar_GetString on type-7 string dvar, CS-locked Cbuf_AddText).
-// Also refreshes bw_usermaps every ~2 s while in lobby so newly dropped custom maps appear
-// without restarting. Zero SDK scheduler(), zero Cmd_AddCommand off main thread, zero va()/TLS.
+// Publishes monotonic wall-clock bw_lobby_clock_ms while in Private Match lobby so Lua bot-join
+// trickle is decoupled from FPS, refreshes bw_usermaps + update_status.json every ~2 s, and
+// processes latched bw_update_req commands. Zero SDK scheduler(), zero Cmd_AddCommand off main thread.
 void lobby_roll_poll_loop() {
     auto get_bool = reinterpret_cast<DvarGetBoolFn>(kFnDvarGetBool);
     auto get_int = reinterpret_cast<DvarGetIntFn>(kFnDvarGetInt);
+    const uint64_t t0 = GetTickCount64();
     int last_req = 0;
-    int ticks_since_usermaps = 20;
+    int ticks_since_usermaps = 40;
+    UpdateReqLatch update_latch;
     while (!g_arm_stop.load()) {
         if (g_armed.load() && !get_bool("cl_ingame")) {
+            if (get_bool("xblive_privatematch")) {
+                queue_cmd(format_lobby_clock_cmd(GetTickCount64() - t0));
+            }
+            const std::string upd_action = update_latch.poll(seh_read_string_dvar("bw_update_req"));
+            if (!upd_action.empty()) {
+                queue_cmd("set bw_update_req \"\"\n");
+                handle_update_request_action(upd_action);
+            }
             const int req = get_int("bw_lobby_roll_req");
             if (should_trigger_lobby_poll(true, false, req, last_req)) {
                 last_req = req;
                 LobbyRollConfig cfg;
                 const std::string spec = seh_read_string_dvar("bw_lobby_roll_spec");
                 parse_lobby_roll_spec(spec, &cfg);
-                {
+                if (cfg.femboy_chance_pct < 0) {
                     const std::string raw_fem = seh_read_string_dvar("bots_personality_femboy");
                     if (!raw_fem.empty()) {
                         cfg.femboy_chance_pct = std::clamp(parse_dvar_int_default(raw_fem.c_str(), -1), 0, 100);
@@ -550,13 +767,15 @@ void lobby_roll_poll_loop() {
                 }
                 roll_and_publish_lobby_roster_from_cfg(std::move(cfg));
                 refresh_usermaps_dvar(/*force=*/false);
+                poll_update_status_file(/*force=*/false);
                 ticks_since_usermaps = 0;
-            } else if (++ticks_since_usermaps >= 20) {
+            } else if (++ticks_since_usermaps >= 40) {
                 ticks_since_usermaps = 0;
                 refresh_usermaps_dvar(/*force=*/false);
+                poll_update_status_file(/*force=*/false);
             }
         }
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
     }
 }
 
@@ -1181,6 +1400,7 @@ public:
             }
         }
         refresh_usermaps_dvar(/*force=*/true);
+        maybe_launch_startup_update_check();
         log_line(std::string("ARMED (") + when +
                  ": LAN client; swapped [0x013071d0] -> hooked_xpartygo; 10 call targets matched DB3; bw_ded_armed=1)");
         return true;

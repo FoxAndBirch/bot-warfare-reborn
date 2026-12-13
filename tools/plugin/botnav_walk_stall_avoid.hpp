@@ -46,6 +46,7 @@ constexpr double kMateAreaPenaltyS = 10.0;
 constexpr float kMateStationarySpeedUps = 65.0f;
 constexpr float kMateLandingDist2DSq = 48.0f * 48.0f;
 constexpr float kMateLandingDzMax = 48.0f;
+constexpr float kWedgedMaxAbsVzUps = 25.0f;  // wedged on slope/crevice, not mid-jump/mid-fall
 
 struct Vec3f {
     float x = 0.0f;
@@ -74,6 +75,7 @@ struct Entry {
 
 struct Counters {
     std::uint64_t recorded = 0u;
+    std::uint64_t recorded_off_ground = 0u;
     std::uint64_t skipped_mate = 0u;
     std::uint64_t skipped_state = 0u;
     std::uint64_t skipped_invalid = 0u;
@@ -86,6 +88,17 @@ struct StalledWalkStep {
     std::uint32_t portal_idx = kNoPortal;
     std::uint32_t to_area = kNoArea;
 };
+
+inline bool walk_stall_ground_ok(bool on_ground, bool is_stall_replan, float vel_z) noexcept {
+    if (on_ground) return true;
+#ifndef STALLAVOID_MUTANT_NO_OFFGROUND_WEDGE
+    return is_stall_replan && std::fabs(vel_z) <= kWedgedMaxAbsVzUps;
+#else
+    (void)is_stall_replan;
+    (void)vel_z;
+    return false;
+#endif
+}
 
 inline bool has_teammate_blocker(const Vec3f& bot_origin, bool has_next_pt, const Vec3f& next_pt,
                                  const Vec3f* mate_origins, std::size_t mate_count) noexcept {
@@ -230,7 +243,9 @@ inline StalledWalkStep extract_stalled_walk_step(const botnav::poly::Planner& po
     const std::size_t area_n = poly.f.areas.size();
     if (portal_n == 0u || area_n == 0u) return out;
 
-    const auto pr = poly.project(bot_pos);
+    auto pr = poly.project(bot_pos);
+    if (!pr.ok) pr = poly.project(bot_pos, 24.0);
+    if (!pr.ok) pr = poly.project_down_fallback(bot_pos, 32.0, 56.0);
     if (pr.ok) {
         // 1) Primary: match the exact walk step leaving the bot's current area in route.path.
         for (const botnav::poly::PathStep& ps : route.path) {
@@ -246,20 +261,47 @@ inline StalledWalkStep extract_stalled_walk_step(const botnav::poly::Planner& po
         }
     }
 
-    // 2) Fallback: if bot drifted 1 cell off the corridor edge, locate the portal for cur_t's steer port.
-    if (cur_t.point < st.ports.size()) {
-        const std::size_t port_slot = st.ports[cur_t.point];
-        if (port_slot >= 1u && port_slot < st.areas.size()) {
-            const std::uint32_t from_a = st.areas[port_slot - 1u];
-            const std::uint32_t to_a = st.areas[port_slot];
+    // 2) Fallback: if bot drifted off-route or funnel pulled straight to end of stretch, locate
+    //    the nearest walk portal in st.areas within 96 u of bot_pos, else cur_t's steer port or st.areas[0 -> 1].
+    if (st.areas.size() >= 2u) {
+        double best_d2 = 96.0 * 96.0;
+        for (std::size_t i = 1u; i < st.areas.size(); ++i) {
+            const std::uint32_t from_a = st.areas[i - 1u];
+            const std::uint32_t to_a = st.areas[i];
             for (const botnav::poly::PathStep& ps : route.path) {
                 if (ps.area == from_a && ps.via == botnav::poly::kViaWalk && ps.idx < portal_n &&
                     poly.f.portals[ps.idx].to == to_a && to_a < area_n) {
-                    out.ok = true;
-                    out.portal_idx = ps.idx;
-                    out.to_area = to_a;
-                    return out;
+                    const auto& pt = poly.f.portals[ps.idx];
+                    const double mx = 0.5 * (pt.p.x + pt.q.x);
+                    const double my = 0.5 * (pt.p.y + pt.q.y);
+                    const double mz = 0.5 * (pt.p.z + pt.q.z);
+                    if (std::fabs(mz - bot_pos.z) > 96.0) continue;
+                    const double dx = mx - bot_pos.x;
+                    const double dy = my - bot_pos.y;
+                    const double d2 = dx * dx + dy * dy;
+                    if (d2 <= best_d2) {
+                        best_d2 = d2;
+                        out.ok = true;
+                        out.portal_idx = ps.idx;
+                        out.to_area = to_a;
+                    }
                 }
+            }
+        }
+        if (out.ok) return out;
+    }
+    if (cur_t.point < st.ports.size() && st.areas.size() >= 2u) {
+        const std::size_t port_slot = st.ports[cur_t.point];
+        const std::size_t slot = (port_slot >= 1u && port_slot < st.areas.size()) ? port_slot : 1u;
+        const std::uint32_t from_a = st.areas[slot - 1u];
+        const std::uint32_t to_a = st.areas[slot];
+        for (const botnav::poly::PathStep& ps : route.path) {
+            if (ps.area == from_a && ps.via == botnav::poly::kViaWalk && ps.idx < portal_n &&
+                poly.f.portals[ps.idx].to == to_a && to_a < area_n) {
+                out.ok = true;
+                out.portal_idx = ps.idx;
+                out.to_area = to_a;
+                return out;
             }
         }
     }
@@ -316,7 +358,7 @@ public:
 
     bool record_stall(bool enabled, int bot_ent, std::int32_t now_ms, bool is_walk_target, bool state_ok,
                       bool mate_blocked, std::uint32_t portal_idx, std::uint32_t to_area,
-                      std::size_t portal_count, std::size_t area_count) noexcept {
+                      std::size_t portal_count, std::size_t area_count, bool off_ground = false) noexcept {
         if (!enabled || bot_ent < 0 || bot_ent >= kMaxBots) return false;
         if (!is_walk_target || !state_ok) {
             ++counters_.skipped_state;
@@ -355,6 +397,7 @@ public:
                 ring[i].to_area = to_area;
                 ring[i].until_ms = until;
                 ++counters_.recorded;
+                if (off_ground) ++counters_.recorded_off_ground;
                 return true;
             }
             if (ring[i].portal_idx == kNoPortal && free_idx == kRingSize) {
@@ -368,6 +411,7 @@ public:
         const std::size_t dst = (free_idx < kRingSize) ? free_idx : oldest_idx;
         ring[dst] = Entry{portal_idx, to_area, until};
         ++counters_.recorded;
+        if (off_ground) ++counters_.recorded_off_ground;
         return true;
     }
 

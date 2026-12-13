@@ -1,0 +1,265 @@
+name: Release Bot Warfare Reborn Map Data Pack
+
+on:
+  push:
+    tags:
+      - "mapdata-v*"
+  workflow_dispatch:
+    inputs:
+      map_data_version:
+        description: "Map Data Pack integer version (e.g. 2)"
+        required: true
+      map_data_pack_url:
+        description: "URL to pre-baked Map Data Pack ZIP for this version"
+        required: true
+      map_data_pack_sha256:
+        description: "Expected SHA-256 hex digest of the new Map Data Pack ZIP"
+        required: true
+      prev_map_data_version:
+        description: "Optional previous Map Data Pack integer version for generating a tiny Delta ZIP (e.g. 1)"
+        required: false
+        default: ""
+      prev_map_data_pack_url:
+        description: "Optional URL to previous Map Data Pack ZIP for delta diffing"
+        required: false
+        default: ""
+      prev_map_data_pack_sha256:
+        description: "Expected SHA-256 hex digest of previous Map Data Pack ZIP"
+        required: false
+        default: ""
+      summary:
+        description: "Short 1-line summary of map data changes (e.g. Fixed stuck spots on Dome and Highrise)"
+        required: false
+        default: "Updated map navigation data."
+
+permissions:
+  contents: write
+
+jobs:
+  publish-mapdata:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set map data version metadata
+        id: meta
+        shell: pwsh
+        run: |
+          if ("${{ github.ref_type }}" -eq "tag") {
+            $tag = "${{ github.ref_name }}"
+            if ($tag -notmatch '^mapdata-v(\d+)$') {
+              throw "Tag must match mapdata-v<N>, got $tag"
+            }
+            $mdv = $Matches[1]
+          } else {
+            $mdv = "${{ inputs.map_data_version }}"
+            $tag = "mapdata-v$mdv"
+          }
+          echo "tag=$tag" >> $env:GITHUB_OUTPUT
+          echo "map_data_version=$mdv" >> $env:GITHUB_OUTPUT
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Download, verify, and pack MapData-vN.zip (+ optional Delta ZIP)
+        shell: pwsh
+        env:
+          MD_VERSION: ${{ steps.meta.outputs.map_data_version }}
+          MD_TAG: ${{ steps.meta.outputs.tag }}
+          MD_URL: ${{ inputs.map_data_pack_url || vars.MAP_DATA_PACK_URL }}
+          MD_SHA256: ${{ inputs.map_data_pack_sha256 || vars.MAP_DATA_PACK_SHA256 }}
+          PREV_MD_VERSION: ${{ inputs.prev_map_data_version || vars.PREV_MAP_DATA_VERSION }}
+          PREV_MD_URL: ${{ inputs.prev_map_data_pack_url || vars.PREV_MAP_DATA_PACK_URL }}
+          PREV_MD_SHA256: ${{ inputs.prev_map_data_pack_sha256 || vars.PREV_MAP_DATA_PACK_SHA256 }}
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:MD_URL -or -not $env:MD_SHA256) {
+            throw "MAP_DATA_PACK_URL and MAP_DATA_PACK_SHA256 are required."
+          }
+          function Download-ReleaseAsset([string]$Url, [string]$OutFile) {
+            if ($Url.Trim() -match '^https://github\.com/([^/]+/[^/]+)/releases/download/([^/]+)/([^/?#]+)$') {
+              $env:GH_TOKEN = $env:GITHUB_TOKEN
+              gh release download $Matches[2] --repo $Matches[1] --pattern ([System.Uri]::UnescapeDataString($Matches[3])) --output $OutFile --clobber
+              if ($LASTEXITCODE -ne 0) { throw "gh release download failed for $Url" }
+            } else {
+              $headers = @{ "User-Agent" = "bot-warfare-reborn-ci" }
+              if ($env:GITHUB_TOKEN) { $headers["Authorization"] = "Bearer $env:GITHUB_TOKEN" }
+              Invoke-WebRequest -Uri $Url -OutFile $OutFile -Headers $headers
+            }
+          }
+
+          $newZip = Join-Path $env:RUNNER_TEMP "new-mapdata.zip"
+          Download-ReleaseAsset -Url $env:MD_URL -OutFile $newZip
+          $gotSha = (Get-FileHash -Path $newZip -Algorithm SHA256).Hash.ToLowerInvariant()
+          if ($gotSha -ne $env:MD_SHA256.Trim().ToLowerInvariant()) {
+            throw "New Map Data ZIP SHA-256 mismatch: expected $($env:MD_SHA256), got $gotSha"
+          }
+          Expand-Archive -Path $newZip -DestinationPath "build/new-md" -Force
+
+          $prevDir = ""
+          if ($env:PREV_MD_VERSION -and $env:PREV_MD_URL -and $env:PREV_MD_SHA256) {
+            $prevZip = Join-Path $env:RUNNER_TEMP "prev-mapdata.zip"
+            Download-ReleaseAsset -Url $env:PREV_MD_URL -OutFile $prevZip
+            $gotPrev = (Get-FileHash -Path $prevZip -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($gotPrev -ne $env:PREV_MD_SHA256.Trim().ToLowerInvariant()) {
+              throw "Previous Map Data ZIP SHA-256 mismatch: expected $($env:PREV_MD_SHA256), got $gotPrev"
+            }
+            Expand-Archive -Path $prevZip -DestinationPath "build/prev-md" -Force
+            $prevDir = "build/prev-md"
+          }
+
+          $env:BWR_PREV_DIR = $prevDir
+          @'
+          import hashlib
+          import json
+          import os
+          import zipfile
+          from pathlib import Path
+
+          mdv = int(os.environ["MD_VERSION"])
+          out_dir = Path("release-out")
+          out_dir.mkdir(parents=True, exist_ok=True)
+          nav_exts = {".bna", ".bnm1", ".bvo1", ".btz", ".btc1", ".bsk1"}
+
+          def collect_map_files(root: Path) -> dict[str, tuple[Path, str]]:
+              out: dict[str, tuple[Path, str]] = {}
+              for fp in sorted(root.rglob("*")):
+                  if not fp.is_file():
+                      continue
+                  if fp.name == "nextmatch.json":
+                      out["nextmatch.json"] = (fp, hashlib.sha256(fp.read_bytes()).hexdigest())
+                  elif fp.suffix.lower() in nav_exts:
+                      out[f"data/{fp.name}"] = (fp, hashlib.sha256(fp.read_bytes()).hexdigest())
+              return out
+
+          new_files = collect_map_files(Path("build/new-md"))
+          assert new_files, "No map data files found in new Map Data ZIP"
+          data_manifest = {
+              "version": 1,
+              "map_data_version": mdv,
+              "files": {k: v[1] for k, v in sorted(new_files.items())},
+          }
+          dm_bytes = (json.dumps(data_manifest, indent=2) + "\n").encode("utf-8")
+
+          full_name = f"BotWarfareReborn-MapData-v{mdv}.zip"
+          full_path = out_dir / full_name
+          with zipfile.ZipFile(full_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for rel, (fp, _) in sorted(new_files.items()):
+                  zf.write(fp, f"plugins/bwded/{rel}")
+              zf.writestr("plugins/bwded/data_manifest.json", dm_bytes)
+
+          sums = [f"{hashlib.sha256(full_path.read_bytes()).hexdigest()}  {full_name}"]
+
+          prev_dir = os.environ.get("BWR_PREV_DIR", "").strip()
+          if prev_dir:
+              prev_ver = int(os.environ["PREV_MD_VERSION"])
+              prev_files = collect_map_files(Path(prev_dir))
+              changed = {rel: v for rel, v in new_files.items() if prev_files.get(rel, (None, ""))[1] != v[1]}
+              removed = sorted(rel for rel in prev_files if rel.startswith("data/") and rel not in new_files)
+              delta_name = f"BotWarfareReborn-MapData-v{prev_ver}-to-v{mdv}-Delta.zip"
+              delta_path = out_dir / delta_name
+              with zipfile.ZipFile(delta_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+                  for rel, (fp, _) in sorted(changed.items()):
+                      zf.write(fp, f"plugins/bwded/{rel}")
+                  if removed:
+                      zf.writestr("plugins/bwded/removed_files.json", (json.dumps(removed, indent=2) + "\n").encode("utf-8"))
+                  zf.writestr("plugins/bwded/data_manifest.json", dm_bytes)
+              sums.append(f"{hashlib.sha256(delta_path.read_bytes()).hexdigest()}  {delta_name}")
+              print(f"Built Delta ZIP: {delta_name} ({len(changed)} changed, {len(removed)} removed)")
+
+          (out_dir / "SHA256SUMS.txt").write_text("\n".join(sums) + "\n", encoding="utf-8", newline="\n")
+          print(f"Built Full MapData ZIP: {full_name} ({len(new_files)} files)")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "MapData packaging failed." }
+
+      - name: Publish mapdata-vN release (make_latest = false)
+        if: startsWith(github.ref, 'refs/tags/mapdata-v')
+        uses: softprops/action-gh-release@v2
+        with:
+          make_latest: false
+          files: |
+            release-out/*.zip
+            release-out/SHA256SUMS.txt
+          generate_release_notes: true
+
+      - name: Update and re-sign latest.json on current latest Core release
+        if: startsWith(github.ref, 'refs/tags/mapdata-v')
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MD_VERSION: ${{ steps.meta.outputs.map_data_version }}
+          MD_TAG: ${{ steps.meta.outputs.tag }}
+          PREV_MD_VERSION: ${{ inputs.prev_map_data_version || vars.PREV_MAP_DATA_VERSION }}
+          MD_SUMMARY: ${{ inputs.summary }}
+          RELEASE_SIGNING_PRIVATE_KEY_PEM: ${{ secrets.RELEASE_SIGNING_PRIVATE_KEY_PEM }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          if (-not $env:RELEASE_SIGNING_PRIVATE_KEY_PEM) {
+            throw "RELEASE_SIGNING_PRIVATE_KEY_PEM secret is required to re-sign latest.json."
+          }
+          $latestTag = (gh release view --json tagName --jq .tagName).Trim()
+          if (-not $latestTag) {
+            throw "Could not resolve current latest Core release tag."
+          }
+          Write-Host "Updating latest.json on Core release: $latestTag"
+          New-Item -ItemType Directory -Force -Path "build/latest-update" | Out-Null
+          gh release download $latestTag --pattern "latest.json" --dir "build/latest-update" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download latest.json from $latestTag." }
+
+          @'
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+
+          repo = "FoxAndBirch/bot-warfare-reborn"
+          mdv = int(os.environ["MD_VERSION"])
+          tag = os.environ["MD_TAG"]
+          summary = os.environ.get("MD_SUMMARY", "").strip() or f"Map Data Pack v{mdv}"
+          out_dir = Path("release-out")
+          latest_path = Path("build/latest-update/latest.json")
+          latest = json.loads(latest_path.read_text(encoding="utf-8"))
+
+          full_name = f"BotWarfareReborn-MapData-v{mdv}.zip"
+          full_raw = (out_dir / full_name).read_bytes()
+          md_block = {
+              "version": mdv,
+              "summary": summary,
+              "filename": full_name,
+              "url": f"https://github.com/{repo}/releases/download/{tag}/{full_name}",
+              "sha256": hashlib.sha256(full_raw).hexdigest(),
+              "size_bytes": len(full_raw),
+          }
+
+          prev_str = os.environ.get("PREV_MD_VERSION", "").strip()
+          if prev_str:
+              prev_ver = int(prev_str)
+              delta_name = f"BotWarfareReborn-MapData-v{prev_ver}-to-v{mdv}-Delta.zip"
+              delta_fp = out_dir / delta_name
+              if delta_fp.is_file():
+                  delta_raw = delta_fp.read_bytes()
+                  md_block["delta"] = {
+                      "from_version": prev_ver,
+                      "filename": delta_name,
+                      "url": f"https://github.com/{repo}/releases/download/{tag}/{delta_name}",
+                      "sha256": hashlib.sha256(delta_raw).hexdigest(),
+                      "size_bytes": len(delta_raw),
+                  }
+
+          latest["map_data"] = md_block
+          latest_path.write_text(json.dumps(latest, indent=2) + "\n", encoding="utf-8", newline="\n")
+          '@ | python -
+          if ($LASTEXITCODE -ne 0) { throw "Failed to update latest.json map_data block." }
+
+          python tools/sign_release.py --sign --in "build/latest-update/latest.json" --out "build/latest-update/latest.json.sig"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to sign updated latest.json." }
+          $pubHex = (python tools/sign_release.py --pub-from-key).Trim()
+          python tools/sign_release.py --verify --pub-hex $pubHex --in "build/latest-update/latest.json" --sig "build/latest-update/latest.json.sig"
+          if ($LASTEXITCODE -ne 0) { throw "Failed to verify updated latest.json signature." }
+
+          gh release upload $latestTag "build/latest-update/latest.json" "build/latest-update/latest.json.sig" --clobber
+          if ($LASTEXITCODE -ne 0) { throw "Failed to upload re-signed latest.json to $latestTag." }

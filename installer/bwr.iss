@@ -1,10 +1,12 @@
 ; ============================================================================
 ; Bot Warfare Reborn (BWR) -- Inno Setup 6 Windows Installer Script
-; Produces: BotWarfareReborn-<AppVersion>-Setup.exe
+; Produces:
+;   BWR_INCLUDE_MAPDATA=1 (default): BotWarfareReborn-<AppVersion>-Setup.exe      (Full)
+;   BWR_INCLUDE_MAPDATA=0:           BotWarfareReborn-<AppVersion>-Core-Setup.exe (Core)
 ;
 ; Build example (from repo root after staging Portable files into StageDir):
-;   ISCC.exe /DAppVersion=1.0.0 /DStageDir=release-out\portable-stage ^
-;            /DBWR_LAUNCH_MODE=option1 installer\bwr.iss
+;   ISCC.exe /DAppVersion=v1.0.0 /DStageDir=release-out\portable-stage ^
+;            /DBWR_LAUNCH_MODE=option1 /DBWR_INCLUDE_MAPDATA=1 installer\bwr.iss
 ; ============================================================================
 
 #ifndef AppVersion
@@ -20,6 +22,12 @@
 ;   "option2" = omit plugins\bwded.dll (standalone LAN host shortcut only)
 #ifndef BWR_LAUNCH_MODE
   #define BWR_LAUNCH_MODE "option1"
+#endif
+
+; "1" = Full installer (Core + Map Data Pack), "0" = Core-only update installer
+; (preserves existing plugins\bwded\data\, nextmatch.json, and data_manifest.json).
+#ifndef BWR_INCLUDE_MAPDATA
+  #define BWR_INCLUDE_MAPDATA "1"
 #endif
 
 #define AppName "Bot Warfare Reborn"
@@ -45,35 +53,22 @@ DisableProgramGroupPage=yes
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 OutputDir=..\release-out
+#if BWR_INCLUDE_MAPDATA == "1"
 OutputBaseFilename=BotWarfareReborn-{#AppVersion}-Setup
+#else
+OutputBaseFilename=BotWarfareReborn-{#AppVersion}-Core-Setup
+#endif
 Compression=lzma2/ultra64
 SolidCompression=yes
-WizardStyle=classic
-#ifexist "assets\bwr-setup.ico"
-SetupIconFile=assets\bwr-setup.ico
-#endif
-#ifexist "assets\wizard-sidebar.bmp"
-WizardImageFile=assets\wizard-sidebar.bmp,assets\wizard-sidebar-150.bmp,assets\wizard-sidebar-200.bmp
-WizardImageStretch=yes
-WizardImageBackColor=$151814
-#endif
-#ifexist "assets\wizard-header.bmp"
-WizardSmallImageFile=assets\wizard-header.bmp,assets\wizard-header-150.bmp,assets\wizard-header-200.bmp
-#endif
+WizardStyle=modern
 UninstallFilesDir={localappdata}\BotWarfareReborn\uninstall
 UninstallDisplayName={#AppName} {#AppVersion}
-UninstallDisplayIcon={uninstallexe}
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 
-[Messages]
-SetupWindowTitle=%1 - PC Setup
-BeveledLabel=Bot Warfare Reborn // Modern Warfare 3 (IW5)
-WelcomeLabel1=Welcome to [name] Setup
-WelcomeLabel2=This wizard will install [name/ver] into your Plutonium IW5 (Modern Warfare 3) folder.%n%nIncludes tactical bot AI, pre-baked navigation across 59 maps, and seamless LAN Private Match support.%n%nPlease close Modern Warfare 3 and the Plutonium launcher before continuing.
-FinishedHeadingLabel=Installation Complete
-FinishedLabel=Bot Warfare Reborn has been installed into your Plutonium IW5 folder.%n%nLaunch Plutonium IW5 in LAN mode and start a Private Match to play with bots. Click Finish to exit Setup.
+[Tasks]
+Name: "autoupdate"; Description: "Automatically check for updates from GitHub Releases"; GroupDescription: "Updates:"; Flags: checkedonce
 
 [Files]
 ; Core GSC mod pack, bot roster, and shipped Lua UI menus
@@ -81,9 +76,14 @@ Source: "{#StageDir}\storage\iw5\z_svr_bots.iwd"; DestDir: "{app}\storage\iw5"; 
 Source: "{#StageDir}\storage\iw5\bots.txt"; DestDir: "{app}\storage\iw5"; Flags: ignoreversion skipifsourcedoesntexist
 Source: "{#StageDir}\storage\iw5\ui_mp\*.lua"; DestDir: "{app}\storage\iw5\ui_mp"; Flags: ignoreversion
 
-; Dedicated-server bundle (bwded-host.exe, botnav.dll.bin, bottickfix.dll.bin,
-; botplay_adapter.gsc, bwded_hold.gsc, manifest.json, nextmatch.json, data/*)
+; Dedicated-server bundle (bwded-host.exe, bwr-updater.exe, botnav.dll.bin, bottickfix.dll.bin,
+; botplay_adapter.gsc, bwded_hold.gsc, botchat.default.txt, manifest.json)
+#if BWR_INCLUDE_MAPDATA == "1"
 Source: "{#StageDir}\plugins\bwded\*"; DestDir: "{app}\plugins\bwded"; Flags: ignoreversion recursesubdirs createallsubdirs
+#else
+; Core-only upgrade: preserves existing plugins\bwded\data\, nextmatch.json, and data_manifest.json
+Source: "{#StageDir}\plugins\bwded\*"; DestDir: "{app}\plugins\bwded"; Excludes: "data,data\*,data_manifest.json,nextmatch.json"; Flags: ignoreversion
+#endif
 
 #if BWR_LAUNCH_MODE == "option1"
 ; Option 1: Plutonium LAN Private Match launcher plugin (inactive in Online mode)
@@ -96,6 +96,7 @@ Source: "{#StageDir}\README.md"; DestDir: "{localappdata}\BotWarfareReborn"; Fla
 Source: "{#StageDir}\LICENSE"; DestDir: "{localappdata}\BotWarfareReborn"; Flags: ignoreversion
 
 [Icons]
+Name: "{userprograms}\{#AppName}\{#AppName} Updater"; Filename: "{app}\plugins\bwded\bwr-updater.exe"; WorkingDir: "{app}\plugins\bwded"
 Name: "{userprograms}\{#AppName}\Read Me First"; Filename: "{localappdata}\BotWarfareReborn\READ ME FIRST.txt"
 Name: "{userprograms}\{#AppName}\Playtest Reports Folder"; Filename: "{localappdata}\BotWarfareReborn\reports"
 #if BWR_LAUNCH_MODE == "option2"
@@ -104,10 +105,20 @@ Name: "{userprograms}\{#AppName}\Launch MW3 Bot Server (LAN)"; Filename: "{app}\
 Name: "{userprograms}\{#AppName}\Uninstall {#AppName}"; Filename: "{uninstallexe}"
 
 [UninstallDelete]
-; Clean up generated runtime logs/session state without touching unrelated Plutonium files
+; Clean up generated runtime logs, session state, updater metadata, and Map Data Pack on full uninstall
 Type: filesandordirs; Name: "{app}\plugins\bwded\session*"
+Type: filesandordirs; Name: "{app}\plugins\bwded\data"
+Type: filesandordirs; Name: "{app}\plugins\bwded\data.old"
+Type: filesandordirs; Name: "{app}\plugins\bwded\data.staging"
+Type: filesandordirs; Name: "{app}\plugins\bwded\.map_staging"
+Type: filesandordirs; Name: "{app}\plugins\bwded\.core_staging"
+Type: files; Name: "{app}\plugins\bwded\data_manifest.json"
+Type: files; Name: "{app}\plugins\bwded\nextmatch.json"
 Type: files; Name: "{app}\plugins\bwded\arm_error.txt"
 Type: files; Name: "{app}\plugins\bwded\*.log"
+Type: files; Name: "{localappdata}\BotWarfareReborn\install_meta.json"
+Type: files; Name: "{localappdata}\BotWarfareReborn\update_status.json"
+Type: filesandordirs; Name: "{localappdata}\BotWarfareReborn\updates"
 
 [Code]
 const
@@ -176,40 +187,62 @@ begin
   end;
 end;
 
-function FindRunningGameProcess(): string;
+{ Always check MW3 and bwded-host.exe; only prompt on the Plutonium launcher during interactive installs
+  so silent bwr-updater.exe --apply upgrades succeed while the launcher window stays open. }
+function FindRunningGameProcess(const IncludeLauncher: Boolean): string;
 begin
   Result := '';
   if IsProcessRunning('plutonium-bootstrapper-win32.exe') then
     Result := 'plutonium-bootstrapper-win32.exe'
-  else if IsProcessRunning('plutonium.exe') then
-    Result := 'plutonium.exe'
-  else if IsProcessRunning('plutonium-launcher-win32.exe') then
-    Result := 'plutonium-launcher-win32.exe'
   else if IsProcessRunning('iw5mp.exe') then
-    Result := 'iw5mp.exe';
+    Result := 'iw5mp.exe'
+  else if IsProcessRunning('bwded-host.exe') then
+    Result := 'bwded-host.exe'
+  else if IncludeLauncher and IsProcessRunning('plutonium.exe') then
+    Result := 'plutonium.exe'
+  else if IncludeLauncher and IsProcessRunning('plutonium-launcher-win32.exe') then
+    Result := 'plutonium-launcher-win32.exe';
 end;
 
 function EnsureGameClosed(const ActionLabel: string): Boolean;
 var
   RunningExe: string;
   Choice: Integer;
+  Ticks: Integer;
 begin
   Result := True;
-  RunningExe := FindRunningGameProcess();
+  if WizardSilent() then
+  begin
+    { Poll up to 20 seconds (80 x 250 ms) for MW3 and bwded-host.exe to exit cleanly;
+      return False cleanly if still running (never loop on IDRETRY in silent mode). }
+    Ticks := 0;
+    RunningExe := FindRunningGameProcess(False);
+    while (RunningExe <> '') and (Ticks < 80) do
+    begin
+      Sleep(250);
+      Ticks := Ticks + 1;
+      RunningExe := FindRunningGameProcess(False);
+    end;
+    if RunningExe <> '' then
+      Result := False;
+    Exit;
+  end;
+
+  RunningExe := FindRunningGameProcess(True);
   while RunningExe <> '' do
   begin
-    Choice := MsgBox(
-      'Plutonium / MW3 appears to be running (' + RunningExe + ').' + #13#10 + #13#10 +
+    Choice := SuppressibleMsgBox(
+      'Plutonium / MW3 or Bot Server appears to be running (' + RunningExe + ').' + #13#10 + #13#10 +
       'Please close MW3 and the Plutonium launcher completely before ' + ActionLabel + ' ' +
       '{#AppName}, then click Retry.' + #13#10 + #13#10 +
       'Click Cancel to abort safely without changing any files.',
-      mbError, MB_RETRYCANCEL);
+      mbError, MB_RETRYCANCEL, IDCANCEL);
     if Choice = IDCANCEL then
     begin
       Result := False;
       Exit;
     end;
-    RunningExe := FindRunningGameProcess();
+    RunningExe := FindRunningGameProcess(True);
   end;
 end;
 
@@ -218,20 +251,11 @@ begin
   Result := EnsureGameClosed('installing');
 end;
 
-procedure InitializeWizard();
-begin
-  { Classic 2000s PC DVD-ROM MW3 tactical header bar (TColor uses $BBGGRR) }
-  WizardForm.MainPanel.Color := $1A1D18;
-  WizardForm.PageNameLabel.Font.Color := $E8EEE8;
-  WizardForm.PageNameLabel.Font.Style := [fsBold];
-  WizardForm.PageDescriptionLabel.Font.Color := $30E87A;
-end;
-
 function PrepareToInstall(var NeedsRestart: Boolean): string;
 begin
   Result := '';
   if not EnsureGameClosed('installing') then
-    Result := 'Installation cancelled because Plutonium / MW3 is still running.';
+    Result := 'Installation cancelled because MW3 or Bot Server is still running.';
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -277,10 +301,119 @@ procedure RestoreBackupIfPresent(const FilePath, BackupPath: string);
 begin
   if FileExists(BackupPath) then
   begin
-    ForceDirectories(ExtractFileDir(FilePath));
+    ForceDirectories(ExtractFileDir(BackupPath));
     if FileCopy(BackupPath, FilePath, False) then
       DeleteFile(BackupPath);
   end;
+end;
+
+function StripLeadingV(const Ver: string): string;
+begin
+  Result := Ver;
+  if (Length(Result) > 1) and ((Result[1] = 'v') or (Result[1] = 'V')) then
+    Delete(Result, 1, 1);
+end;
+
+function JsonEscape(const S: string): string;
+begin
+  Result := S;
+  StringChangeEx(Result, '\', '\\', True);
+  StringChangeEx(Result, '"', '\"', True);
+end;
+
+{ Reads a JSON string value, properly unescaping \\ and \" so paths round-trip cleanly. }
+function ReadJsonStringField(const Raw, Key: string): string;
+var
+  Needle: string;
+  P, Len: Integer;
+  Ch: Char;
+begin
+  Result := '';
+  Needle := '"' + Key + '"';
+  P := Pos(Needle, Raw);
+  if P = 0 then
+    Exit;
+  P := P + Length(Needle);
+  Len := Length(Raw);
+  while (P <= Len) and ((Raw[P] = ' ') or (Raw[P] = ':') or (Raw[P] = #9)) do
+    P := P + 1;
+  if (P > Len) or (Raw[P] <> '"') then
+    Exit;
+  P := P + 1;
+  while P <= Len do
+  begin
+    Ch := Raw[P];
+    if Ch = '"' then
+      Break;
+    if (Ch = '\') and (P < Len) then
+    begin
+      P := P + 1;
+      Result := Result + Raw[P];
+    end
+    else
+      Result := Result + Ch;
+    P := P + 1;
+  end;
+end;
+
+procedure WriteUpdaterMetaAndPrefs();
+var
+  StateDir, MetaPath, PrefsPath: string;
+  ExistingAnsi: AnsiString;
+  ExistingText, SkippedVer, LastChecked, LastGameDir, LastAttempted, AutoStr, JsonText: string;
+begin
+  StateDir := ExpandConstant('{localappdata}\BotWarfareReborn');
+  ForceDirectories(StateDir);
+  MetaPath := StateDir + '\install_meta.json';
+  SaveStringToFile(
+    MetaPath,
+    '{' + #10 +
+    '  "install_type": "setup",' + #10 +
+    '  "version": "' + JsonEscape(StripLeadingV('{#AppVersion}')) + '"' + #10 +
+    '}' + #10,
+    False);
+
+  PrefsPath := StateDir + '\updater.json';
+  if WizardSilent() then
+  begin
+    { Never overwrite existing user updater.json during silent auto-updates. }
+    if FileExists(PrefsPath) then
+      Exit;
+    AutoStr := 'true';
+    SkippedVer := '';
+    LastChecked := '';
+    LastGameDir := '';
+    LastAttempted := '';
+  end
+  else
+  begin
+    if WizardIsTaskSelected('autoupdate') then
+      AutoStr := 'true'
+    else
+      AutoStr := 'false';
+    SkippedVer := '';
+    LastChecked := '';
+    LastGameDir := '';
+    LastAttempted := '';
+    if FileExists(PrefsPath) and LoadStringFromFile(PrefsPath, ExistingAnsi) then
+    begin
+      ExistingText := string(ExistingAnsi);
+      SkippedVer := ReadJsonStringField(ExistingText, 'skipped_version');
+      LastChecked := ReadJsonStringField(ExistingText, 'last_checked_utc');
+      LastGameDir := ReadJsonStringField(ExistingText, 'last_game_dir');
+      LastAttempted := ReadJsonStringField(ExistingText, 'last_attempted_apply_version');
+    end;
+  end;
+
+  JsonText :=
+    '{' + #10 +
+    '  "auto_check": ' + AutoStr + ',' + #10 +
+    '  "skipped_version": "' + JsonEscape(SkippedVer) + '",' + #10 +
+    '  "last_checked_utc": "' + JsonEscape(LastChecked) + '",' + #10 +
+    '  "last_game_dir": "' + JsonEscape(LastGameDir) + '",' + #10 +
+    '  "last_attempted_apply_version": "' + JsonEscape(LastAttempted) + '"' + #10 +
+    '}' + #10;
+  SaveStringToFile(PrefsPath, JsonText, False);
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);
@@ -314,6 +447,7 @@ begin
   begin
     ForceDirectories(BackupDir);
     SaveStringToFile(MarkerPath, '{#AppVersion}' + #13#10, False);
+    WriteUpdaterMetaAndPrefs();
   end;
 end;
 

@@ -85,6 +85,7 @@
 #include "botnav_lost_sight.hpp"
 #include "botnav_flash_limit.hpp"
 #include "botnav_brain.hpp"
+#include "botnav_ride_uav.hpp"
 #include "botnav_smoke_tactics.hpp"
 #include "botnav_cover_time.hpp"
 #include "botnav_retreat_track.hpp"
@@ -319,6 +320,8 @@ constexpr int kBulletMask = 0x806831;
 constexpr int kContentsFoliage = 0x2;
 constexpr int kContentsGlass = 0x10;
 constexpr std::uint32_t kVisualSolidBits = 0x801001u;
+constexpr int kSightNoFoliageMask = kSightMask & ~kContentsFoliage;
+constexpr int kFoliageProbeMask = 0x800000 | kContentsFoliage;
 constexpr int kBulletFoliageMask = kBulletMask | kContentsFoliage;
 constexpr int kSeeMask = kBulletMask & ~0x2000;
 constexpr int kSkipContents = 0x30000;
@@ -485,6 +488,9 @@ void trace_body_set_sky_route_threat(int bot_ent, const botskyshadow::RouteThrea
 void trace_body_clear_sky_route_threat(int bot_ent);
 bool trace_body_ear_investigate_cue(int bot_ent, bodyg::EarInvestigateCue* out);
 bool trace_body_mate_block_signal(int bot_ent, bodyg::MateBlockSignal* out);
+bool trace_body_recent_upward_climb(int bot_ent, std::int32_t now_ms);
+bool trace_body_briefcase_cue(int bot_ent, std::int32_t now_ms, botbody::Vec3f* out_pos,
+                              int* out_kind, std::int32_t* out_heard_ms);
 float trace_body_eff_fire_range_sq(int bot_ent);
 bool trace_body_secondary_swap(int bot_ent, std::uint8_t* out_reason);
 bottact::SkillTactDials trace_body_tact_dials(int bot_ent);

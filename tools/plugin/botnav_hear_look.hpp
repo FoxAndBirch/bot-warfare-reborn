@@ -59,7 +59,9 @@ constexpr std::uint16_t kWalkUnreachable = 0xFFFFu;
 constexpr float kLatchRadiusU = 120.0f;
 constexpr float kLatchLouderRatio = 1.35f;
 constexpr float kMinLookClearDistU = 48.0f;
+constexpr float kCoverEdgeMaxProbeU = 180.0f;
 constexpr float kCoverEdgeAngleRad = 25.0f * (3.14159265358979323846f / 180.0f);
+constexpr float kCoverEdgeWideAngleRad = 45.0f * (3.14159265358979323846f / 180.0f);
 constexpr std::int32_t kStaleLostSightMs = 800;
 
 inline bool is_holder_archetype(std::uint8_t archetype) noexcept {
@@ -131,13 +133,15 @@ struct ResolveOut {
     std::uint8_t via_zone = kNoZone;
 };
 
-// Floor-clamp blurred zone lookup so blur landing in a wall/off-ledge never fails doorway lookup with 0xFF.
-inline std::uint8_t resolve_heard_zone(std::uint8_t blurred_zone, std::uint8_t fallback_zone) noexcept {
-#ifdef HEARLOOK_MUTANT_V2_NO_ZONE_FALLBACK
-    (void)fallback_zone;
+// Prefer authoritative raw source zone so wide blur never teleports across walls; fall back to blurred zone if 0xFF.
+inline std::uint8_t resolve_heard_zone(std::uint8_t blurred_zone, std::uint8_t raw_zone) noexcept {
+#if defined(HEARLOOK_MUTANT_V2_NO_ZONE_FALLBACK)
+    (void)raw_zone;
     return blurred_zone;
+#elif defined(HEARLOOK_MUTANT_V2_BLUR_ZONE_OVERRIDES_RAW)
+    return (blurred_zone != kNoZone) ? blurred_zone : raw_zone;
 #else
-    return (blurred_zone != kNoZone) ? blurred_zone : fallback_zone;
+    return (raw_zone != kNoZone) ? raw_zone : blurred_zone;
 #endif
 }
 
@@ -153,7 +157,9 @@ inline ResolveOut resolve_look_target(const V3& eye,
                                       std::uint8_t heard_zone,
                                       IsClearFn&& is_clear_fn,
                                       ExitSliceFn&& exit_slice_fn,
-                                      WalkTimeFn&& walk_time_fn) {
+                                      WalkTimeFn&& walk_time_fn,
+                                      float fwd_x = 0.0f,
+                                      float fwd_y = 0.0f) {
     ResolveOut out{};
     if (!finite(eye) || !finite(bot_origin) || !finite(blurred_pos)) return out;
     const float eye_dz = eye.z - bot_origin.z;
@@ -178,23 +184,49 @@ inline ResolveOut resolve_look_target(const V3& eye,
         const float vy = blurred_pos.y - eye.y;
         const float flat_d = std::sqrt(vx * vx + vy * vy);
         if (flat_d >= kMinLookClearDistU) {
-            const float ca = std::cos(kCoverEdgeAngleRad);
-            const float sa = std::sin(kCoverEdgeAngleRad);
-            const float signs[2] = {1.0f, -1.0f};
-            for (int k = 0; k < 2; ++k) {
-                const float s = signs[k] * sa;
-                const V3 edge_pt{eye.x + (vx * ca - vy * s), eye.y + (vx * s + vy * ca), blurred_pos.z + eye_dz};
-                if (dist3(eye, edge_pt) >= kMinLookClearDistU && is_clear_fn(eye, edge_pt)) {
-                    out.ok = true;
-                    out.kind = ResolveKind::kCoverEdge;
-                    out.target = edge_pt;
-                    out.via_zone = bot_zone;
-                    return out;
+#ifdef HEARLOOK_MUTANT_V2_COVER_EDGE_UNCLAMPED
+            const float probe_d = flat_d;
+#else
+            const float probe_d = (flat_d < kCoverEdgeMaxProbeU) ? flat_d : kCoverEdgeMaxProbeU;
+#endif
+            const float scale_d = probe_d / flat_d;
+            const float px = vx * scale_d;
+            const float py = vy * scale_d;
+            float signs[2] = {1.0f, -1.0f};
+            if (std::isfinite(fwd_x) && std::isfinite(fwd_y) && (fwd_x * fwd_x + fwd_y * fwd_y) > 1e-4f) {
+                if ((px * fwd_y - py * fwd_x) < 0.0f) {
+                    signs[0] = -1.0f;
+                    signs[1] = 1.0f;
+                }
+            }
+#ifdef HEARLOOK_MUTANT_V2_NO_45DEG_COVER_EDGE
+            const float angles[1] = {kCoverEdgeAngleRad};
+            constexpr int n_rings = 1;
+#else
+            const float angles[2] = {kCoverEdgeAngleRad, kCoverEdgeWideAngleRad};
+            constexpr int n_rings = 2;
+#endif
+            for (int r_idx = 0; r_idx < n_rings; ++r_idx) {
+                const float ca = std::cos(angles[r_idx]);
+                const float sa = std::sin(angles[r_idx]);
+                for (int k = 0; k < 2; ++k) {
+                    const float s = signs[k] * sa;
+                    const V3 edge_pt{eye.x + (px * ca - py * s), eye.y + (px * s + py * ca), blurred_pos.z + eye_dz};
+                    if (dist3(eye, edge_pt) >= kMinLookClearDistU && is_clear_fn(eye, edge_pt)) {
+                        out.ok = true;
+                        out.kind = ResolveKind::kCoverEdge;
+                        out.target = edge_pt;
+                        out.via_zone = bot_zone;
+                        return out;
+                    }
                 }
             }
         }
         return out;
     }
+#else
+    (void)fwd_x;
+    (void)fwd_y;
 #endif
 
     // Case B -- Different zone: pick shortest enemy-walk-time walkable entry doorway into bot_zone.
@@ -612,6 +644,8 @@ public:
         bool lost_sight_active = false;
         std::int32_t lost_sight_age_ms = 0;  // > 800 ms may be overridden by loud close turn (rel >= 200 * scale)
         bool weapon_allows_ads = true;       // false for shotguns, akimbo, hipfire-only guns
+        float fwd_x = 0.0f;                  // optional facing unit vector to prefer closer cover-edge side
+        float fwd_y = 0.0f;
     };
 
     struct LookV2Out {
@@ -685,7 +719,16 @@ public:
 
         const auto try_resolve = [&](const V3& spot, std::uint8_t hzone) -> ResolveOut {
             return resolve_look_target(in.eye, in.origin, spot, in2.bot_zone, hzone,
-                                       is_clear_fn, exit_slice_fn, walk_time_fn);
+                                       is_clear_fn, exit_slice_fn, walk_time_fn,
+                                       in2.fwd_x, in2.fwd_y);
+        };
+        const auto resolve_allows_pre_ads = [](ResolveKind k) noexcept -> bool {
+#ifdef HEARLOOK_MUTANT_V2_DIRECT_ALLOWS_PRE_ADS
+            (void)k;
+            return true;
+#else
+            return (k == ResolveKind::kDoorway) || (k == ResolveKind::kCoverEdge);
+#endif
         };
 
         // If look_free is false (brain look or stale lost_sight override), use close reaction window.
@@ -710,7 +753,8 @@ public:
                     out.target = r.target;
                     out.is_close_turn = (cl.active == 2u);
                     const bool stationary = (in.vel.x * in.vel.x + in.vel.y * in.vel.y) < (kStandingUps * kStandingUps);
-                    out.want_pre_ads = out.is_close_turn && effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
+                    out.want_pre_ads = out.is_close_turn && resolve_allows_pre_ads(r.kind) &&
+                                       effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
                     if (cl.active == 2u) ++c.close_sent_turn;
                     else ++c.close_sent_glance;
                     return out;
@@ -738,7 +782,8 @@ public:
             out.target = r.target;
             out.is_close_turn = want_turn;
             const bool stationary = (in.vel.x * in.vel.x + in.vel.y * in.vel.y) < (kStandingUps * kStandingUps);
-            out.want_pre_ads = want_turn && effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
+            out.want_pre_ads = want_turn && resolve_allows_pre_ads(r.kind) &&
+                               effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
             if (want_turn) { ++c.close_turns; ++c.close_sent_turn; }
             else { ++c.close_glances; ++c.close_sent_glance; }
             return out;
@@ -762,7 +807,8 @@ public:
         out.target = r.target;
         out.is_close_turn = loud_turn_ready;
         const bool stationary = (in.vel.x * in.vel.x + in.vel.y * in.vel.y) < (kStandingUps * kStandingUps);
-        out.want_pre_ads = loud_turn_ready && effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
+        out.want_pre_ads = loud_turn_ready && resolve_allows_pre_ads(r.kind) &&
+                           effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
         return out;
     }
 

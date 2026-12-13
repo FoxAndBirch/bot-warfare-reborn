@@ -134,6 +134,33 @@ inline float flat_dist(const V3& a, const V3& b) noexcept {
     return std::sqrt((a.x - b.x) * (a.x - b.x) + (a.y - b.y) * (a.y - b.y));
 }
 
+// Pick the nearest cover-corner tuck point within 0..max_dist_u that does not step closer to
+// enemy_ref. Accepts candidates inside 12 u so a tucked bot stays latched to its cover point.
+struct CoverTuckPick {
+    bool  found = false;
+    V3    pos{};
+    float dist_u = 0.0f;
+};
+
+inline CoverTuckPick pick_cover_tuck_candidate(
+    V3 origin, V3 enemy_ref, const V3* cands, std::size_t cand_n, float max_dist_u = 120.0f) noexcept {
+    CoverTuckPick res{};
+    if (cands == nullptr || cand_n == 0u) return res;
+    const float cur_ed = flat_dist(origin, enemy_ref);
+    float best_d = 1e9f;
+    for (std::size_t i = 0u; i < cand_n; ++i) {
+        const V3& c = cands[i];
+        const float d = flat_dist(origin, c);
+        if (d > max_dist_u || d >= best_d) continue;
+        if (flat_dist(c, enemy_ref) < cur_ed - 8.0f) continue;
+        best_d = d;
+        res.found = true;
+        res.pos = c;
+        res.dist_u = d;
+    }
+    return res;
+}
+
 // The old script's preferred distances (docs/reviews/fight-movement-.md). They were meant for something
 // else, so the long-range test and the clips have to show whether they fit.
 enum class Gun : std::uint32_t {
@@ -719,6 +746,8 @@ private:
             s.mode = wanted;
             s.mode_ms = in.now_ms;
             s.stepping = false;
+            s.peek_tuck_step = false;
+            s.bolt_weave_step = false;
             s.wait_until_ms = in.now_ms;       // the first step starts without a pause
             s.bias_until_ms = in.now_ms;
             s.bias_u = 0.0f;
@@ -773,12 +802,19 @@ private:
 #ifdef LEGS_MUTANT_TWO_SYSTEMS
         out.corridor_walks = s.mode == Mode::kFightOn;
 #endif
-        if (s.mode == Mode::kFightOn && sidestep(s, in, floor_at, joined, c)) {
-            out.choice = Choice::kStep;
-            out.step_to = s.step_to;
-            out.peek_pop_tuck_active = s.peek_tuck_step;
-            out.bolt_weave_active = s.bolt_weave_step;
-            s.walked = true;
+        if (s.mode == Mode::kFightOn) {
+            if (sidestep(s, in, floor_at, joined, c)) {
+                out.choice = Choice::kStep;
+                out.step_to = s.step_to;
+                out.peek_pop_tuck_active = s.peek_tuck_step;
+                out.bolt_weave_active = s.bolt_weave_step;
+                s.walked = true;
+            } else {
+                out.choice = Choice::kHold;
+                out.peek_pop_tuck_active = s.peek_tuck_step;
+                s.peek_tuck_step = false;
+                s.bolt_weave_step = false;
+            }
         } else {
             out.choice = Choice::kHold;
             s.peek_tuck_step = false;
@@ -919,6 +955,14 @@ private:
 #endif
         if (can_peek_tuck && finite(in.cover_tuck_pos)) {
             const float tlen = flat_dist(in.origin, in.cover_tuck_pos);
+#ifndef LEGS_MUTANT_PUMP_TUCK_STRAFES_AT_COVER
+            if (tlen < 12.0f) {
+                // Already tucked behind cover while cycling pump/bolt: hold behind cover instead of open strafing.
+                s.peek_tuck_step = true;
+                s.bolt_weave_step = false;
+                return false;
+            }
+#endif
             V3 end = in.cover_tuck_pos;
             if (tlen >= 12.0f && tlen <= 120.0f && step_is_safe(s, in, end, tlen, floor_at, joined, c)) {
                 s.stepping = true;

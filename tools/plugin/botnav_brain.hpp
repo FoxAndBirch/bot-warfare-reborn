@@ -427,6 +427,8 @@ struct BotBrainIn {
     int32_t  blocking_mate_ms = 0;
     // (Option B): out-of-range SMG/shotgun stalker target zone (1 = none).
     int16_t  oor_stalk_zone = -1;
+    bool     on_ladder = false;            // (pm_flags & 0x8u) != 0u
+    bool     recent_upward_climb = false;  // within 5 s of topping out an upward ladder/catch
 #ifdef BRAIN_MUTANT_CHEAT_TRUE_POS_NEMESIS
     // Mutant-only hook: injects forbidden hidden enemy zone to prove anti-cheat mutant is killed!
     uint8_t  mutant_cheat_nemesis_zone = kNoZone;
@@ -1232,6 +1234,8 @@ public:
         flash_lockouts_.reset();
         team_opening_nades_used_.fill(0);
         ctf_standoff_since_ms_.fill(-1);
+        ctf_home_pos_.fill(Vec3f{});
+        ctf_home_valid_.fill(false);
         human_ctx_.fill(botmode::HumanContext{});
         carrier_pings_.fill(botmode::PublicCarrierPing{});
         vantage_dead_end_mask_.fill(0u);
@@ -1267,6 +1271,7 @@ public:
             b.clutch_chat_emitted = false;
             b.pressure = 0.0f;
             b.bloodlust_until_ms = 0;
+            b.bloodlust_interrupt_armed = false;
             b.angle_burn = 0.0f;
             b.holdout_zone = kNoZone;
             b.holdout_posture = 0u;
@@ -1291,6 +1296,7 @@ public:
             clear_breach(b);
             b.commit_until_ms = 0;
             b.committed_obj_slot = -1;
+            b.committed_hunt_ent = -1;
             b.committed_site_lock = false;
             b.committed_hold_on_arrival = false;
             b.was_arrived = false;
@@ -1376,6 +1382,8 @@ public:
         flash_lockouts_.reset();
         team_opening_nades_used_.fill(0);
         ctf_standoff_since_ms_.fill(-1);
+        ctf_home_pos_.fill(Vec3f{});
+        ctf_home_valid_.fill(false);
     }
 
     void on_player_spawn(int bot_ent, int32_t now_ms) noexcept {
@@ -1385,6 +1393,7 @@ public:
         b.alive = true;
         b.pressure = 0.0f;
         b.bloodlust_until_ms = 0;
+        b.bloodlust_interrupt_armed = false;
         b.angle_burn = 0.0f;
         b.holdout_zone = kNoZone;
         b.holdout_posture = 0u;
@@ -1410,6 +1419,7 @@ public:
         clear_breach(b);
         b.commit_until_ms = 0;
         b.committed_obj_slot = -1;
+        b.committed_hunt_ent = -1;
         b.committed_site_lock = false;
         b.committed_hold_on_arrival = false;
         b.was_arrived = false;
@@ -1564,6 +1574,9 @@ public:
         }
 #endif
         b.guarded_obj_zone = kNoZone;
+        b.committed_hunt_ent = -1;
+        b.bloodlust_until_ms = 0;
+        b.bloodlust_interrupt_armed = false;
         b.last_hands_busy = false;
         b.bomb_peek_next_ms = 0;
         b.bomb_peek_until_ms = 0;
@@ -2730,6 +2743,22 @@ public:
     bool set_objective(uint32_t slot, const ObjectiveDescriptor& desc) noexcept {
         if (slot >= kMaxObjectives) return false;
         objectives_[slot] = desc;
+        if (mode_id_ == botmode::MODE_CTF && desc.owner_team != kTeamNone) {
+            const int tc = detail::team_to_ctx(desc.owner_team);
+            if (tc >= 0) {
+                const auto u = static_cast<std::size_t>(tc);
+                if ((desc.kind == OBJ_INTERACT_POINT && (desc.obj_flags & kObjFlagDefensePost) != 0u) ||
+                    (desc.kind == OBJ_COLLECT_ITEM && (desc.obj_flags & kObjFlagEnemyOnly) != 0u)) {
+                    ctf_home_pos_[u] = desc.pos;
+                    ctf_home_valid_[u] = true;
+                } else if (desc.kind == OBJ_ESCORT_CARRIER &&
+                           (desc.deliver_zone != kNoZone ||
+                            desc.deliver_pos.x != 0.0f || desc.deliver_pos.y != 0.0f || desc.deliver_pos.z != 0.0f)) {
+                    ctf_home_pos_[u] = desc.deliver_pos;
+                    ctf_home_valid_[u] = true;
+                }
+            }
+        }
         uint32_t cnt = 0u;
         for (uint32_t i = 0; i < kMaxObjectives; ++i) {
             if (objectives_[i].kind != OBJ_NONE) cnt = i + 1u;
@@ -2833,6 +2862,7 @@ public:
             if (tr.is_momentum && !k.roam_ambush_active) {
                 // Momentum Bloodlust: 10-12 s +Hunger heat-check surge!
                 k.bloodlust_until_ms = now_ms + 11000;
+                k.bloodlust_interrupt_armed = true;
                 k.hunger = detail::clampf(k.hunger + 16.0f, 0.0f, 100.0f);
                 ++stats_.bloodlust_triggers;
             } else {
@@ -2951,6 +2981,7 @@ public:
             v.killstreak = 0;
             v.deathstreak += 1;
             v.bloodlust_until_ms = 0;
+            v.bloodlust_interrupt_armed = false;
             // Difficulty v3.2 Sec 1 #5: Killer-Spot Memory clears IMMEDIATELY when that killer dies in the killfeed!
 #ifndef BRAIN_MUTANT_KILLER_SPOT_SURVIVES_KILLER_DEATH
             for (int o = 0; o < static_cast<int>(kMaxBots); ++o) {
@@ -3586,6 +3617,7 @@ private:
 
         // Emergence state: Bloodlust, Holdout Craft, 2-Bot Breach, Contagion
         int32_t          bloodlust_until_ms = 0;
+        bool             bloodlust_interrupt_armed = false;
         uint8_t          holdout_zone = kNoZone;
         uint8_t          holdout_posture = 0u;
         int32_t          holdout_dwell_since_ms = -1;
@@ -3621,6 +3653,7 @@ private:
         // Goal commitment hysteresis, S&D site lock & arrival edge-trigger
         int32_t          commit_until_ms = 0;
         int16_t          committed_obj_slot = -1;
+        int32_t          committed_hunt_ent = -1;
         bool             committed_site_lock = false;
         bool             committed_hold_on_arrival = false;
         bool             was_arrived = false;
@@ -3647,6 +3680,7 @@ private:
         int32_t          cached_hg_ms = -10000;
 
         botroute::Plan   route{};                  // claimed route-split path
+        bool             route_avoided_fall_dmg = false;
         botroute::Role   role = botroute::Role::kNone;  // attack roles: for this way
         int32_t          press_throw_ms = -100000;
         WaitState        wait{};
@@ -5035,6 +5069,7 @@ private:
         if (bot_ent < 0 || bot_ent >= static_cast<int>(kMaxBots)) return;
         auto& b = bots_[static_cast<std::size_t>(bot_ent)];
         b.route = botroute::Plan{};
+        b.route_avoided_fall_dmg = false;
         b.role = botroute::Role::kNone;
         splitter_.clear(bot_ent);
     }
@@ -5042,6 +5077,7 @@ private:
     void drop_routes() noexcept {
         for (auto& b : bots_) {
             b.route = botroute::Plan{};
+            b.route_avoided_fall_dmg = false;
             b.role = botroute::Role::kNone;
         }
         splitter_.clear_all();
@@ -5134,6 +5170,8 @@ private:
         // per-life, per-epoch seed so solo & FFA bots vary corridors across lives/epochs without 500 ms flicker
         r.seed = match_seed_ ^ (static_cast<uint64_t>(b.spawn_count) * 0x9E3779B97F4A7C15ull) ^
                  (static_cast<uint64_t>(b.hunt_roll_epoch) * 0xBF58476D1CE4E5B9ull);
+        r.penalize_unneeded_climbs = true;
+        r.avoid_fall_dmg = (in.health < 85 || in.recent_upward_climb);
         r.now_ms = in.now_ms;
         return r;
     }
@@ -5675,6 +5713,298 @@ private:
             return true;
         }
         return false;
+    }
+
+    // Evaluate Domination 2-cap strategy with bot-only home-flag distance ranking.
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    void eval_dom_strategy(int bot_ent, BotState& b, const BotBrainIn& in, uint8_t mz, int ctx, uint32_t Z,
+                           const botmode::SkillProfile& msk, const botmode::TempoOut& mode_tempo,
+                           const botmode::HumanContext& human_ctx,
+                           std::array<int32_t, 3>& dom_flag_slots, int& dom_flag_count,
+                           uint8_t& dom_home_dist_rank, botmode::DomOut& dom_out) const noexcept {
+        botmode::DomInput din{};
+        din.enabled = true;
+        din.bot_team = in.team;
+        din.archetype_id = static_cast<uint8_t>(b.prof.archetype);
+        din.skill = msk;
+        din.tempo = mode_tempo;
+        din.chemistry = static_cast<botmode::LobbyChemistry>(chemistry_);
+        din.human = human_ctx;
+        din.greedy_roll_01 = static_cast<float>(((match_seed_ ^ (static_cast<uint64_t>(bot_ent + 1) * 2654435761ull) ^
+                                                  static_cast<uint64_t>(in.now_ms / 10000)) & 0xFFu)) / 255.0f;
+        int dom_owned = 0;
+        int dom_home_idx = -1;
+        uint16_t dom_home_wd = kWalkUnreachable;
+        for (uint32_t j = 0; j < obj_count_ && dom_flag_count < 3; ++j) {
+            const auto& ob = objectives_[j];
+            if (ob.kind != OBJ_CAPTURE_ZONE) continue;
+            const uint8_t oz = (ob.zone_id < Z) ? ob.zone_id : mz;
+            dom_flag_slots[static_cast<std::size_t>(dom_flag_count)] = static_cast<int32_t>(j);
+            auto& fl = din.flags[static_cast<std::size_t>(dom_flag_count)];
+            fl.zone = oz;
+            fl.owner_team = ob.owner_team;
+            fl.walk_ds = graph_->walk_time_ds(mz, oz);
+            fl.contested = (ob.obj_flags & kObjFlagContested) != 0u;
+            fl.in_killbox = (ctx >= 0 && oz < Z && belief_->killbox_at(ctx, oz) >= 2.0f);
+            if (ob.owner_team == in.team && in.team != kTeamNone) {
+                ++dom_owned;
+            } else if (dom_home_idx < 0 || fl.walk_ds < dom_home_wd) {
+                dom_home_idx = dom_flag_count;
+                dom_home_wd = fl.walk_ds;
+            }
+            ++dom_flag_count;
+        }
+        uint8_t dom_bot_rank = 0u;
+        for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
+            if (ai == bot_ent) continue;
+            const auto& ao = bots_[static_cast<std::size_t>(ai)];
+            if (!ao.active || !ao.alive || (in.team != kTeamNone && ao.team != in.team)) continue;
+#ifndef BRAIN_MUTANT_DOM_RANK_COUNTS_HUMAN
+            if (ao.buddy_meta.is_human) continue;
+#endif
+            if (ai < bot_ent) ++dom_bot_rank;
+        }
+        dom_home_dist_rank = dom_bot_rank;
+        if (dom_owned == 0 && dom_home_idx >= 0 && dom_home_wd != kWalkUnreachable) {
+            const auto& home_ob = objectives_[static_cast<std::size_t>(dom_flag_slots[static_cast<std::size_t>(dom_home_idx)])];
+            const uint8_t dom_home_oz = din.flags[static_cast<std::size_t>(dom_home_idx)].zone;
+            const float my_home_d2 = detail::dist2d_sq(in.origin, home_ob.pos);
+            uint8_t dr = 0u;
+            for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
+                if (ai == bot_ent) continue;
+                const auto& ao = bots_[static_cast<std::size_t>(ai)];
+                if (!ao.active || !ao.alive || (in.team != kTeamNone && ao.team != in.team)) continue;
+#ifndef BRAIN_MUTANT_DOM_RANK_COUNTS_HUMAN
+                if (ao.buddy_meta.is_human) continue;
+#endif
+                const uint16_t owd = (ao.my_zone < Z) ? graph_->walk_time_ds(ao.my_zone, dom_home_oz) : kWalkUnreachable;
+                const float od2 = detail::dist2d_sq(ao.origin, home_ob.pos);
+                if (owd < dom_home_wd ||
+                    (owd == dom_home_wd && (od2 < my_home_d2 || (od2 == my_home_d2 && ai < bot_ent)))) {
+                    ++dr;
+                }
+            }
+            dom_home_dist_rank = dr;
+        }
+        din.team_rank = dom_home_dist_rank;
+        if (dom_flag_count >= 2) {
+            dom_out = botmode::eval_domination_2cap(din);
+            b.last_dom = dom_out;
+        }
+    }
+
+    // Count living teammates physically inside a Domination flag's capture circle.
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    int count_dom_capture_circle(int bot_ent, int team, const ObjectiveDescriptor& ob) const noexcept {
+        if (team == kTeamNone) return 0;
+        int phys_on = 0;
+        const float cap_r = std::max(ob.radius, 96.0f);
+        const float cap_r2 = cap_r * cap_r;
+        for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
+            if (ai == bot_ent) continue;
+            const auto& ao = bots_[static_cast<std::size_t>(ai)];
+            if (!ao.active || !ao.alive || ao.team != team) continue;
+            if (detail::dist2d_sq(ao.origin, ob.pos) <= cap_r2 &&
+                std::fabs(ao.origin.z - ob.pos.z) <= 72.0f) {
+                ++phys_on;
+            }
+        }
+        return phys_on;
+    }
+
+    // Apply Domination priority floors and home-flag capture duty inside the objective loop.
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    void apply_dom_capture_score(int bot_ent, int team, const ObjectiveDescriptor& ob, int dom_fi,
+                                 const botmode::DomOut& dom_out, bool ours, bool contested, bool boyc,
+                                 bool is_dom_home_capper, bool is_holdout, bool dom_critical_retreat,
+                                 bool dom_heavy_air_outdoors, int eff_team_on,
+                                 float& base, float& radius,
+                                 bool& dom_home_cap_duty, bool& dom_neutral_target_duty) const noexcept {
+        (void)bot_ent;
+        (void)team;
+        if (dom_fi < 0) return;
+        if (dom_out.action == botmode::DOM_DEFEND_OWNED_TWO && !ours) {
+            base += 55.0f * dom_out.third_cap_penalty;
+        } else if (dom_fi == dom_out.target_flag_idx) {
+#ifdef BRAIN_MUTANT_DOM_NO_DIST_FLOOR
+            base += 26.0f;
+            (void)ob;
+            (void)contested;
+            (void)boyc;
+            (void)is_dom_home_capper;
+            (void)is_holdout;
+            (void)dom_critical_retreat;
+            (void)dom_heavy_air_outdoors;
+            (void)eff_team_on;
+            (void)radius;
+            (void)dom_home_cap_duty;
+            (void)dom_neutral_target_duty;
+#else
+            const bool not_full = (eff_team_on < static_cast<int>(ob.max_atk));
+            if (is_dom_home_capper && not_full && !boyc) {
+                if (!dom_critical_retreat && !dom_heavy_air_outdoors) {
+                    base = std::max(base + 26.0f, 92.0f);
+                    if (!contested && base > 93.5f) base = 93.5f;
+                    radius = std::min(radius, 64.0f);
+                    dom_home_cap_duty = true;
+                } else {
+                    base += 26.0f;
+                    if (dom_critical_retreat && base > 88.5f) base = 88.5f;
+                }
+            } else if (!is_holdout &&
+                       (dom_out.action == botmode::DOM_CONTEST_SECOND_FLAG ||
+                        dom_out.action == botmode::DOM_BACKCAP_TRAP_BREAK ||
+                        dom_out.action == botmode::DOM_PUSH_THIRD_FLAG ||
+                        dom_out.action == botmode::DOM_CAP_NEAREST_UNOWNED) &&
+                       not_full && !boyc) {
+                const float floor_v = (ob.owner_team == kTeamNone) ? 88.0f : 84.0f;
+                base = std::max(base + 26.0f, floor_v);
+                if (!contested && base > 91.0f) base = 91.0f;
+                if (dom_critical_retreat && base > 88.5f) base = 88.5f;
+                if (ob.owner_team == kTeamNone && !dom_critical_retreat && !dom_heavy_air_outdoors) {
+                    dom_neutral_target_duty = true;
+                }
+            } else {
+                base += 26.0f;
+                if (dom_critical_retreat && base > 88.5f) base = 88.5f;
+            }
+#endif
+        }
+    }
+
+    // Apply situational CTF dropped-flag return, free adjacent enemy CTF flag grab,
+    // Team Defender foot-flag touch, and critical-retreat Softmax clamp inside OBJ_COLLECT_ITEM.
+#if defined(_MSC_VER)
+    __declspec(noinline)
+#endif
+    void apply_ctf_tdef_flag_priority(int bot_ent, const BotState& b, const BotBrainIn& in,
+                                      uint8_t mz, uint8_t oz, uint16_t wd, uint32_t obj_slot,
+                                      const ObjectiveDescriptor& ob, uint32_t Z, int tctx,
+                                      bool deny, bool is_bot_carrier,
+                                      bool own_flag_dropped_clutch_nearby, bool sd_shelter_pushed,
+                                      float raw_base, float hunger_mult,
+                                      float& score, bool& hard_floor, bool& urgent_interrupt,
+                                      bool& route_clock_urgent, int32_t& pace) const noexcept {
+        const float my_d2 = detail::dist2d_sq(in.origin, ob.pos);
+        const float flag_dist_u = std::sqrt(my_d2);
+        const float flag_dz_u = std::fabs(in.origin.z - ob.pos.z);
+        const bool same_floor_1step = (flag_dist_u <= 150.0f && flag_dz_u <= 72.0f && wd <= 12u);
+
+        uint32_t carrier_mask = 0u;
+        for (uint32_t cj = 0u; cj < obj_count_; ++cj) {
+            const auto& cob = objectives_[cj];
+            if (cob.kind == OBJ_ESCORT_CARRIER && cob.carrier_ent >= 0 &&
+                cob.carrier_ent < static_cast<int>(kMaxBots)) {
+                carrier_mask |= (1u << static_cast<uint32_t>(cob.carrier_ent));
+            }
+        }
+
+        int closer_bot_allies = 0;
+        if (in.team != kTeamNone) {
+            for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
+                if (ai == bot_ent) continue;
+                if ((carrier_mask & (1u << static_cast<uint32_t>(ai))) != 0u) continue;
+                const auto& ao = bots_[static_cast<std::size_t>(ai)];
+                if (!ao.active || !ao.alive || ao.buddy_meta.is_human || ao.team != in.team || ao.my_zone >= Z) {
+                    continue;
+                }
+                if (ao.last_decision.valid &&
+                    (ao.last_decision.intent == INTENT_COVER_RETREAT ||
+                     ao.last_decision.intent == INTENT_STREAK_SHELTER)) {
+                    continue;
+                }
+                const uint16_t owd = graph_->walk_time_ds(ao.my_zone, oz);
+                if (owd == kWalkUnreachable) continue;
+                const float od2 = detail::dist2d_sq(ao.origin, ob.pos);
+                if (owd < wd || (owd == wd && (od2 < my_d2 || (od2 == my_d2 && ai < bot_ent)))) {
+                    ++closer_bot_allies;
+                }
+            }
+        }
+
+        const bool ctf_critical_retreat = (in.health <= 40 && b.pressure >= 65.0f);
+        const bool ctf_heavy_air_outdoors =
+            sd_shelter_pushed &&
+            (graph_->zone(mz)->sky_exposure > kSkyCoverMaxExposure ||
+             graph_->zone(oz)->sky_exposure > kSkyCoverMaxExposure);
+        const bool safety_allows_clutch = same_floor_1step || (!ctf_critical_retreat && !ctf_heavy_air_outdoors);
+        const bool was_targeting_this_obj =
+            b.last_decision.valid && b.last_decision.intent == INTENT_OBJECTIVE &&
+            b.committed_obj_slot == static_cast<int32_t>(obj_slot) &&
+            b.last_decision.target_zone == oz;
+
+        if (mode_id_ == botmode::MODE_CTF && deny) {
+#ifndef BRAIN_MUTANT_CTF_DROPPED_RETURN_FLAT
+            const int enemy_tctx = (tctx >= 0) ? (1 - tctx) : -1;
+            const bool in_enemy_cap_danger =
+                (enemy_tctx >= 0 && ctf_home_valid_[static_cast<std::size_t>(enemy_tctx)] &&
+                 detail::dist2d_sq(ob.pos, ctf_home_pos_[static_cast<std::size_t>(enemy_tctx)]) <= 600.0f * 600.0f);
+            const bool tier2 = in_enemy_cap_danger && flag_dist_u <= 750.0f && wd <= 45u && closer_bot_allies < 2;
+            const bool tier1 = flag_dist_u <= 400.0f && (flag_dz_u <= 128.0f || wd <= 15u) && wd <= 25u &&
+                               (closer_bot_allies == 0 || same_floor_1step);
+            if (!is_bot_carrier && safety_allows_clutch && (tier2 || tier1)) {
+                if (tier2) {
+                    score = std::max(score, 114.0f);
+                    route_clock_urgent = true;
+                }
+                if (tier1) {
+                    score = std::max(score, 108.0f);
+                }
+                hard_floor = true;
+                urgent_interrupt = !was_targeting_this_obj;
+                pace = 1;
+            } else if (in_enemy_cap_danger && closer_bot_allies < 2 &&
+                       !is_bot_carrier && !ctf_critical_retreat &&
+                       !(flag_dist_u <= 750.0f && wd <= 45u)) {
+                float adj_base = raw_base + 12.0f;
+                if (!in.has_target && adj_base < 12.0f) adj_base = 12.0f;
+                score = adj_base * hunger_mult;
+            }
+#endif
+        } else if (mode_id_ == botmode::MODE_CTF && !deny) {
+#ifndef BRAIN_MUTANT_CTF_CLOSE_ENEMY_TDEF_FLAT
+            if (!is_bot_carrier && !own_flag_dropped_clutch_nearby &&
+                !ctf_critical_retreat && !ctf_heavy_air_outdoors &&
+                flag_dist_u <= 200.0f && flag_dz_u <= 72.0f && wd <= 15u &&
+                (closer_bot_allies == 0 || same_floor_1step)) {
+                score = std::max(score, 104.0f);
+                hard_floor = true;
+                urgent_interrupt = !was_targeting_this_obj;
+                pace = 1;
+            }
+#endif
+        } else if (mode_id_ == botmode::MODE_TDEF && !deny) {
+#ifndef BRAIN_MUTANT_CTF_CLOSE_ENEMY_TDEF_FLAT
+            if (!is_bot_carrier && !ctf_critical_retreat && !ctf_heavy_air_outdoors &&
+                flag_dist_u <= 250.0f && flag_dz_u <= 72.0f && wd <= 18u &&
+                (closer_bot_allies == 0 || same_floor_1step)) {
+                score = std::max(score, 106.0f);
+                hard_floor = true;
+                urgent_interrupt = !was_targeting_this_obj;
+                pace = 1;
+            }
+#endif
+        }
+
+        if (ctf_critical_retreat && !(deny && same_floor_1step)) {
+            score = std::min(score, 85.0f);
+        }
+        (void)tctx;
+        (void)own_flag_dropped_clutch_nearby;
+        (void)safety_allows_clutch;
+        (void)was_targeting_this_obj;
+        (void)raw_base;
+        (void)hunger_mult;
+        (void)hard_floor;
+        (void)urgent_interrupt;
+        (void)route_clock_urgent;
+        (void)pace;
     }
 
     // Attack roles, anticipate: should this bot wait where it is now? It starts if enemies are expected behind a walk
@@ -9313,6 +9643,8 @@ private:
     void*               floor_project_user_ = nullptr;
     botmode::ModeId     mode_id_ = botmode::MODE_UNKNOWN;
     std::array<int32_t, 2> ctf_standoff_since_ms_{-1, -1};
+    std::array<Vec3f, 2> ctf_home_pos_{};
+    std::array<bool, 2> ctf_home_valid_{false, false};
     std::array<botmode::HumanContext, 2> human_ctx_{};
     std::array<botmode::PublicCarrierPing, 2> carrier_pings_{};
     botutil::FlashLockoutState flash_lockouts_{};
@@ -9739,6 +10071,9 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #endif
 
     // Effective drives (including active Bloodlust surge & local contagion ripples)
+    if (in.now_ms >= b.bloodlust_until_ms) {
+        b.bloodlust_interrupt_armed = false;
+    }
     const bool bloodlust_on = (in.now_ms < b.bloodlust_until_ms) && (b.pressure < 70.0f) && (in.ammo_frac >= 0.25f);
     const float eff_h = detail::clampf(b.hunger + (bloodlust_on ? 24.0f : 0.0f), 0.0f, 100.0f);
     const float c_norm = detail::clampf((b.confidence - b.base_conf) * (1.0f / 40.0f), -1.0f, 1.0f);
@@ -9954,6 +10289,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         bool            is_site_lock = false;      // S&D carrier plant / defender post site lock
         bool            hold_on_arrival = false;   // hold goal through arrival (DOM cap / def post / holdout)
         int16_t         obj_slot = -1;
+        int32_t         hunt_ent = -1;
         uint8_t         breach_hot_z = kNoZone;
         uint8_t         breach_stage_z = kNoZone;
         uint8_t         breach_role = 0u;
@@ -10346,6 +10682,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     std::array<int32_t, 3> dom_flag_slots{-1, -1, -1};
     int dom_flag_count = 0;
     botmode::DomOut dom_out{};
+    uint8_t dom_home_dist_rank = team_rank;
     botmode::MultiSiteOut ms_out{};
     botmode::HillOut hill_out{};
     botmode::CarrierOut car_out{};
@@ -10384,34 +10721,8 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     if (mode_strategy_) {
         const botmode::SkillProfile msk = to_mode_skill(bsp);
         if (mode_id_ == botmode::MODE_DOM) {
-            botmode::DomInput din{};
-            din.enabled = true;
-            din.bot_team = in.team;
-            din.archetype_id = static_cast<uint8_t>(b.prof.archetype);
-            din.team_rank = team_rank;
-            din.skill = msk;
-            din.tempo = mode_tempo;
-            din.chemistry = static_cast<botmode::LobbyChemistry>(chemistry_);
-            din.human = human_ctx;
-            din.greedy_roll_01 = static_cast<float>(((match_seed_ ^ (static_cast<uint64_t>(bot_ent + 1) * 2654435761ull) ^
-                                                      static_cast<uint64_t>(in.now_ms / 10000)) & 0xFFu)) / 255.0f;
-            for (uint32_t j = 0; j < obj_count_ && dom_flag_count < 3; ++j) {
-                const auto& ob = objectives_[j];
-                if (ob.kind != OBJ_CAPTURE_ZONE) continue;
-                const uint8_t oz = (ob.zone_id < Z) ? ob.zone_id : mz;
-                dom_flag_slots[static_cast<std::size_t>(dom_flag_count)] = static_cast<int32_t>(j);
-                auto& fl = din.flags[static_cast<std::size_t>(dom_flag_count)];
-                fl.zone = oz;
-                fl.owner_team = ob.owner_team;
-                fl.walk_ds = graph_->walk_time_ds(mz, oz);
-                fl.contested = (ob.obj_flags & kObjFlagContested) != 0u;
-                fl.in_killbox = (ctx >= 0 && oz < Z && belief_->killbox_at(ctx, oz) >= 2.0f);
-                ++dom_flag_count;
-            }
-            if (dom_flag_count >= 2) {
-                dom_out = botmode::eval_domination_2cap(din);
-                b.last_dom = dom_out;
-            }
+            eval_dom_strategy(bot_ent, b, in, mz, ctx, Z, msk, mode_tempo, human_ctx,
+                              dom_flag_slots, dom_flag_count, dom_home_dist_rank, dom_out);
         } else if (mode_id_ == botmode::MODE_SD || mode_id_ == botmode::MODE_DD) {
             botmode::MultiSiteInput min{};
             min.enabled = true;
@@ -10493,7 +10804,9 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 if (ob.kind == OBJ_ESCORT_CARRIER && ob.owner_team == in.team && in.team != kTeamNone) {
                     cin.friendly_has_carrier = true;
                     if (ob.carrier_ent == bot_ent) cin.is_carrier = true;
-                } else if (ob.kind == OBJ_COLLECT_ITEM && !((ob.obj_flags & kObjFlagEnemyOnly) != 0u && ob.owner_team == in.team)) {
+                } else if (ob.kind == OBJ_COLLECT_ITEM &&
+                           !((ob.obj_flags & kObjFlagEnemyOnly) != 0u && ob.owner_team == in.team) &&
+                           !(mode_id_ == botmode::MODE_CTF && in.team != kTeamNone && ob.owner_team == in.team)) {
                     cin.pickup_available = true;
                     cin.bot_dist_to_pickup_u = std::sqrt(detail::dist2d_sq(in.origin, ob.pos));
                     if (human_ctx.present) {
@@ -10535,6 +10848,26 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         if (best_ie < 0.35f) infect_hotspot_z = kNoZone;
     }
     auto push_obj_cand = [&](const Cand& oc, bool = false) noexcept { push_cand(oc); };
+    const bool dom_critical_retreat = !is_dry_infected && (in.health <= 40 && b.pressure >= 65.0f);
+    const bool dom_heavy_air_outdoors = ((sky_shadow_ ? personal_air_threat : air_threat) >= 2u) && (sky_pen > 0.0f);
+    bool dom_home_cap_duty = false;
+    bool dom_neutral_target_duty = false;
+    bool own_flag_dropped_clutch_nearby = false;
+    if (mode_id_ == botmode::MODE_CTF && !is_bot_carrier && in.team != kTeamNone) {
+        for (uint32_t j = 0; j < obj_count_; ++j) {
+            const auto& ob = objectives_[j];
+            if (ob.kind == OBJ_COLLECT_ITEM && ob.owner_team == in.team &&
+                (ob.obj_flags & kObjFlagEnemyOnly) == 0u) {
+                const uint8_t ooz = (ob.zone_id < Z) ? ob.zone_id : mz;
+                const uint16_t owd = graph_->walk_time_ds(mz, ooz);
+                if (owd != kWalkUnreachable && owd <= 45u &&
+                    detail::dist2d_sq(in.origin, ob.pos) <= 750.0f * 750.0f) {
+                    own_flag_dropped_clutch_nearby = true;
+                    break;
+                }
+            }
+        }
+    }
 
     for (uint32_t j = 0; j < obj_count_; ++j) {
         const auto& ob = objectives_[j];
@@ -10567,6 +10900,20 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #else
                 (mode_id_ == botmode::MODE_KOTH && !hq_pre_unlock && !ours && hq_dist_rank < 3u);
 #endif
+            int dom_fi = -1;
+            if (mode_strategy_ && mode_id_ == botmode::MODE_DOM && dom_out.action != botmode::DOM_NONE) {
+                for (int k = 0; k < dom_flag_count; ++k) {
+                    if (dom_flag_slots[static_cast<std::size_t>(k)] == static_cast<int32_t>(j)) {
+                        dom_fi = k;
+                        break;
+                    }
+                }
+            }
+            const bool is_dom_home_capper =
+                mode_strategy_ && mode_id_ == botmode::MODE_DOM &&
+                dom_out.action == botmode::DOM_CAP_NEAREST_UNOWNED &&
+                dom_fi >= 0 && dom_fi == dom_out.target_flag_idx &&
+                dom_home_dist_rank < 2u;
             if (buddy_active_flag() && !koth_capper_buddy_exempt) {
                 const auto& bl = buddy_.link_of(bot_ent);
                 if ((bl.buddy_role == botbuddy::ROLE_WINGMAN || bl.buddy_role == botbuddy::ROLE_OVERWATCH) &&
@@ -10574,7 +10921,16 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                     buddy_now_u(in.now_ms) < bl.buddy_until_ms &&
                     bl.buddy_ent >= 0 && bl.buddy_ent < static_cast<int>(kMaxBots) &&
                     bots_[static_cast<std::size_t>(bl.buddy_ent)].my_zone == oz) {
-                    continue;  // Moment #1: hold 220-450 u offset cover instead of stacking on leader's cap!
+#ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
+                    const bool dom_home_bot_exempt =
+                        is_dom_home_capper && ob.owner_team == kTeamNone &&
+                        !bots_[static_cast<std::size_t>(bl.buddy_ent)].buddy_meta.is_human;
+#else
+                    const bool dom_home_bot_exempt = false;
+#endif
+                    if (!dom_home_bot_exempt) {
+                        continue;  // hold 220-450 u offset cover instead of stacking on leader's cap
+                    }
                 }
             }
             const int team_on = count_team_zone(in.team, oz, bot_ent);
@@ -10692,28 +11048,32 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             }
 
             if (!ours || contested) {
-                // Active take / contest: boosted strongly by TeamHunger (anti-snowball!)
-                float base = (contested ? 78.0f : 68.0f) * (0.65f + 0.35f * ob.urgency) * dist_fac;
+                // Active take / contest: boosted strongly by TeamHunger (anti-snowball)
+                float obj_dist = dist_fac;
+#ifndef BRAIN_MUTANT_DOM_NO_DIST_FLOOR
+                if (mode_strategy_ && mode_id_ == botmode::MODE_DOM &&
+                    (is_dom_home_capper || !tr.is_holdout) &&
+                    !(dom_out.action == botmode::DOM_DEFEND_OWNED_TWO && !ours)) {
+                    obj_dist = 0.70f + 0.30f * dist_fac;
+                }
+#endif
+                float base = (contested ? 78.0f : 68.0f) * (0.65f + 0.35f * ob.urgency) * obj_dist;
                 const float team_drive = detail::clampf(1.0f + 0.45f * d_plan + 0.20f * d_fight - 0.15f * d_death, 0.55f, 1.85f);
                 base *= team_drive;
-                if (team_on >= static_cast<int>(ob.max_atk)) base *= 0.55f;
+                const int eff_team_on = is_dom_home_capper
+                    ? count_dom_capture_circle(bot_ent, in.team, ob)
+                    : team_on;
+                if (eff_team_on >= static_cast<int>(ob.max_atk)) base *= 0.55f;
                 const float raw_base = base;
                 bool boyc = false;
                 base += zone_modifiers(oz, !contested, boyc, true);
                 if (boyc) note_boycott(oz, raw_base);
-                // Mode Strategies Waves 1-3: Dynamic Nearest-2-Cap Domination & HQ Flood / Drop Zone Outer Slayer!
+                // Mode Strategies: Dynamic Nearest-2-Cap Domination & HQ Flood / Drop Zone Outer Slayer
                 if (mode_strategy_ && mode_id_ == botmode::MODE_DOM && dom_out.action != botmode::DOM_NONE) {
-                    int fi = -1;
-                    for (int k = 0; k < dom_flag_count; ++k) {
-                        if (dom_flag_slots[static_cast<std::size_t>(k)] == static_cast<int32_t>(j)) fi = k;
-                    }
-                    if (fi >= 0) {
-                        if (dom_out.action == botmode::DOM_DEFEND_OWNED_TWO && !ours) {
-                            base += 55.0f * dom_out.third_cap_penalty;  // strong negative penalty against flipping 3rd flag!
-                        } else if (fi == dom_out.target_flag_idx) {
-                            base += 26.0f;
-                        }
-                    }
+                    apply_dom_capture_score(bot_ent, in.team, ob, dom_fi, dom_out, ours, contested, boyc,
+                                            is_dom_home_capper, tr.is_holdout, dom_critical_retreat,
+                                            dom_heavy_air_outdoors, eff_team_on,
+                                            base, c.radius, dom_home_cap_duty, dom_neutral_target_duty);
                 } else if (mode_strategy_ && (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND)) {
 #ifdef BRAIN_MUTANT_T3_KOTH_ORBITS_EMPTY_HQ
                     const bool koth_empty_step_in = false;
@@ -11613,7 +11973,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #endif
             // Mode Strategies Waves 1-3: yield flag/bomb pickup to nearby sprinting human teammate!
             if (mode_strategy_ && car_out.action == botmode::CARRIER_YIELD_TO_HUMAN &&
-                (is_ctf_mode || is_sab_mode)) {
+                (is_ctf_mode || is_sab_mode || is_tdef_mode) && !deny) {
                 continue;
             }
             // Cross-map CTF/Sabotage/TDEF pickups use a distance floor (0.72 + 0.28*dist_fac) so enemy
@@ -11660,10 +12020,19 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                     base -= light_pen;
                 }
             }
+            const float raw_collect_base = base;
             if (!in.has_target && base < 12.0f) base = 12.0f;
-            c.score = base * detail::clampf(1.0f + 0.35f * tm.hunger, 0.7f, 1.5f);
+            const float collect_hunger_mult = detail::clampf(1.0f + 0.35f * tm.hunger, 0.7f, 1.5f);
+            c.score = base * collect_hunger_mult;
             c.is_active = true;
             c.pace = 1;
+            if (mode_id_ == botmode::MODE_CTF || mode_id_ == botmode::MODE_TDEF) {
+                apply_ctf_tdef_flag_priority(bot_ent, b, in, mz, oz, wd, j, ob, Z, tctx, deny,
+                                             is_bot_carrier, own_flag_dropped_clutch_nearby,
+                                             sd_shelter_pushed, raw_collect_base, collect_hunger_mult,
+                                             c.score, c.hard_floor, c.urgent_interrupt,
+                                             c.route_clock_urgent, c.pace);
+            }
             // Mode Strategies Waves 1-3: Kill Confirmed smart tag value (<=120 u close floor, >250 u clear/bait!)
             if (mode_strategy_ && mode_id_ == botmode::MODE_CONF) {
                 int32_t cluster = 1;
@@ -12017,6 +12386,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         Cand kc{};
         kc.intent = INTENT_NEMESIS_HUNT;
         kc.zone_id = b.killer_spot.killer_zone;
+        kc.hunt_ent = b.killer_spot.killer_ent;
         kc.pos = Vec3f{kzd->center[0], kzd->center[1], kzd->center[2]};
         kc.radius = 56.0f;
         kc.pace = 2;  // careful gun-up approach toward repeat camper's window/corner
@@ -12133,6 +12503,25 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         (count_team_stationary_holdouts(in.team, bot_ent) >= holdout_team_cap);
 #endif
 
+    // Defer non-combat holdout eviction while climbing a ladder so bots finish topping out cleanly.
+    bool urgent_obj_for_ladder = false;
+    for (uint32_t k = 0u; k < n_cands; ++k) {
+        if (cands[k].intent == INTENT_OBJECTIVE && (cands[k].hard_floor || cands[k].urgent_interrupt)) {
+            urgent_obj_for_ladder = true;
+            break;
+        }
+    }
+#ifdef BRAIN_MUTANT_LADDER_EVICTS_HOLDOUT
+    bool defer_ladder_holdout_evict = false;
+    (void)urgent_obj_for_ladder;
+#else
+    const bool defer_ladder_holdout_evict =
+        in.on_ladder && !in.has_target && in.visible_enemies == 0 && !urgent_obj_for_ladder &&
+        b.holdout_zone < Z && b.last_decision.valid &&
+        (b.last_decision.intent == INTENT_HOLDOUT_PRIMARY ||
+         b.last_decision.intent == INTENT_HOLDOUT_ROTATE);
+#endif
+
     // Roaming ARCH_LURKER (after opening_goal_zone done) or mine-carrying Demolitionist/Gremlin
     // rolls once per eligible forward multi-door room entry (35% Balanced/PK, 45% Tactical, 15% Blitz,
     // subject to live team holdout cap) for a 16-22 s room ambush before resuming roam.
@@ -12142,8 +12531,9 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #ifdef BRAIN_MUTANT_W31_TRANSIENT_EVICTS_HOLDOUT
             evict_roam_cap = holdout_cap_hit;
 #endif
-            if (b.holdout_zone >= Z || tdm_spawn_excl[b.holdout_zone] != 0u ||
-                is_bored_holdout_zone(b, b.holdout_zone, in.now_ms) || evict_roam_cap) {
+            if (!defer_ladder_holdout_evict &&
+                (b.holdout_zone >= Z || tdm_spawn_excl[b.holdout_zone] != 0u ||
+                 is_bored_holdout_zone(b, b.holdout_zone, in.now_ms) || evict_roam_cap)) {
                 b.roam_ambush_active = false;
                 b.roam_ambush_dur_ms = 0;
             }
@@ -12203,12 +12593,12 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #else
     (void)is_dedicated_holdout_arch;
 #endif
-    const bool allow_holdout_mode = !is_infected_hunter && (!respawn_combat
+    const bool allow_holdout_mode = !is_infected_hunter && (defer_ladder_holdout_evict || (!respawn_combat
         ? tr.is_holdout
         : ((!holdout_cap_hit || already_holding_dedicated) &&
            ((tr.is_holdout && b.prof.archetype != ARCH_TEAMPLAYER &&
              (!is_lane_support || tdm_spawn_excl[mz] == 0u)) ||
-            b.roam_ambush_active)));
+            b.roam_ambush_active))));
 
     auto clear_holdout_state = [&](uint8_t old_z, bool mark_bored) noexcept {
         if (mark_bored && old_z < Z) {
@@ -12255,7 +12645,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 (b.last_decision.intent == INTENT_HOLDOUT_PRIMARY ||
                  b.last_decision.intent == INTENT_HOLDOUT_ROTATE);
             // Kill #2 at holdout_zone OR 15 s post-Kill #1 revenge-catch timeout rotates out of the room!
-            if (b.holdout_zone < Z && !in.has_target &&
+            if (b.holdout_zone < Z && !in.has_target && !defer_ladder_holdout_evict &&
                 (b.holdout_kills >= 2u ||
                  (b.holdout_kills >= 1u && b.holdout_revenge_catch_until_ms > 0 &&
                   in.now_ms >= b.holdout_revenge_catch_until_ms))) {
@@ -12299,7 +12689,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                     timeout_ms += 14000;
                 }
 #endif
-                if (!in.has_target && (in.now_ms - quiet_since) >= timeout_ms) {
+                if (!in.has_target && !defer_ladder_holdout_evict && (in.now_ms - quiet_since) >= timeout_ms) {
                     expired_holdout_zone = b.holdout_zone;
                     holdout_just_expired = true;
                     b.opening_goal_done = true;
@@ -12330,7 +12720,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             hold_skip_ptr = tdm_holdout_skip.data();
             hold_skip_len = Z;
             hold_search_wd = kTdmHoldoutReachDs;
-            if (b.holdout_zone < Z && tdm_holdout_skip[b.holdout_zone] != 0u) {
+            if (b.holdout_zone < Z && !defer_ladder_holdout_evict && tdm_holdout_skip[b.holdout_zone] != 0u) {
                 clear_holdout_state(b.holdout_zone, false);
             }
         }
@@ -12343,8 +12733,14 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                                                 hold_skip_ptr, hold_skip_len,
                                                 respawn_combat ? hold_search_wd : 0u);
             if (hold_vp.ok && hold_vp.zone_id < Z) {
-                if (b.holdout_zone >= Z || in.vantage_rotate_now ||
-                    !is_vantage_zone_still_safe(b, in, ctx, b.holdout_zone, eff_h)) {
+                if (defer_ladder_holdout_evict && b.holdout_zone < Z) {
+                    if (hold_vp.zone_id != b.holdout_zone) {
+                        const auto same_vp = pick_vantage_post_in_zone(
+                            bot_ent, b, in, ctx, b.holdout_zone, kNoZone, eff_h, false);
+                        hold_vp = same_vp;
+                    }
+                } else if (b.holdout_zone >= Z || in.vantage_rotate_now ||
+                           !is_vantage_zone_still_safe(b, in, ctx, b.holdout_zone, eff_h)) {
                     b.holdout_zone = hold_vp.zone_id;
                 } else if (hold_vp.zone_id != b.holdout_zone) {
                     // Prefer a valid vantage post inside the already-claimed holdout_zone first!
@@ -12391,7 +12787,8 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             b.holdout_revenge_catch_until_ms = 0;
         }
         // Heavy & Marksman brief 5-6 s mid-lane posts ONLY when honest belief/gunfire indicates enemies ahead!
-        if (is_lane_support && b.holdout_zone < Z && !has_tdm_lane_enemy_signal(b.holdout_zone, ctx, b, in)) {
+        if (is_lane_support && b.holdout_zone < Z && !defer_ladder_holdout_evict &&
+            !has_tdm_lane_enemy_signal(b.holdout_zone, ctx, b, in)) {
             clear_holdout_state(b.holdout_zone, false);
         }
 
@@ -12635,7 +13032,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #else
             const int hold_crowd_cap = 1;
 #endif
-            if (!suppress_spawn_hold && hold_crowd < hold_crowd_cap &&
+            if (!suppress_spawn_hold && (hold_crowd < hold_crowd_cap || defer_ladder_holdout_evict) &&
                 (hold_vp.ok || !is_dead_end_perch_zone(b.holdout_zone, false, false))) {
                 Cand c{};
                 c.intent = INTENT_HOLDOUT_PRIMARY;
@@ -12644,8 +13041,9 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 c.radius = 48.0f;
                 c.stance = 1;
                 c.pace = 2;
+                const float hold_crowd_pen = defer_ladder_holdout_evict ? 0.0f : (45.0f * static_cast<float>(hold_crowd));
                 c.score = (56.0f + 20.0f * eff_camp_bias) * detail::clampf(1.0f - 0.35f * h_norm, 0.55f, 1.35f)
-                          - idle_pen - 45.0f * static_cast<float>(hold_crowd)
+                          - idle_pen - hold_crowd_pen
                           - (sky_shadow_ ? sky_pen * hz->sky_exposure : 0.0f);
                 if (b.roam_ambush_active && c.score < 76.0f) {
                     c.score = 76.0f;
@@ -13163,15 +13561,19 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     if (nem_seek && ctx >= 0 && rollout_allows_revenge && revenge_cd_ok) {
         uint8_t best_nz = kNoZone;
         float best_np = 0.08f;
+        float max_np = 0.0f;
         for (uint32_t z = 0; z < Z; ++z) {
 #ifdef BRAIN_MUTANT_CHEAT_TRUE_POS_NEMESIS
             const float p = (in.mutant_cheat_nemesis_zone == static_cast<uint8_t>(z)) ? 1.0f : 0.0f;
 #else
             const float p = belief_->slot_prob_at(ctx, nem_ent, static_cast<uint8_t>(z));
 #endif
-            if (p > best_np && graph_->walk_time_ds(mz, static_cast<uint8_t>(z)) != kWalkUnreachable) {
-                best_np = p;
-                best_nz = static_cast<uint8_t>(z);
+            if (graph_->walk_time_ds(mz, static_cast<uint8_t>(z)) != kWalkUnreachable) {
+                if (p > max_np) max_np = p;
+                if (p > best_np) {
+                    best_np = p;
+                    best_nz = static_cast<uint8_t>(z);
+                }
             }
         }
         const bool grudge_defers_to_ks = ks_active && nem_ent == b.killer_spot.killer_ent &&
@@ -13198,6 +13600,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 c.pos = Vec3f{nzd->center[0], nzd->center[1], nzd->center[2]};
                 c.radius = 56.0f;
                 c.pace = 1;
+                c.hunt_ent = nem_ent;
                 c.score = 64.0f + 36.0f * best_np + 0.15f * nem_grudge - nem_crowd_pen;
                 c.is_active = true;
                 // Living Bots D1 Tier 2 (>=75 grudge): opportunistic tactical/frag flush toward believed nemesis zone
@@ -13216,6 +13619,60 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 push_cand(c);
             }
         }
+#ifndef BRAIN_MUTANT_HUNT_NO_RELATIVE_COMMIT
+        // Preserve committed nemesis zone across minor belief jitter while dropping immediately on fresh sightings.
+        if (in.now_ms < b.commit_until_ms && !in.corridor_arrived && !in.corridor_bad_path &&
+            b.last_decision.valid && b.last_decision.intent == INTENT_NEMESIS_HUNT &&
+            b.committed_hunt_ent == nem_ent &&
+            b.last_decision.target_zone < Z && b.last_decision.target_zone != mz) {
+            const uint8_t prev_z = b.last_decision.target_zone;
+            bool dup = false;
+            for (uint32_t ck = 0u; ck < n_cands; ++ck) {
+                if (cands[ck].intent == INTENT_NEMESIS_HUNT && cands[ck].zone_id == prev_z) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && !is_bad_zone(b, prev_z, in.now_ms) &&
+                graph_->walk_time_ds(mz, prev_z) != kWalkUnreachable) {
+#ifdef BRAIN_MUTANT_CHEAT_TRUE_POS_NEMESIS
+                const float prev_p = (in.mutant_cheat_nemesis_zone == prev_z) ? 1.0f : 0.0f;
+#else
+                const float prev_p = belief_->slot_prob_at(ctx, nem_ent, prev_z);
+#endif
+                if (prev_p >= 0.06f && prev_p >= 0.35f * max_np && (max_np - prev_p) < 0.35f) {
+                    float prev_crowd_pen = 0.0f;
+                    bool prev_skip_crowd = false;
+#ifndef BRAIN_MUTANT_W5_TDM_UNCAPPED_EAR_NEMESIS
+                    if (is_tdm && is_teambased) {
+                        const uint16_t my_pwd = graph_->walk_time_ds(mz, prev_z);
+                        const int prev_nearer = count_team_hunt_cluster(in.team, prev_z, kTdmHuntClusterDs, bot_ent, my_pwd, true);
+                        if (prev_nearer >= tdm_cap + 1) {
+                            prev_skip_crowd = true;
+                        } else if (prev_nearer >= tdm_cap) {
+                            prev_crowd_pen = 26.0f * static_cast<float>(prev_nearer - tdm_cap + 1);
+                        }
+                    }
+#endif
+                    if (!prev_skip_crowd) {
+                        const auto* pzd = graph_->zone(prev_z);
+                        Cand pc{};
+                        pc.intent = INTENT_NEMESIS_HUNT;
+                        pc.zone_id = prev_z;
+                        pc.pos = Vec3f{pzd->center[0], pzd->center[1], pzd->center[2]};
+                        pc.radius = 56.0f;
+                        pc.pace = 1;
+                        pc.hunt_ent = nem_ent;
+                        pc.score = 64.0f + 36.0f * prev_p + 0.15f * nem_grudge - prev_crowd_pen;
+                        pc.is_active = true;
+                        push_cand(pc);
+                    }
+                }
+            }
+        }
+#else
+        (void)max_np;
+#endif
     }
 
     // ---- F2. Living Bots: Hunt-the-Streaker (Strictly Belief-Only, >0.08 floor, below objectives/retreat) ----
@@ -13223,19 +13680,24 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         streaker_ent != nem_ent) {
         uint8_t best_sz = kNoZone;
         float best_sp = 0.08f;
+        float max_sp = 0.0f;
 #ifdef BRAIN_MUTANT_STREAKER_HUNT_CHEATS
         // Negative mutant: cheats by reading true streaker my_zone even when Belief slot_prob_at == 0!
         const uint8_t cheat_sz = bots_[static_cast<std::size_t>(streaker_ent)].my_zone;
         if (cheat_sz < Z && graph_->walk_time_ds(mz, cheat_sz) != kWalkUnreachable) {
             best_sz = cheat_sz;
             best_sp = 1.0f;
+            max_sp = 1.0f;
         }
 #else
         for (uint32_t z = 0; z < Z; ++z) {
             const float p = belief_->slot_prob_at(ctx, streaker_ent, static_cast<uint8_t>(z));
-            if (p > best_sp && graph_->walk_time_ds(mz, static_cast<uint8_t>(z)) != kWalkUnreachable) {
-                best_sp = p;
-                best_sz = static_cast<uint8_t>(z);
+            if (graph_->walk_time_ds(mz, static_cast<uint8_t>(z)) != kWalkUnreachable) {
+                if (p > max_sp) max_sp = p;
+                if (p > best_sp) {
+                    best_sp = p;
+                    best_sz = static_cast<uint8_t>(z);
+                }
             }
         }
 #endif
@@ -13247,10 +13709,49 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             c.pos = Vec3f{szd->center[0], szd->center[1], szd->center[2]};
             c.radius = 56.0f;
             c.pace = 1;
+            c.hunt_ent = streaker_ent;
             c.score = 62.0f + 34.0f * best_sp;
             c.is_active = true;
             push_cand(c);
         }
+#ifndef BRAIN_MUTANT_HUNT_NO_RELATIVE_COMMIT
+        if (in.now_ms < b.commit_until_ms && !in.corridor_arrived && !in.corridor_bad_path &&
+            b.last_decision.valid && b.last_decision.intent == INTENT_STREAKER_HUNT &&
+            b.committed_hunt_ent == streaker_ent &&
+            b.last_decision.target_zone < Z && b.last_decision.target_zone != mz) {
+            const uint8_t prev_z = b.last_decision.target_zone;
+            bool dup = false;
+            for (uint32_t ck = 0u; ck < n_cands; ++ck) {
+                if (cands[ck].intent == INTENT_STREAKER_HUNT && cands[ck].zone_id == prev_z) {
+                    dup = true;
+                    break;
+                }
+            }
+            if (!dup && !is_bad_zone(b, prev_z, in.now_ms) &&
+                graph_->walk_time_ds(mz, prev_z) != kWalkUnreachable) {
+#ifdef BRAIN_MUTANT_STREAKER_HUNT_CHEATS
+                const float prev_p = (bots_[static_cast<std::size_t>(streaker_ent)].my_zone == prev_z) ? 1.0f : 0.0f;
+#else
+                const float prev_p = belief_->slot_prob_at(ctx, streaker_ent, prev_z);
+#endif
+                if (prev_p >= 0.06f && prev_p >= 0.35f * max_sp && (max_sp - prev_p) < 0.35f) {
+                    const auto* pzd = graph_->zone(prev_z);
+                    Cand pc{};
+                    pc.intent = INTENT_STREAKER_HUNT;
+                    pc.zone_id = prev_z;
+                    pc.pos = Vec3f{pzd->center[0], pzd->center[1], pzd->center[2]};
+                    pc.radius = 56.0f;
+                    pc.pace = 1;
+                    pc.hunt_ent = streaker_ent;
+                    pc.score = 62.0f + 34.0f * prev_p;
+                    pc.is_active = true;
+                    push_cand(pc);
+                }
+            }
+        }
+#else
+        (void)max_sp;
+#endif
     }
 
     // ---- G. General Belief Hunt, Noise v2 Local-Investigate, Highground & Cover Retreat ----
@@ -13741,10 +14242,21 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #else
         const bool allow_join_press = !is_tdm;
 #endif
-        if (allow_join_press && at.kind == botroute::Kind::kFlanker && !in.is_riotshield && w >= botroute::kMinPeerWeight) {
+#ifdef BRAIN_MUTANT_SD_HARD_FLOOR_BLOCKS_SURVIVAL
+        bool g2_sd_low_hp_retreat = false;
+#else
+        const bool g2_sd_low_hp_retreat =
+            ((match_.mode_flags & kModeFlagFiniteLives) != 0u) && (in.health < 45);
+#endif
+        const bool g2_critical_retreat = (in.health <= 40 && b.pressure >= 65.0f) || g2_sd_low_hp_retreat;
+        if (allow_join_press && !g2_critical_retreat && at.kind == botroute::Kind::kFlanker && !in.is_riotshield &&
+            w >= botroute::kMinPeerWeight) {
             for (uint32_t k = 0; k < n_cands; ++k) {
                 Cand& c = cands[k];
                 if (!c.is_active || c.hard_floor || c.zone_id >= Z || c.zone_id == mz) continue;
+#ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
+                if ((dom_home_cap_duty || dom_neutral_target_duty) && c.intent != INTENT_OBJECTIVE) continue;
+#endif
                 if (splitter_.fight(*graph_, route_request(bot_ent, b, in, mz, c.zone_id)).press == 0u) continue;
                 const float more = (w - botroute::kMinPeerWeight) / (1.0f - botroute::kMinPeerWeight);
                 c.score += kJoinPressMin + kJoinPressMore * detail::clampf(more, 0.0f, 1.0f);
@@ -13981,13 +14493,18 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             }
         }
 
-        // Moment #1: Objective / Loud-Human Offset Cover Overwatch (220-450 u offset, score ~74-82, never stacked!)
+        // Objective / Loud-Human Offset Cover Overwatch (220-450 u offset, score ~74-82, never stacked)
         if ((blink.buddy_role == botbuddy::ROLE_WINGMAN || blink.buddy_role == botbuddy::ROLE_OVERWATCH) &&
             (blink.buddy_reason == botbuddy::REASON_OBJ_COVER || blink.buddy_reason == botbuddy::REASON_HUMAN_LOUD_PUSH) &&
             now_u < blink.buddy_until_ms &&
             blink.buddy_ent >= 0 && blink.buddy_ent < static_cast<int>(kMaxBots)) {
             const auto& lb = bots_[static_cast<std::size_t>(blink.buddy_ent)];
-            if (lb.active && lb.alive && lb.team == in.team && lb.my_zone < Z) {
+#ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
+            const bool dom_home_skip_cover = dom_home_cap_duty && !lb.buddy_meta.is_human;
+#else
+            const bool dom_home_skip_cover = false;
+#endif
+            if (!dom_home_skip_cover && lb.active && lb.alive && lb.team == in.team && lb.my_zone < Z) {
                 const auto wing_snap = make_buddy_snap(bot_ent, b, in.now_ms);
                 const auto lead_snap = make_buddy_snap(blink.buddy_ent, lb, in.now_ms);
                 const auto gcb = build_buddy_graph();
@@ -14069,8 +14586,12 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             }
         }
 
-        // Moment #3: Pure 3D REASON_LANE_PAIR Wingman follow (90-160 u offset, inherits Leader's opening_goal_zone!)
-        if (blink.buddy_role == botbuddy::ROLE_WINGMAN &&
+        // Pure 3D REASON_LANE_PAIR Wingman follow (90-160 u offset, inherits Leader's opening_goal_zone)
+        if (
+#ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
+            !dom_home_cap_duty &&
+#endif
+            blink.buddy_role == botbuddy::ROLE_WINGMAN &&
             blink.buddy_reason == botbuddy::REASON_LANE_PAIR &&
             now_u < blink.buddy_until_ms &&
             blink.buddy_ent >= 0 && blink.buddy_ent < static_cast<int>(kMaxBots)) {
@@ -14111,6 +14632,30 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             }
         }
     }
+
+#ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
+    // Scale down passive/roam candidates while on opening neutral home-flag capture duty.
+    if (dom_home_cap_duty) {
+        for (uint32_t k = 0u; k < n_cands; ++k) {
+            const IntentKind ik = cands[k].intent;
+            if (ik == INTENT_HOLDOUT_PRIMARY || ik == INTENT_HOLDOUT_ROTATE ||
+                ik == INTENT_HIGHGROUND || ik == INTENT_ANTICIPATE || ik == INTENT_IDLE ||
+                (ik == INTENT_BELIEF_HUNT && !cands[k].is_ear_investigate)) {
+                cands[k].score *= 0.70f;
+            }
+        }
+    } else if (dom_neutral_target_duty) {
+        // Keep blind spawn-prior belief hunt from stealing uncaptured neutral Domination flags.
+        for (uint32_t k = 0u; k < n_cands; ++k) {
+            if (cands[k].intent == INTENT_BELIEF_HUNT && !cands[k].is_ear_investigate) {
+                cands[k].score *= 0.75f;
+            }
+        }
+    }
+#else
+    (void)dom_home_cap_duty;
+    (void)dom_neutral_target_duty;
+#endif
 
     // ---- H. Emergence #6: Guardrailed Choice Temperature (Prune < 78% + Seeded Softmax) ----
     if (n_cands == 0u) {
@@ -14197,12 +14742,16 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     if (b.last_decision.valid && !drop_expired_holdout_sticky && (!in.corridor_arrived || keep_commit_on_arrival) && !in.corridor_bad_path) {
         for (uint32_t k = 0; k < n_cands; ++k) {
             if (any_hard_floor && !cands[k].hard_floor) continue;
+            const bool hunt_ent_ok =
+                (b.last_decision.intent != INTENT_NEMESIS_HUNT && b.last_decision.intent != INTENT_STREAKER_HUNT) ||
+                b.committed_hunt_ent < 0 || cands[k].hunt_ent == b.committed_hunt_ent;
             const bool match_obj = (b.committed_obj_slot >= 0)
                 ? (cands[k].obj_slot == b.committed_obj_slot &&
                    cands[k].intent == b.last_decision.intent &&
                    cands[k].zone_id == b.last_decision.target_zone)
                 : (cands[k].intent == b.last_decision.intent &&
                    cands[k].zone_id == b.last_decision.target_zone &&
+                   hunt_ent_ok &&
                    (!ear_inv_enabled || cands[k].is_ear_investigate == b.ear_inv_committed));
             if (match_obj) {
                 // If a hold-to-complete objective (e.g. DOM cap) just completed while arrived, release lock!
@@ -14219,16 +14768,30 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     // For the black box: its score before the bonus below
     const float cur_before = (cur_idx != kNoCand) ? cands[cur_idx].score : 0.0f;
 
+#ifdef BRAIN_MUTANT_BLOODLUST_REBREAKS_EVERY_TICK
+    bool finishing_close_obj = false;
+    bool suppress_bloodlust_on_finish = finishing_close_obj;
+#else
+    const bool finishing_close_obj =
+        (cur_idx != kNoCand &&
+         cands[cur_idx].intent == INTENT_OBJECTIVE &&
+         cands[cur_idx].is_active &&
+         detail::dist2d_sq(in.origin, cands[cur_idx].pos) <= 400.0f * 400.0f &&
+         std::fabs(in.origin.z - cands[cur_idx].pos.z) <= 128.0f);
+    const bool suppress_bloodlust_on_finish = finishing_close_obj;
+#endif
+
     float best_raw_other = -1e9f;
-    bool bloodlust_fresh = false;
+    bool has_bloodlust_cand = false;
     bool breach_fresh = false;
     for (uint32_t k = 0; k < n_cands; ++k) {
         if (any_hard_floor && !cands[k].hard_floor) continue;
+        if (suppress_bloodlust_on_finish && cands[k].intent == INTENT_BLOODLUST_PUSH) continue;
         if (k != cur_idx && cands[k].score > best_raw_other) {
             best_raw_other = cands[k].score;
         }
-        if (cands[k].intent == INTENT_BLOODLUST_PUSH && b.last_decision.intent != INTENT_BLOODLUST_PUSH) {
-            bloodlust_fresh = true;
+        if (cands[k].intent == INTENT_BLOODLUST_PUSH) {
+            has_bloodlust_cand = true;
         }
 #ifdef BRAIN_MUTANT_GOAL_FLIPS_BREAKS_COMMIT_LOCK
         if (cands[k].intent == INTENT_BREACH_PUSH && b.last_decision.intent != INTENT_BREACH_PUSH) {
@@ -14236,6 +14799,15 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         }
 #endif
     }
+#ifdef BRAIN_MUTANT_BLOODLUST_REBREAKS_EVERY_TICK
+    const bool bloodlust_fresh =
+        has_bloodlust_cand && b.last_decision.intent != INTENT_BLOODLUST_PUSH;
+#else
+    const bool bloodlust_fresh =
+        b.bloodlust_interrupt_armed && has_bloodlust_cand &&
+        !any_hard_floor && !finishing_close_obj && !in.in_hands_busy &&
+        b.last_decision.intent != INTENT_BLOODLUST_PUSH;
+#endif
 
     bool locked_to_current = false;
 #if !defined(BRAIN_MUTANT_SOFTMAX_PICKS_TRASH) && !defined(BRAIN_MUTANT_GOAL_THRASH_NO_HYSTERESIS)
@@ -14286,29 +14858,43 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 }
             }
         }
+        bool dom_home_breaks_roam = false;
+#ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
+        if (dom_home_cap_duty) {
+            const IntentKind cik = cands[cur_idx].intent;
+            dom_home_breaks_roam =
+                (cik == INTENT_HOLDOUT_PRIMARY || cik == INTENT_HOLDOUT_ROTATE ||
+                 cik == INTENT_HIGHGROUND || cik == INTENT_ANTICIPATE || cik == INTENT_IDLE ||
+                 (cik == INTENT_BELIEF_HUNT && !b.ear_inv_committed));
+        }
+#endif
+        const bool fresh_ear_inv = ear_inv_enabled && has_ear_inv_cand && !b.ear_inv_committed &&
+                                   !cands[cur_idx].hard_floor && !cands[cur_idx].urgent_interrupt;
         if (b.committed_site_lock ||
             shelter_hold_lock ||
+            (finishing_close_obj && !fresh_ear_inv && !(best_raw_other > cur_raw * 1.40f)) ||
             (in.corridor_arrived && b.committed_hold_on_arrival && cands[cur_idx].hold_on_arrival &&
              (!sky_shadow_ || cands[cur_idx].intent != INTENT_STREAK_SHELTER))) {
-            // S&D bomb carrier / defender site lock OR standing on uncaptured/contested DOM flag OR holding shelter!
+            // S&D bomb carrier / defender site lock, imminent active objective finish (<=400 u),
+            // standing on uncaptured/contested DOM flag, OR holding shelter!
             locked_to_current = true;
         } else if (in.now_ms < b.commit_until_ms && !bloodlust_fresh && !breach_fresh && !ear_breaks_idle &&
-                   !opp_win_breaks_roam &&
+                   !opp_win_breaks_roam && !dom_home_breaks_roam &&
                    !(best_raw_other > cur_raw * 1.40f)) {
             // 4.5 s commitment window: hold current goal unless interrupted by urgent/overwhelming (>1.40x)!
             locked_to_current = true;
-        } else if (ear_breaks_idle || opp_win_breaks_roam) {
-            // Fresh nearby heard footstep or opportunistic window supersedes stale blind patrol/opening spread cleanly.
+        } else if (ear_breaks_idle || opp_win_breaks_roam || dom_home_breaks_roam) {
+            // Fresh nearby heard footstep, opportunistic window, or opening home-flag duty supersedes passive roam/holdout cleanly.
             cands[cur_idx].score = cur_raw * 0.72f;
-        } else if (!bloodlust_fresh && !breach_fresh && !opp_win_breaks_roam &&
-                   !(ear_inv_enabled && has_ear_inv_cand && !b.ear_inv_committed &&
-                     !cands[cur_idx].hard_floor && !cands[cur_idx].urgent_interrupt)) {
+        } else if (!bloodlust_fresh && !breach_fresh && !opp_win_breaks_roam && !dom_home_breaks_roam &&
+                   !fresh_ear_inv) {
             // Post-window stickiness bonus so symmetric equal-score goals don't coin-flip on Softmax!
             cands[cur_idx].score = cur_raw * 1.22f + 12.0f;
         }
     }
 #else
     (void)best_raw_other;
+    (void)finishing_close_obj;
     (void)bloodlust_fresh;
     (void)breach_fresh;
     (void)ear_inv_allowed_in_flank;
@@ -14319,6 +14905,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     uint32_t best_idx = 0u;
     for (uint32_t k = 0; k < n_cands; ++k) {
         if (any_hard_floor && !cands[k].hard_floor) continue;
+        if (suppress_bloodlust_on_finish && cands[k].intent == INTENT_BLOODLUST_PUSH) continue;
         if (cands[k].score > best_score) {
             best_score = cands[k].score;
             best_idx = k;
@@ -14348,6 +14935,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         float wsum = 0.0f;
         for (uint32_t k = 0; k < n_cands; ++k) {
             if (any_hard_floor && !cands[k].hard_floor) continue;
+            if (suppress_bloodlust_on_finish && cands[k].intent == INTENT_BLOODLUST_PUSH) continue;
             if (cands[k].score < floor_cut) continue;
             const float w = std::exp((cands[k].score - best_score) * inv_t);
             weights[k] = w;
@@ -14389,6 +14977,9 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #endif
 
     const auto& win = cands[chosen_idx];
+    if (bloodlust_fresh || win.intent == INTENT_BLOODLUST_PUSH || in.now_ms >= b.bloodlust_until_ms) {
+        b.bloodlust_interrupt_armed = false;
+    }
     if (dt != nullptr) {
         DecisionTrace::Pick& t = dt->pick;
         t.valid = true;
@@ -14555,7 +15146,11 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     // Validate/project yield_pos onto standable floor (falling back cleanly to valid out.goal_pos if off-mesh
     // so buddy yielding NEVER emits a wall-goal or triggers record_bad_zone() cascades!).
     if (buddy_active_flag() && !is_infected_hunter && !win.hard_floor && !bomb_peeking &&
-        win.intent != INTENT_BUDDY_TRADE && win.intent != INTENT_BREACH_PUSH) {
+        win.intent != INTENT_BUDDY_TRADE && win.intent != INTENT_BREACH_PUSH
+#ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
+        && !(win.intent == INTENT_OBJECTIVE && win.hold_on_arrival)
+#endif
+    ) {
         const auto ps = buddy_personal_space(bot_ent);
         if (ps.must_yield) {
             const Vec3f raw_y{ps.yield_pos.x, ps.yield_pos.y, ps.yield_pos.z};
@@ -14753,12 +15348,16 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     if (same_goal && !in.corridor_bad_path) {
         out.goal_seq = b.last_decision.goal_seq;
         b.committed_hold_on_arrival = win.hold_on_arrival;
+        b.committed_hunt_ent =
+            (out.intent == INTENT_NEMESIS_HUNT || out.intent == INTENT_STREAKER_HUNT) ? win.hunt_ent : -1;
     } else {
         ++b.goal_seq;
         if (b.goal_seq < 0x40000001u) b.goal_seq = 0x40000001u;
         out.goal_seq = b.goal_seq;
         b.commit_until_ms = in.now_ms + 4500;
         b.committed_obj_slot = win.obj_slot;
+        b.committed_hunt_ent =
+            (out.intent == INTENT_NEMESIS_HUNT || out.intent == INTENT_STREAKER_HUNT) ? win.hunt_ent : -1;
         b.committed_site_lock = win.is_site_lock;
         b.committed_hold_on_arrival = win.hold_on_arrival;
         if (dt != nullptr) {
@@ -15113,7 +15712,13 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
         }
     }
 
+#ifdef BRAIN_MUTANT_ROUTE_NO_FALL_DMG_REFRESH
+    const bool fall_dmg_escalated = false;
+#else
+    const bool fall_dmg_escalated = (r.avoid_fall_dmg && !b.route_avoided_fall_dmg);
+#endif
     const bool keeps = b.route.ok && b.route.zones[b.route.n - 1u] == out.target_zone && b.route.on_lane(mz) &&
+                       !fall_dmg_escalated &&
                        (!force_flank || urgent || b.role == botroute::Role::kFlank);
 #ifdef BRAIN_MUTANT_REPLANS_EVERY_DECISION
     const bool plan_now = true;
@@ -15127,8 +15732,10 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
         if (is_lane_wingman && lane_leader_ent >= 0) {
             const auto& lb = bots_[static_cast<std::size_t>(lane_leader_ent)];
             if (lb.active && lb.alive && lb.team == in.team && lb.route.ok &&
-                lb.route.zones[lb.route.n - 1u] == out.target_zone && lb.route.on_lane(mz)) {
+                lb.route.zones[lb.route.n - 1u] == out.target_zone && lb.route.on_lane(mz) &&
+                (!r.avoid_fall_dmg || lb.route_avoided_fall_dmg)) {
                 b.route = lb.route;
+                b.route_avoided_fall_dmg = lb.route_avoided_fall_dmg;
                 b.role = lb.role;
                 r.role = b.role;
                 splitter_.claim(r, b.route);
@@ -15217,6 +15824,7 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
             r.extra_zone_cost = extra_z.data();
         }
         b.route = splitter_.plan(*graph_, r);
+        b.route_avoided_fall_dmg = r.avoid_fall_dmg;
         r.death_heat = nullptr;
         r.watch_exposure = nullptr;
         r.zone_death_weight = 0.0f;

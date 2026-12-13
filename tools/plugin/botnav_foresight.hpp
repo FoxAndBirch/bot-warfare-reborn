@@ -28,6 +28,7 @@ constexpr std::uint16_t kWalkUnreachable = 0xFFFFu;
 
 // LocalThreatSlate constants
 constexpr float kMergeDistU = 140.0f;               // 3.5 m merge radius
+constexpr float kFootstepLatchRadiusU = 120.0f;     // per-slot footstep latch radius (no 5 Hz radar tracking)
 constexpr float kMergeMaxDzU = 72.0f;
 constexpr std::int32_t kMaxDuelPauseMs = 4000;      // <= 4.0 s wall-clock duel-pause cap
 constexpr std::int32_t kDirectSpotClearMs = 700;    // 0.7 s empty-spot confirmation
@@ -192,6 +193,8 @@ constexpr std::uint8_t kFlagKnownCamper     = 1u << 5;
 
 struct ThreatTrack {
     V3           pos{};
+    float        raw_x = 0.0f;
+    float        raw_y = 0.0f;
     float        vel_x = 0.0f;
     float        vel_y = 0.0f;
     std::int32_t last_seen_ms = 0;
@@ -199,6 +202,7 @@ struct ThreatTrack {
     std::int32_t pause_used_ms = 0;
     float        base_score = 0.0f;
     float        score = 0.0f;
+    std::uint32_t latch_seq = 0u;
     std::int16_t subject_ent = -1;
     std::uint8_t zone_id = kNoZone;
     std::uint8_t portal_zone = kNoZone;
@@ -208,11 +212,13 @@ struct ThreatTrack {
     std::int16_t buddy_glance_ms = 0;
 };
 
-static_assert(sizeof(ThreatTrack) <= 56u, "Keep ThreatTrack compact (~240-336 B/bot)");
+static_assert(sizeof(ThreatTrack) <= 64u, "Keep ThreatTrack compact (<= 1 cache line, ~384 B/bot)");
 
 struct ThreatCueIn {
     ThreatKind   kind = ThreatKind::kNone;
     V3           pos{};
+    bool         has_raw_pos = false;
+    V3           raw_pos{};  // optional unblurred source pos for raw-to-raw 120 u footstep latching
     float        vel_x = 0.0f;
     float        vel_y = 0.0f;
     std::int16_t subject_ent = -1;
@@ -383,6 +389,10 @@ struct StepIn {
     V3           eye{};
     float        eye_fwd_x = 1.0f;
     float        eye_fwd_y = 0.0f;
+    float        eye_fwd3_x = 0.0f;
+    float        eye_fwd3_y = 0.0f;
+    float        eye_fwd3_z = 0.0f;
+    bool         front_cone_gate_on = false;
     std::uint8_t my_zone = kNoZone;
     const AllyInfo* allies = nullptr;
     std::size_t  ally_count = 0u;
@@ -405,8 +415,12 @@ enum class AttnChannel : std::uint8_t {
 struct StepOut {
     // AttentionFocus feed (P0/P1/P4)
     AttnChannel  attn_channel = AttnChannel::kNone;
+    ThreatKind   focus_kind = ThreatKind::kNone;
+    std::uint8_t focus_zone = kNoZone;
     V3           focus_pt{};
     bool         want_pre_ads = false;
+    bool         has_near_doorframe_pt = false;
+    V3           near_doorframe_pt{};
     bool         override_lost_look = false;   // P0/whiz overrides lost.look when !target_visible && no_trace>400
     float        top_score = 0.0f;
     int          active_slots = 0;
@@ -414,6 +428,8 @@ struct StepOut {
     // 120-180 ms human post-kill transfer
     bool         compress_kill_tail = false;
     std::int32_t kill_tail_confirm_ms = 0;
+    bool         has_compress_threat_pt = false;
+    V3           compress_threat_pt{};
 
     // Dual-distance immediate foresight outputs
     bool         drop_sprint = false;          // 300 u far horizon careful pace
@@ -461,6 +477,42 @@ public:
         return n;
     }
 
+    // Read-only per-slot footstep blur seed: stays constant while raw source stays within 120 u, increments on re-latch.
+    std::uint32_t footstep_blur_seed(int bot, std::int16_t subject_ent, const V3& raw_pos,
+                                     std::uint8_t zone_id, std::uint8_t portal_zone,
+                                     const SkillConfig& cfg) const noexcept {
+        if (bot < 0 || bot >= kMaxBots || !finite3(raw_pos)) return 1u;
+        const int cap = (cfg.max_slots < 1) ? 1 : ((cfg.max_slots > kMaxSlateSlots) ? kMaxSlateSlots : cfg.max_slots);
+        const BotState& bs = bots_[static_cast<std::size_t>(bot)];
+        for (int i = 0; i < cap; ++i) {
+            const ThreatTrack& t = bs.tracks[static_cast<std::size_t>(i)];
+            if ((t.flags & kFlagActive) == 0u) continue;
+            const float rdx = t.raw_x - raw_pos.x;
+            const float rdy = t.raw_y - raw_pos.y;
+            const float raw_d2 = rdx * rdx + rdy * rdy;
+            const bool same_ent = (subject_ent >= 0 && t.subject_ent == subject_ent);
+            const bool near_pos = ((raw_d2 <= (kMergeDistU * kMergeDistU)) ||
+                                   (flat_dist_sq(t.pos, raw_pos) <= (kMergeDistU * kMergeDistU))) &&
+                                  (std::fabs(t.pos.z - raw_pos.z) <= kMergeMaxDzU);
+            const bool same_portal = (portal_zone != kNoZone && t.portal_zone == portal_zone &&
+                                      zone_id != kNoZone && t.zone_id == zone_id);
+            if (same_ent || near_pos || same_portal) {
+                const std::uint32_t cur = (t.latch_seq > 0u) ? t.latch_seq : 1u;
+#ifdef FORESIGHT_MUTANT_BLUR_SEED_USES_BLURRED_POS
+                const float latch_d2 = flat_dist_sq(t.pos, raw_pos);
+#else
+                const float latch_d2 = raw_d2;
+#endif
+                if (t.kind == ThreatKind::kFootstep &&
+                    latch_d2 > (kFootstepLatchRadiusU * kFootstepLatchRadiusU)) {
+                    return cur + 1u;
+                }
+                return cur;
+            }
+        }
+        return 1u;
+    }
+
     // Record/merge a personal local threat cue into the 6-slot slate.
     void note_threat(bool on, int bot, const ThreatCueIn& cue, std::int32_t now_ms,
                      const SkillConfig& cfg, Counters& c) noexcept {
@@ -476,6 +528,7 @@ public:
         const float in_base = (cue.base_score > 0.0f)
                                   ? clampf(cue.base_score, 10.0f, 100.0f)
                                   : default_base_score(cue.kind, cue.directed_at_me, cue.orient_glimpse);
+        const V3 in_raw = (cue.has_raw_pos && finite3(cue.raw_pos)) ? cue.raw_pos : cue.pos;
 
         // 1. Merge within 140 u (3.5 m), matching subject_ent, or same doorway portal
         int merge_idx = -1;
@@ -483,8 +536,11 @@ public:
         for (int i = 0; i < cap; ++i) {
             const ThreatTrack& t = bs.tracks[static_cast<std::size_t>(i)];
             if ((t.flags & kFlagActive) == 0u) continue;
+            const float mrdx = t.raw_x - in_raw.x;
+            const float mrdy = t.raw_y - in_raw.y;
             const bool same_ent = (cue.subject_ent >= 0 && t.subject_ent == cue.subject_ent);
-            const bool near_pos = (flat_dist_sq(t.pos, cue.pos) <= (kMergeDistU * kMergeDistU)) &&
+            const bool near_pos = ((mrdx * mrdx + mrdy * mrdy <= (kMergeDistU * kMergeDistU)) ||
+                                   (flat_dist_sq(t.pos, cue.pos) <= (kMergeDistU * kMergeDistU))) &&
                                   (std::fabs(t.pos.z - cue.pos.z) <= kMergeMaxDzU);
             const bool same_portal = (cue.portal_zone != kNoZone && t.portal_zone == cue.portal_zone &&
                                       cue.zone_id != kNoZone && t.zone_id == cue.zone_id);
@@ -501,13 +557,41 @@ public:
                 (t.kind == ThreatKind::kDamage) &&
                 (cue.kind == ThreatKind::kFootstep || cue.kind == ThreatKind::kGunfire) &&
                 (now_ms >= t.damage_blur_ms) && ((now_ms - t.damage_blur_ms) <= 1600);
+            const bool newly_directed = cue.directed_at_me && ((t.flags & kFlagDirectedAtMe) == 0u);
+            const float rdx = t.raw_x - in_raw.x;
+            const float rdy = t.raw_y - in_raw.y;
+#ifdef FORESIGHT_MUTANT_BLUR_SEED_USES_BLURRED_POS
+            const float latch_d2 = flat_dist_sq(t.pos, cue.pos);
+            (void)rdx;
+            (void)rdy;
+#else
+            const float latch_d2 = rdx * rdx + rdy * rdy;
+#endif
+#ifdef FORESIGHT_MUTANT_NO_FOOTSTEP_LATCH_120U
+            (void)newly_directed;
+            (void)latch_d2;
+            const bool latch_footstep = false;
+#else
+            const bool latch_footstep =
+                (t.kind == ThreatKind::kFootstep) && (cue.kind == ThreatKind::kFootstep) &&
+                (latch_d2 <= (kFootstepLatchRadiusU * kFootstepLatchRadiusU)) &&
+                (in_base < t.base_score * 1.15f) && !newly_directed;
+#endif
 #ifndef FORESIGHT_MUTANT_AUDIO_ERASES_DMG_BLUR
-            if (!keep_dmg_pos) {
+            if (!keep_dmg_pos && !latch_footstep) {
                 t.pos = cue.pos;
+                t.raw_x = in_raw.x;
+                t.raw_y = in_raw.y;
+                if (cue.kind == ThreatKind::kFootstep) ++t.latch_seq;
             }
 #else
             (void)keep_dmg_pos;
-            t.pos = cue.pos;
+            if (!latch_footstep) {
+                t.pos = cue.pos;
+                t.raw_x = in_raw.x;
+                t.raw_y = in_raw.y;
+                if (cue.kind == ThreatKind::kFootstep) ++t.latch_seq;
+            }
 #endif
             if (cue.kind == ThreatKind::kDamage) {
                 t.damage_blur_ms = now_ms;
@@ -521,7 +605,7 @@ public:
             t.clear_seen_ms = 0;
             t.buddy_glance_ms = 0;
             if (cue.subject_ent >= 0) t.subject_ent = cue.subject_ent;
-            if (cue.zone_id != kNoZone) t.zone_id = cue.zone_id;
+            if (!latch_footstep && cue.zone_id != kNoZone) t.zone_id = cue.zone_id;
             if (cue.portal_zone != kNoZone) t.portal_zone = cue.portal_zone;
             // Higher-severity kind wins (kDamage < kWhiz < kVanished < kFootstep < kGunfire)
             if (static_cast<std::uint8_t>(cue.kind) < static_cast<std::uint8_t>(t.kind)) {
@@ -564,6 +648,8 @@ public:
 
         ThreatTrack nt{};
         nt.pos = cue.pos;
+        nt.raw_x = in_raw.x;
+        nt.raw_y = in_raw.y;
         nt.vel_x = cue.vel_x;
         nt.vel_y = cue.vel_y;
         nt.last_seen_ms = now_ms;
@@ -571,6 +657,7 @@ public:
         nt.pause_used_ms = 0;
         nt.base_score = in_base;
         nt.score = in_base;
+        nt.latch_seq = 1u;
         nt.subject_ent = cue.subject_ent;
         nt.zone_id = cue.zone_id;
         nt.portal_zone = cue.portal_zone;
@@ -585,9 +672,11 @@ public:
     }
 
     // Buddy-kill 75% discount: full clear on Regular & below, 0.35 s safety glance on Veteran/Elite/Unc.
+    // Also clears orphan anonymous kWhiz tracks aligned with or near the dead victim so 1v1 kills keep full kill_tail.
     void on_enemy_death(bool on, int bot, int victim_ent, const V3& victim_pos,
                         const AllyInfo* allies, std::size_t ally_count,
-                        const SkillConfig& cfg, Counters& c) noexcept {
+                        const SkillConfig& cfg, Counters& c,
+                        const V3& bot_origin = V3{}, bool has_bot_origin = false) noexcept {
         if (!on || bot < 0 || bot >= kMaxBots) return;
         BotState& bs = bots_[static_cast<std::size_t>(bot)];
         bool ally_near_kill = false;
@@ -607,6 +696,33 @@ public:
                 if (bs.primary_idx == i) bs.primary_idx = -1;
                 continue;
             }
+#ifndef FORESIGHT_MUTANT_DEATH_KEEPS_OWN_WHIZ
+            if (has_bot_origin && t.kind == ThreatKind::kWhiz && t.subject_ent < 0 &&
+                finite3(bot_origin) && finite3(victim_pos)) {
+                const bool near_victim =
+                    (flat_dist_sq(t.pos, victim_pos) <= (kMergeDistU * kMergeDistU)) &&
+                    (std::fabs(t.pos.z - victim_pos.z) <= 110.0f);
+                bool aligned_ray = false;
+                const float vx = victim_pos.x - bot_origin.x;
+                const float vy = victim_pos.y - bot_origin.y;
+                const float tx = t.pos.x - bot_origin.x;
+                const float ty = t.pos.y - bot_origin.y;
+                const float vlen = std::sqrt(vx * vx + vy * vy);
+                const float tlen = std::sqrt(tx * tx + ty * ty);
+                if (vlen > 1.0f && tlen > 1.0f) {
+                    const float cos2d = (vx * tx + vy * ty) / (vlen * tlen);
+                    aligned_ray = (cos2d >= 0.94f);
+                }
+                if (near_victim || aligned_ray) {
+                    t = ThreatTrack{};
+                    if (bs.primary_idx == i) bs.primary_idx = -1;
+                    continue;
+                }
+            }
+#else
+            (void)bot_origin;
+            (void)has_bot_origin;
+#endif
             if (ally_near_kill && finite3(victim_pos) &&
                 flat_dist_sq(t.pos, victim_pos) <= (kBuddyKillRadiusU * kBuddyKillRadiusU) &&
                 std::fabs(t.pos.z - victim_pos.z) <= 110.0f) {
@@ -669,6 +785,23 @@ public:
         float focus_eff_score = -1.0f;
         int best_non_target_idx = -1;
         float best_non_target_score = -1.0f;
+        V3 best_non_target_pt{};
+        const float len3 = std::sqrt(
+            in.eye_fwd3_x * in.eye_fwd3_x + in.eye_fwd3_y * in.eye_fwd3_y + in.eye_fwd3_z * in.eye_fwd3_z);
+        float ef_x = 1.0f;
+        float ef_y = 0.0f;
+        float ef_z = 0.0f;
+        if (len3 > 1e-4f) {
+            ef_x = in.eye_fwd3_x / len3;
+            ef_y = in.eye_fwd3_y / len3;
+            ef_z = in.eye_fwd3_z / len3;
+        } else {
+            const float len2 = std::sqrt(in.eye_fwd_x * in.eye_fwd_x + in.eye_fwd_y * in.eye_fwd_y);
+            if (len2 > 1e-4f) {
+                ef_x = in.eye_fwd_x / len2;
+                ef_y = in.eye_fwd_y / len2;
+            }
+        }
         int active_n = 0;
 
         for (int i = 0; i < kMaxSlateSlots; ++i) {
@@ -826,9 +959,29 @@ public:
                 focus_eff_score = rank_sc;
                 focus_idx = i;
             }
-            if ((t.subject_ent < 0 || t.subject_ent != in.target_ent) && t.score > best_non_target_score) {
-                best_non_target_score = t.score;
-                best_non_target_idx = i;
+            if ((t.subject_ent < 0 || t.subject_ent != in.target_ent) &&
+                t.score >= kPostKillTransferMinScore && t.score > best_non_target_score) {
+                const V3 cand_pt{t.pos.x, t.pos.y, t.pos.z + 44.0f};
+                bool cone_ok = true;
+#ifndef FORESIGHT_MUTANT_COMPRESS_IGNORES_FRONT_CONE
+                if (in.front_cone_gate_on) {
+                    const float dx = cand_pt.x - in.eye.x;
+                    const float dy = cand_pt.y - in.eye.y;
+                    const float dz = cand_pt.z - in.eye.z;
+                    const float d3 = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const float dot3 = (d3 > 1e-4f) ? ((dx * ef_x + dy * ef_y + dz * ef_z) / d3) : 1.0f;
+                    cone_ok = (dot3 > 0.90f);
+                }
+#else
+                (void)ef_x;
+                (void)ef_y;
+                (void)ef_z;
+#endif
+                if (cone_ok) {
+                    best_non_target_score = t.score;
+                    best_non_target_idx = i;
+                    best_non_target_pt = cand_pt;
+                }
             }
         }
 
@@ -845,6 +998,8 @@ public:
             out.compress_kill_tail = true;
             out.kill_tail_confirm_ms = cfg.post_kill_confirm_ms;
 #endif
+            out.has_compress_threat_pt = true;
+            out.compress_threat_pt = best_non_target_pt;
             if (bs.last_transfer_ms != in.now_ms && (in.now_ms - bs.last_transfer_ms) > 250) {
                 bs.last_transfer_ms = in.now_ms;
                 ++c.post_kill_transfers;
@@ -867,6 +1022,8 @@ public:
                  ((top.subject_ent < 0 || top.subject_ent != in.target_ent) && top.score >= 65.0f));
 #endif
             if ((!in.has_target && !in.kill_tail_active) || lost_window_preempt) {
+                out.focus_kind = top.kind;
+                out.focus_zone = top.zone_id;
                 out.focus_pt = V3{top.pos.x, top.pos.y, top.pos.z + 44.0f};
                 if (lost_window_preempt) out.override_lost_look = true;
                 if (top.kind == ThreatKind::kDamage) {
@@ -1000,6 +1157,8 @@ public:
                         const ThreatTrack& tb = bs.tracks[static_cast<std::size_t>(flank_idx)];
                         out.sandwich_isolate = true;
                         out.attn_channel = (tb.kind == ThreatKind::kDamage) ? AttnChannel::kP0Damage : AttnChannel::kP1Ear;
+                        out.focus_kind = tb.kind;
+                        out.focus_zone = tb.zone_id;
                         out.focus_pt = V3{tb.pos.x, tb.pos.y, tb.pos.z + 44.0f};
                         out.want_pre_ads = in.weapon_allows_ads && (tb.kind != ThreatKind::kDamage);
                         ++c.sandwich_isolates;
@@ -1038,8 +1197,14 @@ public:
                     out.near_pre_ads = true;
                     out.want_pre_ads = true;
                     out.drop_sprint = true;
+                    const V3 df_pt{in.horizons.doorframe_pt.x, in.horizons.doorframe_pt.y,
+                                   in.horizons.doorframe_pt.z + 48.0f};
+                    out.has_near_doorframe_pt = true;
+                    out.near_doorframe_pt = df_pt;
                     if (out.attn_channel == AttnChannel::kNone || out.attn_channel == AttnChannel::kP4Corner) {
                         out.attn_channel = AttnChannel::kP4Corner;
+                        out.focus_kind = nt.kind;
+                        out.focus_zone = nt.zone_id;
                         if (nt.kind == ThreatKind::kVanished) {
                             const float vsq = nt.vel_x * nt.vel_x + nt.vel_y * nt.vel_y;
                             if (vsq > 1600.0f) {
@@ -1054,8 +1219,7 @@ public:
                                 out.focus_pt = V3{nt.pos.x, nt.pos.y, nt.pos.z + 46.0f};
                             }
                         } else {
-                            out.focus_pt = V3{in.horizons.doorframe_pt.x, in.horizons.doorframe_pt.y,
-                                              in.horizons.doorframe_pt.z + 48.0f};
+                            out.focus_pt = df_pt;
                         }
                     }
                     ++c.near_pre_ads;

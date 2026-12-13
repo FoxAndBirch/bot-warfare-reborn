@@ -102,6 +102,7 @@ enum class BotOp : int {
     kKitRefusedV1             = 422,
     kKitAskV1                 = 423,
     kKitSpawnedV1             = 424,
+    kBrainRideUavV1           = 425,
 
     // 500..599: FastMove bridge
     kFmOffV1                  = 500,
@@ -278,6 +279,7 @@ inline constexpr auto kOpTable = std::to_array<OpEntry>({
     {BotOp::kKitRefusedV1,             Subsystem::kBrain,      "kit_refused_v1"},
     {BotOp::kKitAskV1,                 Subsystem::kBrain,      "kit_ask_v1"},
     {BotOp::kKitSpawnedV1,             Subsystem::kBrain,      "kit_spawned_v1"},
+    {BotOp::kBrainRideUavV1,           Subsystem::kBrain,      "brain_ride_uav_v1"},
 
     // 500..599: FastMove
     {BotOp::kFmOffV1,                  Subsystem::kFastMove,   "fm_off_v1"},

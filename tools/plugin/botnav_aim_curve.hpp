@@ -1020,6 +1020,51 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
         (flinch_v2_on && !offhand_throw_active && eff_tier == VIEW_NONCOMBAT_LOOK && slot.recoil_plan.enabled != 0u);
     const float eff_flinch_p = offhand_throw_active ? 0.0f : slot.recoil_state.flinch_off_p;
     const float eff_flinch_y = offhand_throw_active ? 0.0f : slot.recoil_state.flinch_off_y;
+#ifndef BODY_MUTANT_PRONE_CLAMP_NO_SYNC
+    if (in.is_prone) {
+        // Prone / PM_LASTSTAND yaw/pitch clamp sync (0x41f4d0 -> 0x420d00):
+        // Engine limits proneDirection spin to 55 deg/s and clamps viewangles (+/-85 deg yaw, +/-45 deg pitch)
+        // when geometry blocks rotation. Pull st.live_view back within the engine's live clamp envelope so
+        // live_view and ps->delta_angles never wind up past the physical clamp.
+        constexpr float kProneYawSlackDeg = 3.0f;
+        constexpr float kPronePitchSlackDeg = 3.5f;
+        const float vk_p_off = apply_combat_vk
+            ? (slot.recoil_state.vk_pitch + slot.recoil_state.comp_pitch + eff_flinch_p)
+            : (apply_noncombat_flinch ? eff_flinch_p : 0.0f);
+        const float vk_y_off = apply_combat_vk
+            ? (slot.recoil_state.vk_yaw + slot.recoil_state.comp_yaw + eff_flinch_y)
+            : (apply_noncombat_flinch ? eff_flinch_y : 0.0f);
+        const float est_base_p = detail::clamp_pitch(detail::clamp_pitch(in.live_pitch) - vk_p_off);
+        const float est_base_y = detail::wrap_180(fastmove::angle_clamp_180(in.live_yaw) - vk_y_off);
+        const float dy_live = detail::wrap_180(st.live_view.yaw - est_base_y);
+        bool clamped_prone = false;
+        if (std::fabs(dy_live) > kProneYawSlackDeg) {
+            st.live_view.yaw = detail::wrap_180(
+                est_base_y + ((dy_live > 0.0f) ? kProneYawSlackDeg : -kProneYawSlackDeg));
+            if ((dy_live > 0.0f && st.live_view.wy > 0.0f) ||
+                (dy_live < 0.0f && st.live_view.wy < 0.0f)) {
+                st.live_view.wy = 0.0f;
+            }
+            clamped_prone = true;
+        }
+        const float dp_live = st.live_view.pitch - est_base_p;
+        if (std::fabs(dp_live) > kPronePitchSlackDeg) {
+            st.live_view.pitch = detail::clamp_pitch(
+                est_base_p + ((dp_live > 0.0f) ? kPronePitchSlackDeg : -kPronePitchSlackDeg));
+            if ((dp_live > 0.0f && st.live_view.wp > 0.0f) ||
+                (dp_live < 0.0f && st.live_view.wp < 0.0f)) {
+                st.live_view.wp = 0.0f;
+            }
+            clamped_prone = true;
+        }
+        if (clamped_prone &&
+            (st.phase == AIM_PHASE_BALLISTIC_FLICK ||
+             st.phase == AIM_PHASE_CORRECTIVE_SUBMOVE ||
+             st.phase == kAimPhasePanicBounce)) {
+            st.phase = AIM_PHASE_PURSUIT;
+        }
+    }
+#endif
     const float cmd_view_p = apply_combat_vk
         ? detail::clamp_pitch(st.live_view.pitch + slot.recoil_state.vk_pitch +
                               slot.recoil_state.comp_pitch + eff_flinch_p)

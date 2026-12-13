@@ -1,6 +1,6 @@
 # Bot Warfare Reborn: Features & Player Guide
 
-Bot Warfare Reborn (BWR) turns Call of Duty: Modern Warfare 3 (Plutonium IW5) private matches and dedicated servers into fast, believable lobbies powered by a native C++ AI engine (`botnav.dll` + `bottickfix.dll`), pre-baked 3D navigation across 59 maps, live Private Match lobby bots, and human-style combat intelligence.
+Bot Warfare Reborn (BWR) turns Call of Duty: Modern Warfare 3 (Plutonium IW5) private matches and dedicated servers into fast, believable lobbies powered by a native C++ AI engine (`botnav.dll` + `bottickfix.dll`), pre-baked 3D navigation across 66 maps, live Private Match lobby bots, and human-style combat intelligence.
 
 ---
 
@@ -18,7 +18,7 @@ Difficulty scales across five human-style axes (**Reflexes**, **Aim**, **Habits*
 | **Veteran** | Strong regular: crisp swings, reloads behind cover, cooks and dodges grenades, ducks Bouncing Betties, swaps sidearms cleanly, and counter-picks classes. |
 | **Elite** | Top of the scoreboard: fast, disciplined movement, sharp utility, coordinated trades, and repeat-camper memory. |
 | **Legend** | Human-limit pub star: tightest fair reaction timing (`~175 ms` Ready), smart windows/off-angles, explosive entry pressure for rushers, still cleanly beatable by flanks and timing. |
-| **Unc** | 20-year MW3 veteran: calm, grounded battledad playstyle. Slices corners with gun up near threats, zero jump-spam, never tilts under pressure, and favors classic grounded loadouts. |
+| **Unc** | Older, calmer, methodical player: slower raw reflexes paired with sharp map sense and patience. Slices corners with gun up near threats, zero jump-spam, never tilts under pressure, and favors classic grounded loadouts. |
 | **Unfair** | Arcade challenge mode off the human ladder: unclamped instant reactions and pinpoint aim. Excluded from Mixed lobbies. |
 | **Perfect Aim No Brain** | Laser aim paired with rookie-level positioning and habits. |
 
@@ -26,7 +26,7 @@ Difficulty scales across five human-style axes (**Reflexes**, **Aim**, **Habits*
 - **Believable Shooting, Real Hit-Flinch & Flankable Bots:** Incoming hits produce real viewkick flinch, off-axis ambushes force honest turn-and-reacquire timing instead of instant 180 snaps, and bots duck prone or break to cover under heavy open-field fire.
 - **Own-Team Level (`bots_skill_own_team`, default `Same`):** Tune your teammates independently from the enemy team in team-based modes (for example, *Legend* enemies with *Casual* teammates for a carry challenge). Automatically ignored in teamless modes (Free-for-All, Gun Game, One in the Chamber, Juggernaut); in **Infected**, infected players and bots automatically follow the enemy-team level once infected.
 - **Unc Cameo % (`bots_skill_unc_cameo`, default `50%`):** Control how often *Mixed* lobbies spawn up to two *Unc* cameos (from `0%` to `100%`).
-- **Difficulty-Matched Bot Levels (`bots_loadout_rank`, default `Match Skill`):** Bots automatically receive realistic ranks and prestige icons matched to their skill tier (fresh non-prestige recruits for *Rookie*, rising prestiges through *Regular* and *Veteran*, high prestiges and Master Prestige icons for *Elite*, *Legend*, and *Unc*). Prefer random ranks, Prestige 20, or matching your own rank? Switch **Bot Ranks** and **Bot Prestige** anytime under **Teams & Difficulty**. Scoreboard ranks and badges stay synced across map loads and round-based modes like Search & Destroy.
+- **Difficulty-Matched Bot Levels (`bots_loadout_rank`, default `Match Skill`):** Bots automatically receive realistic ranks and prestige icons matched to their skill tier (fresh non-prestige recruits for *Rookie*, rising prestiges through *Regular* and *Veteran*, high prestiges and Master Prestige icons for *Elite* and *Legend*, and a broad mix of non-prestige to mid/high-prestige ranks for *Unc*). Prefer random ranks, Prestige 20, or matching your own rank? Switch **Bot Ranks** and **Bot Prestige** anytime under **Teams & Difficulty**. Scoreboard ranks and badges stay synced across map loads and round-based modes like Search & Destroy.
 - **Backward Compatibility:** Legacy numeric `bots_skill 0..4` configs (`0=Mixed`, `1=Casual`, `2=Regular`, `3=Veteran`, `4=Unfair`) and text aliases (`easiest`, `easy`, `medium`, `hard`, `hardest`) continue to work automatically.
 
 ### B. Live Private Match Lobby Bots
@@ -65,14 +65,14 @@ Bots read real objective states and play each mode like players who know the rul
 - **Directional 3D Hearing, Quiet Approaches & Ambush Holds:** Sound travels through doorways, corners, and landings, respecting Dead Silence, SitRep Pro, gunfire masking, and flashbang deafness. Skilled bots drop sprint, slice corners quietly when closing in, and hold crouched or prone room ambushes when anticipating incoming threats.
 - **Sky Shadow Cover & Anti-Air:** Pre-baked roof-shadow data lets bots shelter indoors under enemy AC-130s, Reapers, and Choppers, while anti-air classes, opportunistic UAV Stinger takedowns, and piloted streaks (Predator, Reaper, AC-130, Remote Turret, Recon/Assault Drones) keep airspace lively.
 
-### F. Push Corner Clearing & 59-Map Native Navigation
+### F. Push Corner Clearing & 66-Map Native Navigation
 - **Fluid 3 ms Movement, Stance-Aware Routing & Corner Clearing:** `bottickfix.dll` runs bot movement at a smooth 3 ms step rate while Push Corner Clearing lets bots pre-aim dangerous corners, doorways, and side-edges naturally as they advance. Stance-aware A* crouch pricing, late-crouch entry, per-cell crouch headroom, and strict 18-unit step-up clearance keep bots flowing cleanly through low overhangs and tight geometry without snagging.
-- **Complete 59-Map Pre-Baked Roster (41 Built-In + 18 Community Forum Ports):** BWR ships pre-baked bot navigation data only (polygon floor meshes, jump/mantle/ladder links, low cover, elevated window vantages, off-angles, and roof-shadow cover; never map `.ff` files), with graceful fallback on custom maps or installs missing DLC packs:
+- **Complete 66-Map Pre-Baked Roster (41 Built-In + 25 Community Forum Ports):** BWR ships pre-baked bot navigation data only (polygon floor meshes, jump/mantle/ladder links, low cover, elevated window vantages, off-angles, and roof-shadow cover; never map `.ff` files), with graceful fallback on custom maps or installs missing DLC packs:
   - **16 MW3 Launch Maps:** *Arkaden*, *Bakaara*, *Bootleg*, *Carbon*, *Dome*, *Downturn*, *Fallen*, *Hardhat*, *Interchange*, *Lockdown*, *Mission*, *Outpost*, *Resistance*, *Seatown*, *Underground*, and *Village*.
   - **13 MW3 DLC Maps:** *Black Box*, *Boardwalk*, *Decommission*, *Foundation*, *Gulch*, *Liberation*, *Oasis*, *Off Shore*, *Overwatch*, *Parish*, *Piazza*, *Sanctuary*, and *Terminal*.
   - **7 MW3 Face Off Maps:** *Aground*, *Erosion*, *Getaway*, *Intersection*, *Lookout*, *U-Turn*, and *Vortex*.
   - **5 Plutonium IW5 Built-In Classics:** *Favela*, *Highrise*, *Rust*, *Skidrow*, and *Nuketown* (included automatically with Plutonium IW5).
-  - **18 Optional Community Forum Ports (MW2 & CoD4 Classics):** *Afghan*, *Bailout*, *Carnival*, *Crash*, *Derail*, *Estate*, *Fuel*, *Invasion*, *Karachi*, *Overgrown*, *Salvage*, *Scrapyard*, *Storm*, *Sub Base*, *Trailer Park*, *Underpass*, *Vacant*, and *Wasteland*. Download the map `.ff` files you want from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) and drop each map folder into `%LOCALAPPDATA%\Plutonium\storage\iw5\usermaps\` for instant out-of-the-box bot support.
+  - **25 Optional Community Forum Ports (MW2 & CoD4 Classics):** *Afghan*, *Ambush*, *Bailout*, *Carnival*, *Countdown*, *Crash*, *Creek*, *Crossfire*, *Derail*, *District*, *Downpour*, *Estate*, *Fuel*, *Invasion*, *Karachi*, *Overgrown*, *Salvage*, *Scrapyard*, *Shipment*, *Storm*, *Sub Base*, *Trailer Park*, *Underpass*, *Vacant*, and *Wasteland*. Download the map `.ff` files you want from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) and drop each map folder into `%LOCALAPPDATA%\Plutonium\storage\iw5\usermaps\` for instant out-of-the-box bot support.
 - **Day-1 Custom Map Support (`usermaps/`):** Drop baked bot navigation files into `usermaps/<map>/botnav/` and BWR loads them automatically ahead of stock folders. Pick installed custom maps directly from the **Custom Map** selector in **PRIVATE MATCH -> BOT WARFARE** (survives Game Setup mode/recipe edits and resets if you pick a new stock map) or from end-of-match **Next Match**, with friendly display names for classic MW2/CoD4 codenames. Unbaked custom maps boot cleanly with a one-time in-game notice so you always know when a map needs baking.
 
 ---

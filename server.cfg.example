@@ -10,7 +10,7 @@
 //      DedicatedServer.zip are present in your server folder:
 //        - plugins/botnav.dll
 //        - plugins/botnav.dedicated        (arms botnav on dedicated servers)
-//        - plugins/botnav/<map>.*          (59-map nav data + botchat.default.txt)
+//        - plugins/botnav/<map>.*          (66-map nav data + botchat.default.txt)
 //        - plugins/bottickfix.dll
 //        - plugins/bottickfix.dedicated    (arms 3 ms bot tick rate)
 //        - storage/iw5/z_svr_bots.iwd
@@ -92,5 +92,5 @@ set bots_banter_crossfire "1"   // Bots reply to each other (one hop max)
 set bots_banter_global_cooldown "8" // Seconds between any two bot messages (2 default; 8-15 for full lobbies)
 
 // --- Optional: Map Rotation -------------------------------------------------
-// Edit to taste; all 59 stock, DLC, Face Off, and ported classic maps ship pre-baked.
+// Edit to taste; all 66 stock, DLC, Face Off, and ported classic maps ship pre-baked.
 set sv_maprotation "dsr TDM_default map mp_dome map mp_seatown map mp_favela map mp_paris map mp_terminal_cls"

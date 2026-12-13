@@ -69,7 +69,7 @@ enum class Type : std::uint8_t {
     BeliefDamage, BeliefClearKillboxes, BrainLivingCfg, BrainBuddyMeta, BeliefThreatCue,
     BrainSkillProfile, BrainPreset, BrainModeCtx, BrainCarrierPing, BrainHumanCtx,
     BrainNadeTempo, BrainUtilCtx, BrainOrdHitmarker, BrainVantageMask, BrainChokeCommit, GapEchelon,
-    BrainFloorProject, MoverPointStance,
+    BrainFloorProject, MoverPointStance, MoverAbortLink,
     Count
 };
 constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNames{
@@ -93,7 +93,7 @@ constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNa
     "belief_damage", "belief_clear_killboxes", "brain_living_cfg", "brain_buddy_meta", "belief_threat_cue",
     "brain_skill_profile", "brain_preset", "brain_mode_ctx", "brain_carrier_ping", "brain_human_ctx",
     "brain_nade_tempo", "brain_util_ctx", "brain_ord_hitmarker", "brain_vantage_mask", "brain_choke_commit",
-    "gap_echelon", "brain_floor_project", "mover_point_stance"};
+    "gap_echelon", "brain_floor_project", "mover_point_stance", "mover_abort_link"};
 
 using BrainVec = botbrain::Vec3f;
 using BeliefVec = botnav::belief::Vec3f;
@@ -507,6 +507,7 @@ template <class V> constexpr void fields(V& v, botbrain::BotBrainIn& m) {
     v("blocking_teammate", m.blocking_teammate); v("blocked_mate_ent", m.blocked_mate_ent);
     v("blocked_mate_pos", m.blocked_mate_pos); v("blocking_mate_ms", m.blocking_mate_ms);
     v("oor_stalk_zone", m.oor_stalk_zone);
+    v("on_ladder", m.on_ladder); v("recent_upward_climb", m.recent_upward_climb);
 }
 template <class V> constexpr void fields(V& v, BrainDecide& m) { v("ent", m.ent); v.part("in.", m.in); }
 template <class V> constexpr void fields(V& v, Shot& m) {

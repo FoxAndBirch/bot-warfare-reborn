@@ -87,9 +87,36 @@ inline bool is_valid_bot_name(const std::string& s) {
     return true;
 }
 
+inline int find_lean_family_idx(const char* family_name) {
+    if (!family_name) return -1;
+    for (int i = 0; i < kLeanFamilyCount; ++i) {
+        if (std::string(kLeanFamilyNames[i]) == family_name) return i;
+    }
+    return -1;
+}
+
+// Exact match to _bot_personality.gsc::bot_is_femboy_name(): true iff lowercased name contains
+// any of the 7 femboy-family fragments (including the reserved "nasenbluten" owner handle).
+inline bool is_femboy_name(const std::string& name) {
+    const std::string low = ascii_lower(name);
+    static constexpr const char* kFemboyFrags[] = {
+        "uwu", "owo", "nya", "fox", "cat", "_boy", "nasenbluten",
+    };
+    for (const char* frag : kFemboyFrags) {
+        if (low.find(frag) != std::string::npos) return true;
+    }
+    return false;
+}
+
 // Classify a name into its strongest _bot_personality.gsc lean family (0..kLeanFamilyCount-1),
-// or -1 for neutral (no lean fragment matched). Matches _bot_personality.gsc:2525 tolower+substr.
+// or -1 for neutral (no lean fragment matched). Matches _bot_personality.gsc:2525 tolower+substr,
+// with femboy-family fragments (including "nasenbluten") strictly taking priority so C++ and GSC
+// enforce an exact 1-to-1 binding between femboy names and the femboy personality.
 inline int classify_name_family(const std::string& name) {
+    if (is_femboy_name(name)) {
+        const int fem_idx = find_lean_family_idx("femboy");
+        if (fem_idx >= 0) return fem_idx;
+    }
     const std::string low = ascii_lower(name);
     int best_fam = -1;
     int best_mult = 0;
@@ -102,14 +129,6 @@ inline int classify_name_family(const std::string& name) {
         }
     }
     return best_fam;
-}
-
-inline int find_lean_family_idx(const char* family_name) {
-    if (!family_name) return -1;
-    for (int i = 0; i < kLeanFamilyCount; ++i) {
-        if (std::string(kLeanFamilyNames[i]) == family_name) return i;
-    }
-    return -1;
 }
 
 inline std::vector<std::string> parse_bots_txt_lines(const std::string& raw) {
@@ -759,31 +778,35 @@ inline uint64_t make_session_seed(const std::string& nonce) {
 
 // Generate `count` unique, natural-feeling bot names interleaved in 12-slot blocks:
 // each 12-bot lobby gets 7 neutral (~58%) + 5 distinct lean-family (~42%) slots,
-// cycling smoothly across all 19 _bot_personality.gsc lean families over the full roster.
-// Optional `femboy_chance_pct` mirrors bots_personality_femboy (0..100, or -1 for default):
-//   - 0      : suppresses femboy-lean slots so femboy names don't appear when disabled
-//   - >= 50  : guarantees 1 unmistakable femboy-lean slot inside the first 12-bot lobby
-//   - else   : standard uniform deck cycling across all 19 families
+// cycling smoothly across the non-femboy _bot_personality.gsc lean families over the full roster.
+// `femboy_chance_pct` mirrors bots_personality_femboy (0..100, or < 0 for default 10%):
+//   - Rolls a single match-level coin ONCE per roster/lobby/shuffle with probability fpct%.
+//   - Always excludes femboy_fam from the normal lean_deck so a lobby NEVER gets >= 2 femboy names.
+//   - When the coin lands true, injects EXACTLY ONE femboy_fam slot at a random position inside
+//     [0, min(12, count, femboy_window) - 1] (so 6-bot, 8-bot, and 17-bot lobbies all receive it).
+//   - When the coin lands false, suppresses all femboy names (including owner "nasenbluten").
 inline GeneratedRoster generate_session_roster(
     size_t count,
     const std::vector<std::string>& owner_names,
     int owner_share_pct,
     uint64_t seed,
-    int femboy_chance_pct = -1) {
+    int femboy_chance_pct = -1,
+    size_t femboy_window = 0) {
     GeneratedRoster out;
     std::mt19937_64 rng(seed);
     const int pct = std::clamp(owner_share_pct, 0, 100);
     const int total_buckets = kLeanFamilyCount + 1;  // 19 lean families + 1 neutral = 20
     const int femboy_fam = find_lean_family_idx("femboy");
-    const bool suppress_femboy = (femboy_fam >= 0 && femboy_chance_pct == 0);
-    const bool guarantee_femboy_first12 = (femboy_fam >= 0 && femboy_chance_pct >= 50);
+    const int fpct = (femboy_chance_pct < 0) ? 10 : std::clamp(femboy_chance_pct, 0, 100);
+    const bool allow_femboy = (femboy_fam >= 0) && (fpct > 0) &&
+                              (static_cast<int>(rng() % 100ULL) < fpct);
 
     // Partition owner names by lean family and shuffle each bucket
     std::vector<std::vector<std::string>> owner_by_bucket(total_buckets);
     for (const auto& nm : owner_names) {
         if (!is_valid_bot_name(nm)) continue;
         const int fam = classify_name_family(nm);
-        if (suppress_femboy && fam == femboy_fam) continue;
+        if (!allow_femboy && fam == femboy_fam) continue;
         const int b = (fam >= 0 && fam < kLeanFamilyCount) ? fam : kLeanFamilyCount;
         owner_by_bucket[b].push_back(nm);
     }
@@ -791,7 +814,8 @@ inline GeneratedRoster generate_session_roster(
         std::shuffle(vec.begin(), vec.end(), rng);
     }
 
-    // Build a deck of shuffled lean family permutations so families cycle cleanly without repeats
+    // Build a deck of shuffled non-femboy lean family permutations so families cycle cleanly
+    // without repeats and normal lean slots NEVER draw femboy_fam.
     std::vector<int> lean_deck;
     size_t lean_pos = 0;
     auto next_lean_family = [&](int skip_fam = -1) -> int {
@@ -800,7 +824,7 @@ inline GeneratedRoster generate_session_roster(
                 lean_deck.clear();
                 lean_deck.reserve(kLeanFamilyCount);
                 for (int f = 0; f < kLeanFamilyCount; ++f) {
-                    if (suppress_femboy && f == femboy_fam) continue;
+                    if (f == femboy_fam) continue;
                     lean_deck.push_back(f);
                 }
                 std::shuffle(lean_deck.begin(), lean_deck.end(), rng);
@@ -813,29 +837,50 @@ inline GeneratedRoster generate_session_roster(
     };
 
     // Each 12-slot block has 5 distinct lean families + 7 neutral slots, shuffled within the block.
+    // When allow_femboy is true, inject EXACTLY ONE femboy_fam slot inside the first lobby window
+    // [0, min(12, count, femboy_window) - 1] so small (6-bot/8-bot) and full lobbies both get it.
+    const size_t raw_win = (femboy_window > 0) ? femboy_window : count;
+    const size_t first_win = std::min<size_t>(12, std::min<size_t>(count, raw_win));
     std::vector<int> bucket_order;
     bucket_order.reserve(count + 24);
     bool first_block = true;
     while (bucket_order.size() < count + 24) {
         std::vector<int> block;
         block.reserve(12);
-        if (first_block && guarantee_femboy_first12) {
+        if (first_block && allow_femboy && first_win > 0) {
             block.push_back(femboy_fam);
             for (int k = 0; k < 4; ++k) block.push_back(next_lean_family(femboy_fam));
         } else {
             for (int k = 0; k < 5; ++k) block.push_back(next_lean_family());
         }
-        first_block = false;
         for (int n = 0; n < 7; ++n) block.push_back(kLeanFamilyCount);
         std::shuffle(block.begin(), block.end(), rng);
+        if (first_block && allow_femboy && first_win > 0 && first_win < block.size()) {
+            size_t fpos = block.size();
+            for (size_t i = 0; i < block.size(); ++i) {
+                if (block[i] == femboy_fam) {
+                    fpos = i;
+                    break;
+                }
+            }
+            if (fpos < block.size() && fpos >= first_win) {
+                const size_t dst = static_cast<size_t>(rng() % first_win);
+                std::swap(block[fpos], block[dst]);
+            }
+        }
+        first_block = false;
         for (int b : block) bucket_order.push_back(b);
     }
 
     std::set<std::string> used_lower;
+    bool femboy_emitted = false;
     size_t idx = 0;
     while (out.names.size() < count && idx < bucket_order.size() * 4) {
-        const int bucket = bucket_order[idx % bucket_order.size()];
+        int bucket = bucket_order[idx % bucket_order.size()];
         ++idx;
+        if (bucket == femboy_fam && (!allow_femboy || femboy_emitted)) {
+            bucket = kLeanFamilyCount;
+        }
 
         std::string pick;
         bool from_owner = false;
@@ -865,6 +910,9 @@ inline GeneratedRoster generate_session_roster(
         }
 
         if (!pick.empty()) {
+            if (bucket == femboy_fam || is_femboy_name(pick)) {
+                femboy_emitted = true;
+            }
             used_lower.insert(ascii_lower(pick));
             out.names.push_back(std::move(pick));
             if (from_owner) ++out.owner_mixed_count;

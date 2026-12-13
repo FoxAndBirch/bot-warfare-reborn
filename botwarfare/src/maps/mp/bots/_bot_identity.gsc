@@ -122,7 +122,7 @@ identity_difficulty_bracket( tier_name )
     }
     else if ( needle == "unc" )
     {
-        b.rank_min = 54; b.rank_max = 79; b.prestige_min = 9; b.prestige_max = 10;
+        b.rank_min = 34; b.rank_max = 79; b.prestige_min = 0; b.prestige_max = 10;
     }
     else if ( needle == "unfair" || needle == "aim_only" ||
               needle == "perfect aim no brain" || needle == "perfect aim, no brain" )

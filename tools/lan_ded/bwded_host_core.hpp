@@ -36,6 +36,7 @@ struct SessionLayout {
     fs::path storage;
     fs::path bundle_dir;   // plugins/bwded/
     fs::path manifest;     // plugins/bwded/manifest.json
+    fs::path data_manifest; // plugins/bwded/data_manifest.json (dual-manifest v2 Map Data Pack)
     fs::path nextmatch_json; // plugins/bwded/nextmatch.json (optional bots_nm_* table)
     fs::path host_ini;     // plugins/bwded/host.ini (optional local queue_state path)
 
@@ -82,6 +83,7 @@ inline SessionLayout make_layout(const fs::path& root, int port, const std::stri
     l.storage = root / "storage" / "iw5";
     l.bundle_dir = l.plugins / "bwded";
     l.manifest = l.bundle_dir / "manifest.json";
+    l.data_manifest = l.bundle_dir / "data_manifest.json";
     l.nextmatch_json = l.bundle_dir / "nextmatch.json";
     l.host_ini = l.bundle_dir / "host.ini";
 
@@ -582,6 +584,11 @@ inline bool build_server_args(const SessionLayout& l, const SessionRequest& req,
 }
 
 struct Manifest {
+    int version = 1;
+    std::string core_version;
+    int min_map_data_version = 0;
+    int map_data_version = 0;
+    bool has_data_manifest = false;
     std::map<std::string, std::string> files;  // relative under plugins/bwded/ -> sha256 hex
     uint64_t total_bytes = 0;  // every listed file's size: at least what a session copies
 };
@@ -601,9 +608,26 @@ inline std::string data_entry_name(const std::string& rel) {
     return name;
 }
 
+inline bool is_safe_manifest_rel_path(const std::string& rel) {
+    if (rel.empty() || rel.size() > 128) return false;
+    if (rel.front() == '/' || rel.front() == '\\' || rel.back() == '/' || rel.back() == '\\') return false;
+    if (rel.find("..") != std::string::npos) return false;
+    if (rel.find('\\') != std::string::npos || rel.find(':') != std::string::npos) return false;
+    if (rel.rfind("data/", 0) == 0) {
+        return !data_entry_name(rel).empty();
+    }
+    if (rel.find('/') != std::string::npos) return false;
+    if (rel.front() == '.' || rel.back() == '.') return false;
+    for (const char c : rel) {
+        if (!std::isalnum(static_cast<unsigned char>(c)) && c != '_' && c != '-' && c != '.') return false;
+    }
+    return true;
+}
+
 // Every listed file is checked, whatever map the session starts on: a Next match pick can load any bundled map, and
 // botnav looks for a map's files again at every level start. A missing or damaged file of
 // any map refuses the session. A file that the manifest does not list (a map without .bvo1 or .nav) is not needed.
+// Supports both legacy v1 single manifest.json and v2 dual-manifest (manifest.json + data_manifest.json).
 inline bool load_and_verify_manifest(const SessionLayout& l, Manifest* out, std::string* err) {
     std::string text;
     if (!read_file_text(l.manifest, &text)) {
@@ -615,26 +639,100 @@ inline bool load_and_verify_manifest(const SessionLayout& l, Manifest* out, std:
         if (err) *err = "malformed manifest.json";
         return false;
     }
+    const int mf_version = static_cast<int>(j.int_or("version", 1));
+    if (mf_version != 1 && mf_version != 2) {
+        if (err) *err = "unsupported manifest.json version: " + std::to_string(mf_version);
+        return false;
+    }
     const auto fit = j.obj.find("files");
+    if (mf_version == 2 && (fit == j.obj.end() || fit->second.type != JsonVal::kObj)) {
+        if (err) *err = "malformed manifest.json: missing files map";
+        return false;
+    }
     const auto& map_obj = (fit != j.obj.end() && fit->second.type == JsonVal::kObj)
                           ? fit->second.obj : j.obj;
     Manifest m;
+    m.version = mf_version;
+    m.core_version = j.str_or("core_version", "");
+    m.min_map_data_version = static_cast<int>(j.int_or("min_map_data_version", 0));
     for (const auto& [rel, val] : map_obj) {
-        if (val.type != JsonVal::kStr) continue;
-        if (rel.find("..") != std::string::npos ||
-            (rel.rfind("data/", 0) == 0 && data_entry_name(rel).empty())) {
+        if (val.type != JsonVal::kStr) {
+            if (mf_version == 2) {
+                if (err) *err = "malformed manifest.json hash for: " + rel;
+                return false;
+            }
+            continue;
+        }
+        if (!is_safe_manifest_rel_path(rel)) {
             if (err) *err = "unsafe manifest path: " + rel;
             return false;
         }
         m.files[rel] = val.s;
     }
-    // Required files in bundle
+    // Required Core files in bundle
     for (const char* req_file : {"botnav.dll.bin", "botplay_adapter.gsc"}) {
         if (m.files.find(req_file) == m.files.end()) {
             if (err) *err = std::string("manifest missing required entry: ") + req_file;
             return false;
         }
     }
+
+    // Dual-manifest (v2): merge plugins/bwded/data_manifest.json when present (required for v2).
+    std::error_code dm_ec;
+    const bool has_dm = !l.data_manifest.empty() && fs::is_regular_file(l.data_manifest, dm_ec);
+    if (mf_version == 2 && !has_dm) {
+        if (err) *err = "Map Data Pack missing - run Bot Warfare Reborn Updater to download map data.";
+        return false;
+    }
+    if (has_dm) {
+        std::string dm_text;
+        if (!read_file_text(l.data_manifest, &dm_text)) {
+            if (err) *err = "could not read data_manifest.json under plugins/bwded/";
+            return false;
+        }
+        JsonVal dj;
+        if (!json_parse(dm_text, &dj) || dj.type != JsonVal::kObj) {
+            if (err) *err = "malformed data_manifest.json";
+            return false;
+        }
+        const int dm_ver = static_cast<int>(dj.int_or("version", 1));
+        if (dm_ver != 1) {
+            if (err) *err = "unsupported data_manifest.json version: " + std::to_string(dm_ver);
+            return false;
+        }
+        const auto dfit = dj.obj.find("files");
+        if (dfit == dj.obj.end() || dfit->second.type != JsonVal::kObj) {
+            if (err) *err = "malformed data_manifest.json: missing files map";
+            return false;
+        }
+        m.has_data_manifest = true;
+        m.map_data_version = static_cast<int>(dj.int_or("map_data_version", 0));
+        if (m.min_map_data_version > 0 && m.map_data_version < m.min_map_data_version) {
+            if (err) {
+                *err = "Map Data Pack outdated (v" + std::to_string(m.map_data_version) +
+                       ", requires v" + std::to_string(m.min_map_data_version) +
+                       ") - run Bot Warfare Reborn Updater.";
+            }
+            return false;
+        }
+        for (const auto& [rel, val] : dfit->second.obj) {
+            if (val.type != JsonVal::kStr || val.s.empty()) {
+                if (err) *err = "malformed data_manifest.json hash for: " + rel;
+                return false;
+            }
+            const bool allowed = (rel == "nextmatch.json") || !data_entry_name(rel).empty();
+            if (!allowed || !is_safe_manifest_rel_path(rel)) {
+                if (err) *err = "unsafe data_manifest path: " + rel;
+                return false;
+            }
+            if (m.files.find(rel) != m.files.end()) {
+                if (err) *err = "duplicate manifest entry in data_manifest.json: " + rel;
+                return false;
+            }
+            m.files[rel] = val.s;
+        }
+    }
+
     // The text goes into the popup, so it is short and names the file.
     for (const auto& [rel, want_sha] : m.files) {
         const fs::path fp = l.bundle_dir / rel;
@@ -866,20 +964,34 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
 
     // 3. Every bundled map's data and botchat.default.txt into plugins/botnav/, as plain copies. preflight has checked
     // each file's hash. They stay until take_out removes the whole folder, so a later map finds its own.
+    // Core-owned botchat.default.txt lives at plugins/bwded/botchat.default.txt (v2), with backwards-compatible
+    // fallback if a legacy v1 manifest lists data/botchat.default.txt.
     fs::create_directories(l.data_dir, ec);
     std::vector<std::string> data_names;
+    bool has_data_botchat = false;
     for (const auto& entry : manifest.files) {
         const std::string name = data_entry_name(entry.first);
-        if (!name.empty()) data_names.push_back(name);
+        if (!name.empty()) {
+            data_names.push_back(name);
+            if (name == "botchat.default.txt") has_data_botchat = true;
+        }
     }
-    step("placing " + std::to_string(data_names.size()) + " data files in botnav/");
+    const bool has_root_botchat = manifest.files.find("botchat.default.txt") != manifest.files.end();
+    const size_t total_copy_count = data_names.size() + ((has_root_botchat && !has_data_botchat) ? 1u : 0u);
+    step("placing " + std::to_string(total_copy_count) + " data files in botnav/");
     for (const auto& name : data_names) {
         if (!fs::copy_file(l.bundle_dir / "data" / name, l.data_dir / name, ec) || ec) {
             if (err) *err = "Could not copy data/" + name + (ec ? ": " + ec.message() : std::string());
             return false;
         }
     }
-    step("placed " + std::to_string(data_names.size()) + " data files in botnav/");
+    if (has_root_botchat && !has_data_botchat) {
+        if (!fs::copy_file(l.bundle_dir / "botchat.default.txt", l.data_dir / "botchat.default.txt", ec) || ec) {
+            if (err) *err = "Could not copy botchat.default.txt" + (ec ? ": " + ec.message() : std::string());
+            return false;
+        }
+    }
+    step("placed " + std::to_string(total_copy_count) + " data files in botnav/");
 
     // 3b. peekstub switch inside plugins/botnav/ (removed automatically when botnav/ goes out)
     if (!write_file_atomic(l.peekstub_switch, "")) {
@@ -985,10 +1097,13 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
                 }
             }
         }
+        // When lobby_names is non-empty, bwded.dll already rolled the single match femboy coin;
+        // suppress femboy names in trailing padding lines so mid-match fill bumps never add a second femboy.
+        const int pad_femboy_pct = lobby_names.empty() ? femboy_pct : 0;
         if (req.random_names) {
             const GeneratedRoster roster = generate_session_roster(
                 kDefaultRosterSize, owner_names, req.owner_name_share_pct,
-                make_session_seed(req.nonce), femboy_pct);
+                make_session_seed(req.nonce), pad_femboy_pct);
             for (const auto& nm : roster.names) {
                 if (final_names.size() >= kDefaultRosterSize) break;
                 if (used_lower.insert(ascii_lower(nm)).second) {
@@ -996,15 +1111,25 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
                 }
             }
         } else {
+            const int femboy_fam = find_lean_family_idx("femboy");
+            const int fpct = (pad_femboy_pct < 0) ? 10 : std::clamp(pad_femboy_pct, 0, 100);
+            std::mt19937_64 pad_rng(make_session_seed(req.nonce) ^ 0x51525354ULL);
+            const bool allow_pad_fem = (femboy_fam >= 0) && (fpct > 0) &&
+                                       (static_cast<int>(pad_rng() % 100ULL) < fpct);
+            bool pad_fem_used = false;
             for (const auto& nm : owner_names) {
                 if (final_names.size() >= kDefaultRosterSize) break;
+                const bool is_fem = (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam);
+                if (is_fem && (!allow_pad_fem || pad_fem_used)) continue;
                 if (used_lower.insert(ascii_lower(nm)).second) {
+                    if (is_fem) pad_fem_used = true;
                     final_names.push_back(nm);
                 }
             }
             if (final_names.size() < 18) {
                 const GeneratedRoster fill_roster = generate_session_roster(
-                    kDefaultRosterSize, {}, 0, make_session_seed(req.nonce), femboy_pct);
+                    kDefaultRosterSize, {}, 0, make_session_seed(req.nonce),
+                    (allow_pad_fem && !pad_fem_used) ? 100 : 0);
                 for (const auto& nm : fill_roster.names) {
                     if (final_names.size() >= kDefaultRosterSize) break;
                     if (used_lower.insert(ascii_lower(nm)).second) {

@@ -1,60 +1,72 @@
 # Bot Warfare Reborn (BWR)
 
-**Real MW3 multiplayer energy, offline or on your own server. Native C++ AI bots for Call of Duty: Modern Warfare 3 (Plutonium IW5).**
+**Lively MW3 multiplayer bot lobbies, offline or on your own server for Call of Duty: Modern Warfare 3 (Plutonium IW5).**
 
-Drop into a full Private Match lobby, watch bots trickle in with real names, ranks, and prestige icons, hit **START GAME**, and play against AI that actually vaults ledges, slices corners, cooks grenades, calls in air support, ducks under roofs when a Reaper rolls overhead, and fights for every objective across **59 pre-baked maps**.
+![Bot Warfare Reborn gameplay showcase](assets/hero.webp)
 
----
+A variety of systems allow bots to express a range of behaviours that you haven't experienced from MW3 bots before. They experience real recoil, hear real sounds and work off information available to them and the team, with which they model their internal understanding of a match. They can influence each other and coordinate pushes and holds together. Bots can dynamically throw grenades and evade killstreaks based on their understanding of a map, and this mod comes with support for **66 pre-baked Maps** including DLC and community-made MW2 and CoD4 maps from the forum. (Map files have to be owned or downloaded from the Forum.)
 
-## Online & Anti-Cheat Safety (Read First)
-
-> **LAN & Dedicated Server Only: Built to Protect Your Account**
->
-> - **Zero injectors, zero cheats:** BWR uses no external memory injection (`CreateRemoteThread`, `WriteProcessMemory`, etc.). Every plugin loads strictly through Plutonium's official `plutonium-sdk` loader.
-> - **Server-only native AI:** `botnav.dll` and `bottickfix.dll` run **exclusively inside dedicated servers** and hard-refuse any game client process.
-> - **Online mode stays untouched:** Local Bot Server play is designed strictly for **Plutonium LAN mode** and **dedicated servers**. In Online mode, the Bot Server stays completely inactive so your account is never put at risk.
-> - **Verify your download:** Every official GitHub Release ships with `SHA256SUMS.txt` so you can verify every installer and binary before running it.
+You can play alone from a Private Match lobby, join up with friends via LAN or host the bots on a dedicated server. Bots can be configured right in the Private Match lobby screen or via the configuration files on a server. During a live match you can change the bots' configuration by pressing `N` to open the in-game menu.
 
 ---
 
 ## What Makes BWR Different
 
-- **Live Private Match Lobby Bots:** Bots trickle straight into your Private Match lobby with real names, difficulty-matched levels, prestige icons, and a live player counter. Hit **Shuffle Lobby** for a fresh roster, press **START GAME**, and those exact same bots load straight into your match.
-- **6-Tier Difficulty + `Unc` + Own-Team Level:** Scale bots from *Rookie* up to *Legend* across five human skill axes (Reflexes, Aim, Habits, Game Sense, and Steadiness) with zero wallhacks. Low-skill bots play with approachable Beginner Bad Hands panic aim, while high tiers stay sharp yet cleanly flankable. Try **`Unc`** (calm 20-year MW3 veteran who slices corners and never jump-spams), tune **Unc Cameo %** in *Mixed* lobbies, or set your own team's skill independently with **Own-Team Level**. Bot ranks and prestige icons scale automatically with their difficulty tier.
-- **Believable Gunplay, Hit-Flinch & Tactical Foresight:** Weapon-paced bursts, real viewkick flinch when taking fire, honest off-axis ambush turns, prone and open-field cover ducking under heavy fire, crouched/prone room ambushes, and lane-threat foresight so bots pre-aim hot corners and reposition naturally.
-- **59-Map 3D Navigation & Smooth 3 ms Movement:** Full pre-baked 3D polygon navmeshes with standing/crouch headroom, strict 18-unit step-up clearance, A* crouch-cost routing, jump/mantle/ladder traversal, corner pre-aiming, low cover, elevated window vantages, and a smooth 3 ms tick rate (`bottickfix.dll`) with zero jitter across all 59 pre-baked maps (22 MW2/CoD4 classics + Nuketown + 36 MW3 stock/DLC/Face Off maps).
-- **Tactical Combat, Senses, Launchers & Sky Cover:** Directional 3D hearing through doorways and landings, quiet corner approaches, smoke screens, cooked and banked grenades, Bouncing Betty ducks, purposeful offensive launchers (RPG-7, SMAW, M320, XM25), opportunistic UAV Stinger takedowns, indoor sky-shadow shelter under AC-130s and Reapers, dynamic anti-air classes, and piloted killstreaks. Want pure gunplay or no cheese? Toggle **Bots throw grenades**, **Mines & C4**, **Bots melee / knife**, or **Deathstreaks** (`Off`, `All`, or `No Cheese`) cleanly from the lobby menu.
-- **Real Mode Playbooks:** Purpose-built team strategies for TDM, Kill Confirmed, Domination (smart 2-flag control), Search & Destroy (smoke plants, outward defuse cover, fake-defuses), Capture the Flag, Demolition, Headquarters, Drop Zone, Sabotage, Team Defender, Infected (coordinated melee rushes, Throwing Knives, forward Tactical Insertions), Gun Game, and Free-for-All.
-- **Living Bot Personalities:** Rushers, Snipers, Campers, Team Players, Marksmen, Corner Rats, Demolitionists, Gremlins, and more, complete with lobby chemistry, grudges, buddy pairs, optional human wingmen, and responsive in-game chat banter.
-- **Redesigned Menus, Next Match Setup Bar & One-Click LAN Play:** Two-column MW3-style Private Match menu with 73 settings, 4 one-click presets (*Classic Casual*, *Sweaty Lobby*, *Pure Chaos*, *Tactical*), live hover descriptions, an in-game Host Menu (`N` key with live **Bot Target** stepper and `A`/`D` value stepping), and an end-of-match **Next Match Setup Bar** with intermission-safe Bot Settings. Press **START GAME** in LAN mode and BWR spins up your local dedicated server automatically.
-- **CoD Weapon Lab Ready:** Automatically loads per-mod `mods/<slug>/botcal.dat` weapon calibration files exported by [CoD Weapon Lab](https://github.com/FoxAndBirch/cod-weapon-lab) for Mod Folder installs and server packages so bots immediately adapt to custom weapon balance mods.
+- **Live Private Match Lobbies:** Bots trickle into your lobby with real names, ranks, and prestige icons. Hit **Shuffle Lobby** for a fresh roster, press **START GAME**, and those exact bots load straight into the match.
+- **Fair, Human-Feeling Difficulty:** Pick from **6 skill tiers** (*Rookie* to *Legend*), **Mixed** lobbies, or specialty modes like **Unc** (calmer, methodical older players), **Unfair**, and **Perfect Aim No Brain**. Low tiers feel approachable, high tiers stay sharp without wallhacks, and **Own-Team Level** lets you tune your teammates separately.
+- **66 Pre-Baked Maps with Smooth Movement:** Native C++ 3D navigation lets bots vault, climb ladders, pre-aim corners, use low cover and windows, and move smoothly across all 36 MW3/DLC/Face Off maps, 5 Plutonium classics, and 25 community MW2/CoD4 ports.
+- **Real Tactics & Objective Play:** Bots play every mode properly (2-flag Domination control, smoked S&D plants/defuses, Kill Confirmed tags, Infected rushes), hear footsteps and gunfire around corners, cook grenades, use launchers, and duck indoors under AC-130s and Reapers.
+- **Distinct Personalities & Banter:** Rushers, Snipers, Campers, Gremlins, Corner Rats, and more, complete with rivalries, buddy pairs, and in-game chat banter.
+- **Full Menu Control & Easy Setup:** A redesigned MW3-style Bot Warfare menu with 4 one-click presets (*Classic Casual*, *Sweaty Lobby*, *Pure Chaos*, *Tactical*), loadout bans (toggle shields, grenades, mines, knives, or cheesy deathstreaks), an in-game Host Menu (`N` key), and an end-of-match Next Match bar.
+- **CoD Weapon Lab Ready:** Automatically adapts to custom weapon balance mods exported by [CoD Weapon Lab](https://github.com/FoxAndBirch/cod-weapon-lab).
+
+Want the full breakdown of every feature, personality, and mode playbook? See [FEATURES.md](FEATURES.md).
 
 ---
 
-## 59 Pre-Baked Maps (41 Built-In + 18 Community Forum Ports)
+## See It in Action
 
-BWR ships pre-baked **bot navigation data only** (never retail or community map `.ff` files), complete with 3D polygon meshes, jumps, mantles, ladders, low cover, window vantages, and indoor roof-shadow data:
+### Live Private Match Lobby
+Watch bots trickle straight into your Private Match lobby with real names, difficulty-matched levels, and prestige icons, then drop right into your match when you press **START GAME**.
 
-- **36 MW3 Stock, DLC & Face Off Maps:** All 16 launch maps, all 13 MW3 DLC maps (including *Terminal*), and all 7 Face Off maps (from your MW3 / DLC installation).
-- **5 Plutonium IW5 Built-In Classics:** *Favela*, *Highrise*, *Rust*, *Skidrow*, and *Nuketown* (included automatically by Plutonium IW5).
-- **18 Optional Community Forum Ports (MW2 & CoD4 Classics):** *Afghan*, *Bailout*, *Carnival*, *Crash*, *Derail*, *Estate*, *Fuel*, *Invasion*, *Karachi*, *Overgrown*, *Salvage*, *Scrapyard*, *Storm*, *Sub Base*, *Trailer Park*, *Underpass*, *Vacant*, and *Wasteland*.
-  - **Where to get the map files:** Download any of these community ports (or other custom maps) from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) and extract each map folder into `%LOCALAPPDATA%\Plutonium\storage\iw5\usermaps\` (for example, `usermaps\mp_afghan\mp_afghan.ff`). BWR's pre-baked bot nav data activates automatically as soon as a map is installed.
-- **Day-1 Support for Any Other Custom Map:** Bake any additional installed custom map with [BWR Map Studio](https://github.com/FoxAndBirch/bwr-map-studio) or drop baked nav files into `usermaps/<map>/botnav/`, then pick installed custom maps right from the in-lobby **Custom Map** selector or end-of-match **Next Match** menu.
+![Live Private Match lobby with bots joining](assets/bots-join-lobby.gif)
 
-*Missing a DLC pack or playing an unbaked custom map?* No problem: just pick maps you have installed, and any custom map without a navmesh yet loads cleanly with a clear in-game notice instead of crashing or hanging.
+### Redesigned Bot Warfare Menu
+Browse all settings in a clean MW3-style Private Match menu with one-click presets, difficulty and rank controls, loadout bans, personality tuning, and live hover descriptions.
+
+![Redesigned Bot Warfare Private Match menu pages](assets/bot-menu-showcase.gif)
+
+### End-of-Match Next Match Menu
+Keep the matches rolling without dropping back to the lobby. When a game ends, skip straight from the scoreboard (`TAB`) into the mouse-clickable **Next Match** screen to pick your next map (including custom maps) and game mode, tweak bot count, difficulty, or full bot settings on the fly, and jump right into the next round.
+
+![End-of-match Next Match menu with map, mode, and bot setup controls](assets/end-game-menu.gif)
 
 ---
 
 ## 3-Step Install (Single-Player / LAN)
 
 1. **Close MW3 / Plutonium completely** before installing.
-2. **Download & run `BotWarfareReborn-<ver>-Setup.exe`** from GitHub Releases (or extract `BotWarfareReborn-<ver>-Portable.zip` and follow `READ ME FIRST.txt`).
-   - *Windows SmartScreen note:* Because this is an unsigned open-source indie release, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Verify the installer hash against `SHA256SUMS.txt`, then click **More info -> Run anyway**.
+2. **Download & run `BotWarfareReborn-<ver>-Setup.exe`** from [GitHub Releases](https://github.com/FoxAndBirch/bot-warfare-reborn/releases/latest) (or extract `BotWarfareReborn-<ver>-Portable.zip` and follow `READ ME FIRST.txt`).
+   - *Windows SmartScreen note:* Because this is an unsigned open-source indie release, Windows Defender SmartScreen may show *"Windows protected your PC"* on first launch. Click **More info -> Run anyway** (optional: you can verify the download against `SHA256SUMS.txt` on the Releases page).
 3. **Launch Plutonium in LAN mode**, open **PRIVATE MATCH -> BOT WARFARE** to pick a preset or customize bot count and skill, watch your lobby fill up, and press **START GAME**.
 
 ### Dedicated Server Admins (LAN or Internet)
 
-Download `BotWarfareReborn-<ver>-DedicatedServer.zip` from GitHub Releases. It contains only server-side files (`z_svr_bots.iwd`, `botnav.dll`, `bottickfix.dll`, `.dedicated` markers, 59-map navigation data, `server.cfg.example`, and the full host guide in [DEDICATED-SERVER.md](DEDICATED-SERVER.md)) with zero client files.
+Download `BotWarfareReborn-<ver>-DedicatedServer.zip` from [GitHub Releases](https://github.com/FoxAndBirch/bot-warfare-reborn/releases/latest). It contains only server-side files (`z_svr_bots.iwd`, `botnav.dll`, `bottickfix.dll`, `.dedicated` markers, 66-map navigation data, `server.cfg.example`, and the full host guide in [DEDICATED-SERVER.md](DEDICATED-SERVER.md)) with zero client files.
+
+---
+
+## 66 Pre-Baked Maps (41 Built-In + 25 Community Forum Ports)
+
+BWR ships pre-baked **bot navigation data only** (never retail or community map `.ff` files):
+
+- **36 MW3 Stock, DLC & Face Off Maps:** All 16 launch maps, all 13 MW3 DLC maps (including *Terminal*), and all 7 Face Off maps (from your MW3 / DLC installation).
+- **5 Plutonium IW5 Built-In Classics:** *Favela*, *Highrise*, *Rust*, *Skidrow*, and *Nuketown* (included automatically by Plutonium IW5).
+- **25 Optional Community Forum Ports (MW2 & CoD4 Classics):** *Afghan*, *Ambush*, *Bailout*, *Carnival*, *Countdown*, *Crash*, *Creek*, *Crossfire*, *Derail*, *District*, *Downpour*, *Estate*, *Fuel*, *Invasion*, *Karachi*, *Overgrown*, *Salvage*, *Scrapyard*, *Shipment*, *Storm*, *Sub Base*, *Trailer Park*, *Underpass*, *Vacant*, and *Wasteland*.
+  - **Where to get the map files:** Download any of these community ports (or other custom maps) from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) and extract each map folder into `%LOCALAPPDATA%\Plutonium\storage\iw5\usermaps\` (for example, `usermaps\mp_afghan\mp_afghan.ff`). BWR's pre-baked bot nav data activates automatically as soon as a map is installed.
+- **Day-1 Support for Any Other Custom Map:** Bake any additional installed custom map with [BWR Map Studio](https://github.com/FoxAndBirch/bwr-map-studio) or drop baked nav files into `usermaps/<map>/botnav/`, then pick installed custom maps right from the in-lobby **Custom Map** selector or end-of-match **Next Match** menu.
+
+*Missing a DLC pack or playing an unbaked custom map?* No problem: just pick maps you have installed, and any custom map without a navmesh yet loads cleanly with a clear in-game notice instead of crashing or hanging.
 
 ---
 
@@ -64,15 +76,15 @@ Spot a stuck bot, weird route, or strange decision? Help us fix it in seconds:
 
 1. Open **PRIVATE MATCH -> BOT WARFARE -> Lobby & Bots** and turn **Playtest Feedback Recording** to **ON**.
 2. During your match, type **`!bug <short note>`** in game chat (for example, `!bug bot stuck on forklift`) whenever you see an issue.
-3. When the match ends, BWR automatically packs a privacy-scrubbed **`< 10 MB` report ZIP** (bookmarks, sliced black-box traces around each bookmark, and sanitized metadata with no Windows username, local paths, or IP addresses) into:
+3. When the match ends, BWR automatically packs a small (`< 10 MB`), privacy-scrubbed report ZIP (no Windows username, local paths, or IP addresses) into:
    `%LOCALAPPDATA%\BotWarfareReborn\reports\`
-4. Attach that ZIP to a [GitHub Bug Report](.github/ISSUE_TEMPLATE/bug_report.yml). BWR keeps only your last 5 reports so disk usage stays bounded.
+4. Attach that ZIP to a [GitHub Bug Report](https://github.com/FoxAndBirch/bot-warfare-reborn/issues/new?template=bug_report.yml). BWR keeps only your last 5 reports so disk usage stays bounded.
 
 ---
 
 ## Companion Projects: CoD Weapon Lab & BWR Map Studio
 
-- **[CoD Weapon Lab](https://github.com/FoxAndBirch/cod-weapon-lab):** Rebalance MW3 weapons and have BWR bots immediately understand your custom damage, fire rate, recoil, and range profiles. Mod Folder installs and server exports write per-mod `mods/<slug>/botcal.dat` files directly beside your `mod.ff` so vanilla MW3 stays untouched while modded matches play smartly out of the box (Core Patch installs run with empty `fs_game` and keep stock bot calibration).
+- **[CoD Weapon Lab](https://github.com/FoxAndBirch/cod-weapon-lab):** Rebalance MW3 weapons with real ballistics charts and have BWR bots automatically adapt to your custom damage, fire rate, recoil, and range profiles.
 - **[BWR Map Studio](https://github.com/FoxAndBirch/bwr-map-studio):** Turn any custom or ported MW3 map under `usermaps/` into a bot-ready map in minutes with a visual desktop inspector and standalone CLI.
 
 ---
@@ -82,11 +94,11 @@ Spot a stuck bot, weird route, or strange decision? Help us fix it in seconds:
 ### How do I uninstall?
 Close MW3 / Plutonium and run the **Bot Warfare Reborn Uninstaller** from Windows Apps & Features (or the uninstall script in the portable archive). It removes all BWR files and restores any backed-up `.stock` lobby UI files cleanly.
 
-### Why does the lobby say "Bot Server inactive"?
-BWR disables its local Bot Server whenever Plutonium is running in Online mode to keep your account safe. Switch Plutonium to **LAN mode** to play with bots. If you are already in LAN mode and still see the notice after a Plutonium update, check `plugins/bwded/arm_error.txt` and look for a BWR compatibility release on GitHub.
+### Why don't the Bot Warfare menus show up in Online mode?
+BWR disables its local Bot Server and hides all BWR menus whenever Plutonium is running in Online mode so Online stays completely vanilla. Switch Plutonium to **LAN mode** to see the **BOT WARFARE** menu and play with bots. If you are already in LAN mode and the menu still does not appear after a Plutonium update, check `plugins/bwded/arm_error.txt` and look for a BWR compatibility release on GitHub.
 
 ### Can I play without all MW3 DLC packs or on custom maps?
-Yes. BWR ships bot navigation data for all 59 pre-baked maps (36 MW3 stock/DLC/Face Off maps, 5 Plutonium built-in classics, and 18 optional community forum ports), without bundling any map `.ff` files. Grab any of the 18 community ports you want from the [Plutonium Forums Custom Maps List](https://forum.plutonium.pw/topic/19591/custom-maps-list-updated-7-9-24) and drop them into `storage\iw5\usermaps\`. If you don't own a DLC pack or haven't installed a custom map, simply pick maps you have installed, and unbaked custom maps fall back gracefully without crashing.
+Yes. Just pick maps you have installed, and drop any community map ports you want into `storage\iw5\usermaps\`. Missing DLC maps are skipped cleanly, and unbaked custom maps load with a clear notice instead of crashing.
 
 ### How do I change bot count or difficulty mid-match?
 Press **`N`** (Action Slot 1) during a match to open the in-game Host Menu. Use **`W`/`S`** to move between rows, **`A`/`D`** to step values backward or forward, **`SPACE`** to trigger actions, and **`N`** to go back or close.

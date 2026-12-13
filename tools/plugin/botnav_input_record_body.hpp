@@ -96,6 +96,7 @@ template <class V> constexpr void fields(V& v, botcorridor::CorridorIn& m) {
     v("has_avoid_bend", m.has_avoid_bend); v("avoid_bend_pt", m.avoid_bend_pt);
     v("avoid_bend_keep_route", m.avoid_bend_keep_route);
     v("late_crouch", m.late_crouch); v("link_stance_fix", m.link_stance_fix);
+    v("pm_time_ms", m.pm_time_ms); v("mantle_fix", m.mantle_fix);
 }
 template <class V> constexpr void fields(V& v, MoverStep& m) {
     v("ent", m.ent); v("callbacks", m.callbacks); v.part("in.", m.in);
@@ -131,6 +132,7 @@ template <class V> constexpr void fields(V& v, botcorridor::CorridorOut& m) {
     v("move_flags", m.move_flags); v("hard_lock_view", m.hard_lock_view); v("hard_lock_pitch", m.hard_lock_pitch);
     v("hard_lock_yaw", m.hard_lock_yaw); v("want_glass_melee", m.want_glass_melee); v("glass_aim_pt", m.glass_aim_pt);
     v("has_corridor_look", m.has_corridor_look); v("corridor_look_pt", m.corridor_look_pt);
+    v("mantle_look_active", m.mantle_look_active);
     v("impromptu_air_active", m.impromptu_air_active);
     v("impromptu_want_midair_ads", m.impromptu_want_midair_ads); v("link_next", m.link_next);
 }
@@ -256,6 +258,9 @@ template <class V> constexpr void fields(V& v, botbody::PlannerIn& m) {
     v("flinch_view_kick_scale", m.flinch_view_kick_scale);
     v("ambush_initial_err_deg", m.ambush_initial_err_deg);
     v("ambush_initial_dir_yaw", m.ambush_initial_dir_yaw);
+    v("mantle_look_active", m.mantle_look_active);
+    v("is_c4death", m.is_c4death);
+    v("c4death_ally_in_blast", m.c4death_ally_in_blast);
 }
 template <class V> constexpr void fields(V& v, BodyPlan& m) {
     v("ent", m.ent); v("friendly", m.friendly); v("launcher", m.launcher); v("abi", m.abi);
@@ -361,6 +366,10 @@ public:
     void on_player_disconnect(int ent) noexcept {
         if (on()) rec_->put(Type::MoverGone, Ent{ent});
         Base::on_player_disconnect(ent);
+    }
+    void abort_active_link(int ent) noexcept {
+        if (on()) rec_->put(Type::MoverAbortLink, Ent{ent});
+        Base::abort_active_link(ent);
     }
     bool arm_impromptu_air(int ent, const BodyVec& land, std::int32_t now_ms, bool want_sprint = true,
                            bool want_midair_ads = false) noexcept {

@@ -108,6 +108,7 @@ int kit_find_ent_for_tok(std::uint64_t tok) noexcept {
 }
 botbrain::BotProfileIn g_profiles[botbrain::kMaxBots] = {};
 bool g_profile_set[botbrain::kMaxBots] = {};
+bool g_last_human_meta[botbrain::kMaxBots] = {};
 
 // Live telemetry caches for Mode Strategies v2, Tactical Utility v2.0, and honest 5 s public carrier pings
 std::array<botbrain::BotModeContext, botbrain::kMaxBots> g_mode_ctx{};
@@ -119,6 +120,9 @@ struct CarrierPingCache {
     botmode::PublicCarrierPing ping{};
 };
 std::array<CarrierPingCache, 2> g_carrier_ping{};  // indexed by hunter team_to_ctx (0=axis, 1=allies)
+std::array<botbrain::ObjectiveDescriptor, botbrain::kMaxObjectives> g_uav_objs{};
+std::array<botmode::HumanContext, 2> g_uav_human_ctx{};
+botrideuav::RideUavController g_ride_uav{};
 
 void clear_carrier_pings() noexcept {
     g_carrier_ping.fill(CarrierPingCache{});
@@ -1116,7 +1120,7 @@ LineHit hide_line_visual_hit(const botbrain::Vec3f& a, const botbrain::Vec3f& b,
     const botnav::eyes::Vec3f lb{b.x, b.y, b.z};
     const auto trace_bullet = [](const botspot::Point3f& p, const botspot::Point3f& q) {
         const sightg::Bullet bt = sightg::bullet(Vec3{p.x, p.y, p.z}, Vec3{q.x, q.y, q.z},
-                                                 sightg::kNoEntity, sightg::kBulletFoliageMask);
+                                                 sightg::kNoEntity, sightg::kBulletMask);
         botspot::TraceHit th{};
         th.fault = (std::strcmp(bt.surface, "fault") == 0);
         th.start_solid = bt.all_solid || bt.start_solid;
@@ -1128,7 +1132,7 @@ LineHit hide_line_visual_hit(const botbrain::Vec3f& a, const botbrain::Vec3f& b,
     const auto trace_sight = [](const botspot::Point3f& p, const botspot::Point3f& q) {
         bool fault = false;
         const bool ok = sightg::sight_checked(Vec3{p.x, p.y, p.z}, Vec3{q.x, q.y, q.z},
-                                              sightg::kNoEntity, sightg::kSightMask, &fault);
+                                              sightg::kNoEntity, sightg::kSightNoFoliageMask, &fault);
         if (fault) return botspot::Full::kFault;
         return ok ? botspot::Full::kOpen : botspot::Full::kBlocked;
     };
@@ -1619,11 +1623,13 @@ void refresh_alive_counts_into_match(int now_ms) {
                                          : botbrain::kNoZone;
         g_brain.sync_player_pose(i, sn.team, sn.alive,
                                  botbrain::Vec3f{sn.origin.x, sn.origin.y, sn.origin.z}, zi);
+        const bool is_bot = bodyg::g_seen_as_bot[static_cast<std::size_t>(i)] ||
+                            (beliefg::g_last_eyes_tick_ms[static_cast<std::size_t>(i)] >= 0) ||
+                            g_profile_set[static_cast<std::size_t>(i)];
+        const bool is_human = !is_bot;
         if (g_brain.buddy_pairs_on()) {
             botbrain::BuddySlotMeta bm{};
-            const bool is_bot = bodyg::g_seen_as_bot[static_cast<std::size_t>(i)] ||
-                                (beliefg::g_last_eyes_tick_ms[static_cast<std::size_t>(i)] >= 0);
-            bm.is_human = !is_bot;
+            bm.is_human = is_human;
             bm.perks0 = sn.perks0;
             bm.perks1 = sn.perks1;
             bm.view_yaw = sn.viewangles.y;
@@ -1649,6 +1655,13 @@ void refresh_alive_counts_into_match(int now_ms) {
                 bm.loud_pushing = !human_stealth && (bm.speed_xy >= 110.0f || fired_loud);
             }
             g_brain.set_buddy_meta(i, bm);
+            g_last_human_meta[static_cast<std::size_t>(i)] = is_human;
+        } else if (is_human != g_last_human_meta[static_cast<std::size_t>(i)]) {
+            // Keep human/bot slot identity synced even when buddy pairing is disabled.
+            botbrain::BuddySlotMeta bm{};
+            bm.is_human = is_human;
+            g_brain.set_buddy_meta(i, bm);
+            g_last_human_meta[static_cast<std::size_t>(i)] = is_human;
         }
     }
     g_match.now_ms = now_ms;
@@ -1893,6 +1906,7 @@ void reset_state_only(const char* why, bool log_first) {
     for (std::uint32_t i = 0; i < botbrain::kMaxBots; ++i) {
         g_profiles[i] = botbrain::BotProfileIn{};
         g_profile_set[i] = false;
+        g_last_human_meta[i] = false;
         g_mode_ctx[i] = botbrain::BotModeContext{};
         g_util_ctx[i] = botbrain::BotUtilContext{};
         g_rt[i] = botretreat::Track{};
@@ -1901,6 +1915,9 @@ void reset_state_only(const char* why, bool log_first) {
         g_fire_seen[i] = FireSeen{};
     }
     g_carrier_ping.fill(CarrierPingCache{});
+    g_uav_objs.fill(botbrain::ObjectiveDescriptor{});
+    g_uav_human_ctx.fill(botmode::HumanContext{});
+    g_ride_uav.clear_all();
     g_rtc = botretreat::Counters{};
     g_cover_lines = CoverLines{};
     g_cover_time = botcovertime::Counter{};
@@ -2268,6 +2285,9 @@ void trace_brain_on_round(int /*kind*/) {
     braing::g_mode_ctx.fill(botbrain::BotModeContext{});
     braing::g_util_ctx.fill(botbrain::BotUtilContext{});
     braing::clear_carrier_pings();
+    braing::g_uav_objs.fill(botbrain::ObjectiveDescriptor{});
+    braing::g_uav_human_ctx.fill(botmode::HumanContext{});
+    braing::g_ride_uav.clear_all();
     braing::g_brain.on_round(level_time());
     for (int i = 0; i < static_cast<int>(botbrain::kMaxBots); ++i) {
         braing::cut_retreat(i, botretreat::End::Cut, level_time());
@@ -2285,6 +2305,7 @@ void trace_brain_on_spawn(int ent, std::int32_t now_ms) {
         braing::g_offangle_out[ent] = bottact::OffAngleHoldOut{};
         braing::g_util_ctx[ent] = botbrain::BotUtilContext{};
         braing::g_mode_ctx[ent].nearest_infected_dist_u = 9999.0f;
+        braing::g_ride_uav.clear_bot(ent);
     }
     braing::g_brain.on_player_spawn(ent, now_ms);
 }
@@ -2355,11 +2376,13 @@ void trace_brain_on_player_reset(unsigned int client_num) {
     braing::g_brain.on_player_disconnect(ent);
     braing::g_profiles[ent] = botbrain::BotProfileIn{};
     braing::g_profile_set[ent] = false;
+    braing::g_last_human_meta[ent] = false;
     braing::g_mode_ctx[ent] = botbrain::BotModeContext{};
     braing::g_util_ctx[ent] = botbrain::BotUtilContext{};
     braing::g_synced_mood[ent] = 0xFFu;
     braing::g_synced_nem[ent] = -2;
     braing::g_synced_mood_tgt[ent] = -2;
+    braing::g_ride_uav.clear_bot(ent);
 }
 
 void trace_brain_on_game_shutdown(int free_scripts) {
@@ -2378,6 +2401,9 @@ void trace_brain_on_game_shutdown(int free_scripts) {
         braing::g_mode_ctx.fill(botbrain::BotModeContext{});
         braing::g_util_ctx.fill(botbrain::BotUtilContext{});
         braing::clear_carrier_pings();
+        braing::g_uav_objs.fill(botbrain::ObjectiveDescriptor{});
+        braing::g_uav_human_ctx.fill(botmode::HumanContext{});
+        braing::g_ride_uav.clear_all();
         braing::g_brain.on_round(g_ready ? level_time() : 0);
     } else {
         braing::reset_state_only("game-shutdown-free", true);
@@ -2457,6 +2483,7 @@ bool trace_brain_decide_for_body(
     bin.is_bomb_carrier = g_profiles[bot_ent].is_bomb_carrier;
     bin.in_hands_busy = in_hands_busy;
     bin.oor_stalk_zone = oor_stalk_zone;
+    bin.recent_upward_climb = trace_body_recent_upward_climb(bot_ent, now_ms);
     if (trace_body_tact_vantages_on()) {
         const float gr = trace_body_gun_window_range(bot_ent);
         if (gr > 1.0f) bin.gun_window_range = gr;
@@ -2468,6 +2495,7 @@ bool trace_brain_decide_for_body(
         bin.is_reloading = gun->is_reloading;
         bin.is_riotshield = gun->is_riotshield;
         bin.is_sprinting = (gun->pm_flags & 0x4000u) != 0u;
+        bin.on_ladder = (gun->pm_flags & 0x8u) != 0u;
         if (gun->known) {
             bin.clip_ammo = gun->clip_ammo;
             bin.reserve_ammo = gun->stock_ammo;
@@ -2843,6 +2871,7 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
                 g_last_chem_ov = chem_ov;
                 g_brain.on_map_init(&btzg::g_btz, &beliefg::g_belief, g_match_seed, g_last_chem_ov,
                                     current_gametype(), g_map_name.c_str());
+                std::fill_n(g_last_human_meta, botbrain::kMaxBots, false);
             }
         }
 
@@ -2874,7 +2903,7 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
         const int slot_idx = eyesg::opt_int(1, -1);
         if (slot_idx < 0) {
             g_brain.clear_objectives();
-            clear_carrier_pings();
+            g_uav_objs.fill(botbrain::ObjectiveDescriptor{});
             stuckg::g_log.objs_clear();
             Scr_AddInt(1);
             return true;
@@ -2916,6 +2945,7 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
 
         const bool ok = g_brain.set_objective(static_cast<std::uint32_t>(slot_idx), desc);
         if (ok) {
+            g_uav_objs[static_cast<std::size_t>(slot_idx)] = desc;
             update_carrier_ping_from_obj(desc, level_time());
             stuckg::g_log.obj(slot_idx, level_time(), static_cast<int>(desc.kind), desc.owner_team, desc.radius,
                               desc.obj_flags, botstuck::V3{desc.pos.x, desc.pos.y, desc.pos.z});
@@ -3044,6 +3074,7 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
                 g_last_chem_ov = chem_ov;
                 g_brain.on_map_init(&btzg::g_btz, &beliefg::g_belief, g_match_seed, g_last_chem_ov,
                                     current_gametype(), g_map_name.c_str());
+                std::fill_n(g_last_human_meta, botbrain::kMaxBots, false);
             }
         }
         if (arg_given(1)) {
@@ -3573,7 +3604,210 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
         hc.drop_zone_free_crates = (dz_crates < 0) ? 0 : dz_crates;
 
         g_brain.set_human_context(team_int, hc);
+        const int hctx = botbrain::detail::team_to_ctx(team_int);
+        if (hctx >= 0 && hctx <= 1) {
+            g_uav_human_ctx[static_cast<std::size_t>(hctx)] = hc;
+        }
         Scr_AddInt(1);
+        return true;
+    }
+
+    if (op == BotOp::kBrainRideUavV1) {
+        // (op, bot_ent, drone_ent, drone_pos, cam_origin, cam_angles, flags, pick_pos, pick_ent,
+        //  marked_mask, damagetaken, max_height, max_dist, map_center, sp_max_deg, sp_notice_ms)
+        const int now_ms = level_time();
+        botrideuav::RideUavIn in{};
+        in.bot_ent = eyesg::opt_int(1, -1);
+        in.drone_ent = eyesg::opt_int(2, -1);
+        Vec3 v_pos{}, v_cam{}, v_ang{}, v_pick{}, v_mc{};
+        if (arg_given(3) && arg_type(3) == kTypeVector && arg_vec("brain_ride_uav_v1", 3, &v_pos)) {
+            in.drone_pos = botrideuav::Vec3{v_pos.x, v_pos.y, v_pos.z};
+        }
+        if (arg_given(4) && arg_type(4) == kTypeVector && arg_vec("brain_ride_uav_v1", 4, &v_cam)) {
+            in.cam_origin = botrideuav::Vec3{v_cam.x, v_cam.y, v_cam.z};
+        } else {
+            in.cam_origin = in.drone_pos;
+        }
+        if (arg_given(5) && arg_type(5) == kTypeVector && arg_vec("brain_ride_uav_v1", 5, &v_ang)) {
+            in.cam_angles = botrideuav::Vec3{v_ang.x, v_ang.y, v_ang.z};
+        }
+        in.flags = static_cast<std::uint32_t>(eyesg::opt_int(6, 0));
+        if (arg_given(7) && arg_type(7) == kTypeVector && arg_vec("brain_ride_uav_v1", 7, &v_pick)) {
+            in.pick_pos = botrideuav::Vec3{v_pick.x, v_pick.y, v_pick.z};
+        }
+        in.pick_ent = eyesg::opt_int(8, -1);
+        in.marked_mask = static_cast<std::uint32_t>(eyesg::opt_int(9, 0));
+        in.damagetaken = eyesg::opt_int(10, 0);
+        in.max_height = eyesg::opt_flt(11, 0.0f);
+        in.max_dist = eyesg::opt_flt(12, 0.0f);
+        if (arg_given(13) && arg_type(13) == kTypeVector && arg_vec("brain_ride_uav_v1", 13, &v_mc)) {
+            in.map_center = botrideuav::Vec3{v_mc.x, v_mc.y, v_mc.z};
+        } else {
+            in.map_center = in.drone_pos;
+        }
+        in.sp_max_deg = eyesg::opt_flt(14, 22.0f);
+        in.sp_notice_ms = eyesg::opt_int(15, 650);
+
+        botrideuav::RideUavEnv env{};
+        env.now_ms = now_ms;
+        env.mode_id = g_brain.mode_id();
+        env.teambased = (g_match.mode_flags & botbrain::kModeFlagTeambased) != 0u;
+        env.flight_seed = static_cast<std::uint32_t>(g_match_seed ^ (g_match_seed >> 32));
+        env.btz = btzg::g_btz.loaded() ? &btzg::g_btz : nullptr;
+        env.belief = beliefg::g_belief.loaded() ? &beliefg::g_belief : nullptr;
+
+        env.trace_fn = [](const botrideuav::Vec3& a, const botrideuav::Vec3& b,
+                          int ignore_ent, int mask, void*) noexcept -> botrideuav::TraceHit {
+            const int ign = (ignore_ent >= 0) ? ignore_ent : sightg::kNoEntity;
+            const sightg::Bullet bt = sightg::bullet(Vec3{a.x, a.y, a.z}, Vec3{b.x, b.y, b.z}, ign, mask);
+            return botrideuav::TraceHit{bt.fraction, bt.start_solid, bt.all_solid};
+        };
+        if (polyg::pg_loaded) {
+            env.snap_fn = [](const botrideuav::Vec3& pt, float max_xy, void*) noexcept -> botrideuav::AerialSnap {
+                return botrideuav::aerial_snap_cell_from_planner(polyg::pg_poly, pt, max_xy);
+            };
+            env.route_fn = [](const botrideuav::AerialSnap& from, const botrideuav::AerialSnap& to,
+                              const std::uint32_t* avoid, std::uint32_t avoid_n,
+                              botrideuav::PolyPlanOut* out, void*) -> bool {
+                polyg::budget_tick();
+                if (!polyg::pg_budget.allow()) {
+                    polyg::pg_budget.defer();
+                    if (out) {
+                        *out = botrideuav::PolyPlanOut{};
+                        out->budgeted_out = true;
+                    }
+                    return false;
+                }
+                const long long t0 = micros();
+                const bool ok = botrideuav::poly_route_from_planner(polyg::pg_poly, from, to, avoid, avoid_n, out);
+                const long long us = micros() - t0;
+                polyg::pg_budget.spent(us);
+                return ok;
+            };
+        }
+
+        // Compact active objectives mirrored alongside BrainEngine.
+        std::array<botbrain::ObjectiveDescriptor, botbrain::kMaxObjectives> active_objs{};
+        std::uint32_t active_obj_n = 0u;
+        for (const auto& ob : g_uav_objs) {
+            if (ob.kind != botbrain::OBJ_NONE) {
+                active_objs[active_obj_n++] = ob;
+            }
+        }
+        env.objs = active_objs.data();
+        env.obj_count = active_obj_n;
+
+        // Bot team, parked body origin, living counts, and non-remote teammates.
+        int my_team = 0;
+        if (in.bot_ent >= 0 && in.bot_ent < static_cast<int>(botnav::eyes::kMaxEnts)) {
+            const auto& self_sn = eyesg::g_eyes.snap(in.bot_ent);
+            if (self_sn.active) {
+                my_team = self_sn.team;
+                if (self_sn.alive) {
+                    env.body_pos = botrideuav::Vec3{self_sn.origin.x, self_sn.origin.y, self_sn.origin.z};
+                    env.body_pos_valid = true;
+                }
+            }
+        }
+        env.bot_team = my_team;
+        if (beliefg::g_belief.loaded() && in.bot_ent >= 0 && in.bot_ent < static_cast<int>(botnav::eyes::kMaxEnts)) {
+            env.belief_ctx = beliefg::g_belief.context_for_ent(in.bot_ent);
+        }
+
+        // Skill-tier teammate callout filter measured from drone_pos.
+        bool sheet_on = false;
+        const botskill::BotSkillProfile prof = trace_brain_skill_profile(in.bot_ent, &sheet_on);
+        const botnav::belief::TeammateCalloutFilter callout_filter =
+            botnav::belief::make_teammate_callout_filter(
+                prof, sheet_on, in.bot_ent,
+                botnav::belief::Vec3f{in.drone_pos.x, in.drone_pos.y, in.drone_pos.z},
+                now_ms);
+        env.callout_filter = &callout_filter;
+
+        // Honest 5 s enemy carrier ping (with 1500 ms stale expiry).
+        const int hctx = botbrain::detail::team_to_ctx(my_team);
+        if (hctx >= 0 && hctx <= 1) {
+            auto& cache = g_carrier_ping[static_cast<std::size_t>(hctx)];
+            if (cache.ping.has_ping) {
+                if (now_ms < cache.last_obj_ms || (now_ms - cache.last_obj_ms) > 1500) {
+                    cache = CarrierPingCache{};
+                    g_brain.set_public_carrier_ping(my_team, cache.ping);
+                } else {
+                    env.carrier_ping = &cache.ping;
+                    env.carrier_ping_obj_age_ms = now_ms - cache.last_obj_ms;
+                }
+            }
+            env.human_ctx = &g_uav_human_ctx[static_cast<std::size_t>(hctx)];
+        }
+
+        // Heard briefcase audio cue (S&D/DD/Sab defuse alert).
+        botbody::Vec3f bc_pos{};
+        int bc_kind = 0;
+        std::int32_t bc_ms = -100000;
+        if (trace_body_briefcase_cue(in.bot_ent, now_ms, &bc_pos, &bc_kind, &bc_ms)) {
+            env.briefcase_alert.active = true;
+            env.briefcase_alert.pos = botrideuav::Vec3{bc_pos.x, bc_pos.y, bc_pos.z};
+            env.briefcase_alert.kind = bc_kind;
+            env.briefcase_alert.age_ms = now_ms - bc_ms;
+        }
+
+        // Living counts + non-remote teammates for escort/push scouting.
+        std::array<botrideuav::TeammateInfo, botrideuav::kMaxTeammates> mates{};
+        std::uint32_t mate_n = 0u;
+        int living_mates = 0;
+        int living_foes = 0;
+        for (int e = 0; e < static_cast<int>(botnav::eyes::kMaxEnts); ++e) {
+            const auto& sn = eyesg::g_eyes.snap(e);
+            if (!sn.active || !sn.alive || sn.session_state != 0) continue;
+            const bool same_team = env.teambased && my_team != 0 && sn.team == my_team;
+            if (same_team) {
+                ++living_mates;
+                if (e != in.bot_ent && !eyesg::g_remote_or_linked[static_cast<std::size_t>(e)] &&
+                    mate_n < botrideuav::kMaxTeammates) {
+                    botrideuav::TeammateInfo ti{};
+                    ti.ent = e;
+                    ti.pos = botrideuav::Vec3{sn.origin.x, sn.origin.y, sn.origin.z};
+                    ti.fwd = botrideuav::forward_from_angles(0.0f, sn.viewangles.y);
+                    ti.is_human = (e < static_cast<int>(botbrain::kMaxBots)) &&
+                                  (g_last_human_meta[e] || !g_profile_set[e]);
+                    const std::int32_t lfire = (e < static_cast<int>(botbody::kBotBodyMaxSlots))
+                        ? bodyg::g_last_unsilenced_fire_ms[static_cast<std::size_t>(e)]
+                        : -100000;
+                    const std::int32_t ldmg = eyesg::g_last_dmg_ms[static_cast<std::size_t>(e)];
+                    ti.is_fighting = (now_ms >= lfire && (now_ms - lfire) <= 2500) ||
+                                     (now_ms >= ldmg && (now_ms - ldmg) <= 2500);
+                    for (std::uint32_t oi = 0u; oi < active_obj_n; ++oi) {
+                        const auto& ob = active_objs[oi];
+                        if (ob.kind == botbrain::OBJ_ESCORT_CARRIER && ob.carrier_ent == e) {
+                            ti.is_carrier = true;
+                            break;
+                        }
+                    }
+                    mates[mate_n++] = ti;
+                }
+            } else if (e != in.bot_ent && (!env.teambased || (sn.team != 0 && sn.team != my_team && sn.team != 3))) {
+                ++living_foes;
+            }
+        }
+        env.teammates = mates.data();
+        env.teammate_count = mate_n;
+        env.living_teammates = (living_mates > 0) ? living_mates : 1;
+        env.living_enemies = (living_foes > 0) ? living_foes : 1;
+
+        const botrideuav::RideUavOut res = g_ride_uav.step(in, env);
+        Scr_MakeArray();
+        Scr_AddInt(res.fwd_cmd);
+        Scr_AddArray();
+        Scr_AddInt(res.right_cmd);
+        Scr_AddArray();
+        Scr_AddInt(res.cmd_z);
+        Scr_AddArray();
+        Scr_AddFloat(res.nxt_pitch);
+        Scr_AddArray();
+        Scr_AddFloat(res.nxt_yaw);
+        Scr_AddArray();
+        Scr_AddInt(res.act_flags);
+        Scr_AddArray();
         return true;
     }
 

@@ -289,20 +289,27 @@ botnav::eyes::RayQuality cb_engine_ray(const botnav::eyes::Vec3f& a, const botna
     const Vec3 va{a.x, a.y, a.z};
     const Vec3 vb{b.x, b.y, b.z};
     const int ign = (ignore_ent >= 0 && ignore_ent <= sightg::kNoEntity) ? ignore_ent : sightg::kNoEntity;
-    if (!sightg::sight(va, vb, ign, sightg::kSightMask)) {
-        return botnav::eyes::RayQuality::Blocked;
-    }
-    std::uint32_t skipped_contents = 0u;
-    const sightg::Bullet bt = sightg::bullet_skip(
-        va, vb, ign, sightg::kBulletFoliageMask,
-        sightg::kSkipContents | sightg::kContentsFoliage, &skipped_contents);
-    if (!sightg::clear(bt)) {
-        return botnav::eyes::RayQuality::Blocked;
-    }
-    // Open chain-link fences (kSkipContents = 0x30000, lacking 0x2) stay Clear;
-    // only CONTENTS_FOLIAGE (0x2) degrades sight.
-    const bool hit_foliage = (skipped_contents & static_cast<std::uint32_t>(sightg::kContentsFoliage)) != 0u;
-    return hit_foliage ? botnav::eyes::RayQuality::Degraded : botnav::eyes::RayQuality::Clear;
+    const auto to_probe = [](const sightg::Bullet& bt, bool check_clear) noexcept -> botnav::eyes::FoliageRayProbe {
+        botnav::eyes::FoliageRayProbe p{};
+        p.fraction = bt.fraction;
+        p.contents = bt.contents;
+        p.start_solid = bt.start_solid;
+        p.all_solid = bt.all_solid;
+        p.fault = (bt.surface != nullptr && std::strcmp(bt.surface, "fault") == 0);
+        p.clear = check_clear ? sightg::clear(bt) : true;
+        return p;
+    };
+    return botnav::eyes::resolve_foliage_sight_ray(
+        [&]() { return sightg::sight(va, vb, ign, sightg::kSightNoFoliageMask); },
+        [&]() { return to_probe(sightg::bullet(va, vb, ign, sightg::kBulletFoliageMask), false); },
+        [&]() {
+            std::uint32_t skipped_contents = 0u;
+            return to_probe(
+                sightg::bullet_skip(va, vb, ign, sightg::kBulletMask, sightg::kSkipContents, &skipped_contents),
+                true);
+        },
+        [&]() { return to_probe(sightg::bullet(va, vb, ign, sightg::kFoliageProbeMask), false); },
+        static_cast<std::uint32_t>(sightg::kContentsFoliage));
 }
 
 bool do_frame_sync(std::uint32_t flags) {

@@ -96,6 +96,7 @@ BW_ActiveRows = {}
 BW_RowSlots = {}
 BW_SidebarButtons = {}
 BW_HeaderSubItem = nil
+BW_HeaderUpdateBtn = nil
 BW_SafetyBannerBg = nil
 BW_SafetyBannerText = nil
 BW_SafetyLastArmed = nil
@@ -344,7 +345,7 @@ BW_Descriptions = {
         "Keeps mixed human-and-bot matches fairer.",
     },
     bots_skill = {
-        "Global bot skill: Mixed, Rookie through Legend, Unc (seasoned vet), Unfair, or Aim Only.",
+        "Global bot skill: Mixed, Rookie through Legend, Unc (calm older player), Unfair, or Aim Only.",
         "Controls reaction timing, aim, burst habits, map sense, utility, and cover play.",
     },
     bots_skill_own_team = {
@@ -360,7 +361,7 @@ BW_Descriptions = {
         "Match Rank / Auto follows each bot's difficulty bracket; Match You copies your prestige.",
     },
     bots_skill_unc_cameo = {
-        "Chance a Mixed-difficulty match includes up to 2 seasoned Unc cameos (applies next map).",
+        "Chance a Mixed-difficulty match includes up to 2 calm, methodical Unc cameos (applies next map).",
         "Set 0% for pure 6-tier ladder rolls, or 100% to allow Unc cameos every Mixed match.",
     },
     bots_loadout_riot_shields = {
@@ -781,6 +782,14 @@ BW_PlaytestSetting = {
     is_playtest_toggle = true,
 }
 
+BW_CheckUpdateAction = {
+    id = "check_update",
+    label = "Check for Updates Now",
+    pill = "^3CHECK",
+    desc1 = "Fetch the signed release manifest from GitHub Releases (check-only, zero auto-downloads).",
+    desc2 = "If a newer Mod Core or Map Data Pack is available, an UPDATE button will appear.",
+}
+
 local function bw_index_settings()
     BW_SettingsByDvar = {}
     BW_SettingsByDvar["bw_ded_enable"] = BW_DedSetting
@@ -1082,7 +1091,7 @@ function BW_show_setting_info(setting)
     if setting.is_custom_map then
         if #BW_CustomMaps == 0 then
             BW_set_info(
-                "^3Custom Map  ^8(None Installed)",
+                "^3Custom Map  ^7(None Installed)",
                 "Drop custom or ported IW5 maps into storage/iw5/usermaps/mp_<name>/ to pick them here.",
                 "No custom maps detected yet. Stock Private Match lobby map will be used."
             )
@@ -1097,7 +1106,7 @@ function BW_show_setting_info(setting)
             )
         else
             BW_set_info(
-                "^3Custom Map  ^8(" .. #BW_CustomMaps .. " installed, Default: Stock Lobby Map)",
+                "^3Custom Map  ^7(" .. #BW_CustomMaps .. " installed, Default: Stock Lobby Map)",
                 "Override the Private Match lobby map with any custom map installed in usermaps/.",
                 "Survives Game Setup mode/recipe edits; resets if you change the stock lobby map."
             )
@@ -1106,7 +1115,7 @@ function BW_show_setting_info(setting)
     end
     local label = BW_clean_label(setting.label)
     local def_text = BW_format_value(setting, setting.default)
-    local title = "^3" .. label .. "  ^8(Default: " .. def_text .. ")"
+    local title = "^3" .. label .. "  ^7(Default: " .. def_text .. ")"
     local desc = BW_Descriptions[setting.dvar]
     if desc ~= nil then
         BW_set_info(title, desc[1] or "", desc[2] or "")
@@ -1145,6 +1154,7 @@ function BW_rows_for_tab(tab_id)
         rows[#rows + 1] = { kind = "setting", setting = BW_DedSetting }
         rows[#rows + 1] = { kind = "setting", setting = BW_CustomMapSetting }
         rows[#rows + 1] = { kind = "setting", setting = BW_PlaytestSetting }
+        rows[#rows + 1] = { kind = "action", action = BW_CheckUpdateAction }
     end
     for i = 1, #BW_Settings do
         local s = BW_Settings[i]
@@ -1192,6 +1202,24 @@ function BW_refresh_row(slot_index)
     end
     slot.label_btn:SetRect(140, y, 232, 20, 1, 1)
 
+    if entry.kind == "action" then
+        slot.mode = "pill"
+        slot.label_btn:SetText("^7" .. entry.action.label)
+        slot.pill_btn:SetRect(470, y + 1, 90, 18, 1, 1)
+        slot.pill_btn:SetText(entry.action.pill)
+        slot.pill_btn:SetBackColor(0.24, 0.22, 0.10, 0.92)
+        slot.prev_btn:SetRect(0, 0, 0, 0, 1, 1)
+        slot.prev_btn:SetText("")
+        slot.prev_btn:SetBackColor(0, 0, 0, 0)
+        slot.val_btn:SetRect(0, 0, 0, 0, 1, 1)
+        slot.val_btn:SetText("")
+        slot.val_btn:SetBackColor(0, 0, 0, 0)
+        slot.next_btn:SetRect(0, 0, 0, 0, 1, 1)
+        slot.next_btn:SetText("")
+        slot.next_btn:SetBackColor(0, 0, 0, 0)
+        return
+    end
+
     if entry.kind == "preset" then
         slot.mode = "pill"
         slot.label_btn:SetText("^7" .. entry.preset.label)
@@ -1220,7 +1248,7 @@ function BW_refresh_row(slot_index)
             slot.pill_btn:SetText("^2ON")
             slot.pill_btn:SetBackColor(0.15, 0.42, 0.19, 0.92)
         else
-            slot.pill_btn:SetText("^8OFF")
+            slot.pill_btn:SetText("^7OFF")
             slot.pill_btn:SetBackColor(0.18, 0.19, 0.21, 0.90)
         end
         slot.prev_btn:SetRect(0, 0, 0, 0, 1, 1)
@@ -1247,9 +1275,9 @@ function BW_refresh_row(slot_index)
         slot.next_btn:SetBackColor(0.16, 0.19, 0.18, 0.90)
         local text = BW_format_value(setting)
         if setting.is_custom_map and not setting.editable then
-            text = "^8" .. text
+            text = "^7" .. text
         elseif not setting.editable then
-            text = "^8" .. text .. " [LOCKED]"
+            text = "^7" .. text .. " [LOCKED]"
         else
             text = "^3" .. text
         end
@@ -1270,8 +1298,40 @@ function BW_refresh_sidebar()
     end
 end
 
+function BW_refresh_update_btn()
+    if BW_HeaderUpdateBtn == nil then
+        return
+    end
+    local show = (Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1")
+    if show then
+        BW_HeaderUpdateBtn:SetRect(185, 4, 90, 22, 1, 1)
+        BW_HeaderUpdateBtn:SetBackColor(0.32, 0.24, 0.08, 0.94)
+        BW_HeaderUpdateBtn:SetText("^3UPDATE")
+    else
+        BW_HeaderUpdateBtn:SetRect(0, 0, 0, 0, 1, 1)
+        BW_HeaderUpdateBtn:SetBackColor(0, 0, 0, 0)
+        BW_HeaderUpdateBtn:SetMaterial("")
+        BW_HeaderUpdateBtn:SetText("")
+    end
+end
+
+function BW_run_action(action)
+    if action == nil then
+        return
+    end
+    if action.id == "check_update" then
+        Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "check"')
+        BW_set_info(
+            "^3Checking GitHub Releases...",
+            "Fetching signed release manifest in the background (check-only, zero auto-downloads).",
+            "If an update is available, the UPDATE button will appear in the header and lobby."
+        )
+    end
+end
+
 function BW_refresh_all()
     BW_refresh_custom_maps()
+    BW_refresh_update_btn()
     BW_ActiveRows = BW_rows_for_tab(BW_ActiveTab)
     for i = 1, #BW_SidebarTabs do
         if BW_SidebarTabs[i].id == BW_ActiveTab and BW_HeaderSubItem ~= nil then
@@ -1421,6 +1481,10 @@ function BW_build_root()
     local refs = {}
     local screen = UI.Menu.new(BW_MenuName)
     screen:OnOpen(function(menu)
+        if Game.GetDvarString("bw_ded_armed") ~= "1" then
+            Game.CloseMenu(BW_MenuName)
+            return
+        end
         BW_LocalValues = {}
         BW_SafetyLastArmed = nil
         BW_refresh_all()
@@ -1455,7 +1519,39 @@ function BW_build_root()
 
     -- Header bar
     BW_make_rect(screen, refs, -56, 0, 624, 30, 1, 1, 0.11, 0.13, 0.12, 0.94)
-    BW_make_text(screen, refs, -44, 0, 340, 28, UI.Fonts.HudBigFont, 0.40, 0, 23, false, "BOT WARFARE REBORN")
+    BW_make_text(screen, refs, -44, 0, 224, 28, UI.Fonts.HudBigFont, 0.40, 0, 23, false, "BOT WARFARE REBORN")
+    -- Compact UPDATE button in clear center header slot (x=185..275; never collides with BW_HeaderSubItem x=280..556)
+    local hdr_upd = UI.Item.new()
+    hdr_upd:SetRect(0, 0, 0, 0, 1, 1)
+    hdr_upd:SetType(UI.ItemType.Button)
+    hdr_upd:SetFont(UI.Fonts.NormalFont)
+    hdr_upd:SetTextScale(0.32)
+    hdr_upd:SetTextOffset(18, 16)
+    hdr_upd:SetTextInvertX(false)
+    hdr_upd:SetText("")
+    hdr_upd:SetBackColor(0, 0, 0, 0)
+    hdr_upd:OnFocus(function(menu, b)
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+            b:SetBackColor(0.46, 0.35, 0.10, 0.98)
+            Game.PlaySound("mouse_over")
+            BW_set_info(
+                "^3Bot Warfare Reborn Update Available",
+                "Click to view the GitHub download URL, file size, and changelog.",
+                "Nothing is downloaded until you confirm in the update dialog."
+            )
+        end
+    end)
+    hdr_upd:OnLeaveFocus(function(menu, b)
+        BW_refresh_update_btn()
+    end)
+    hdr_upd:OnClick(function(menu, b)
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+            Game.PlaySound("mouse_click")
+            Game.OpenMenu("bw_update_popup")
+        end
+    end)
+    BW_add_item(screen, refs, hdr_upd)
+    BW_HeaderUpdateBtn = hdr_upd
     BW_HeaderSubItem = BW_make_text(screen, refs, 280, 2, 276, 24, UI.Fonts.NormalFont, 0.33, 270, 19, true, "^3QUICK SETUP")
 
     local sep_top = UI.Item.new()
@@ -1579,6 +1675,8 @@ function BW_build_root()
             end
             if entry.kind == "preset" then
                 BW_set_info("^3Preset: " .. entry.preset.label, entry.preset.desc1, entry.preset.desc2)
+            elseif entry.kind == "action" then
+                BW_set_info("^3" .. entry.action.label, entry.action.desc1, entry.action.desc2)
             elseif entry.kind == "setting" then
                 BW_show_setting_info(entry.setting)
             end
@@ -1612,6 +1710,8 @@ function BW_build_root()
             Game.PlaySound("mouse_click")
             if entry.kind == "preset" then
                 BW_apply_preset(entry.preset)
+            elseif entry.kind == "action" then
+                BW_run_action(entry.action)
             else
                 BW_step_slot(idx, 1)
             end
@@ -1648,6 +1748,8 @@ function BW_build_root()
             Game.PlaySound("mouse_click")
             if entry.kind == "preset" then
                 BW_apply_preset(entry.preset)
+            elseif entry.kind == "action" then
+                BW_run_action(entry.action)
             else
                 BW_step_slot(idx, 1)
             end

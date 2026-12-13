@@ -1,6 +1,8 @@
 -- Private lobby overlay (100% pure core Lua 5.3 + Game.* + UI.*, ZERO Lua stdlib):
---   * Row 5 BOT WARFARE button (row 4 overlaps stock focus description; row 5 is clear).
---   * Row 6 calm amber notice whenever bw_ded_armed ~= "1" (Online mode / safety pause).
+--   * Strictly LAN-only: every BWR menu element is hidden and inert unless bw_ded_armed == "1"
+--     (Online mode stays completely vanilla).
+--   * Row 5 BOT WARFARE button (row 4 overlaps stock focus description; row 5 is clear;
+--     shown only when bw_ded_armed == "1").
 --   * Stage 2 Pure-Lua Lobby Bot Roster (strictly active ONLY when bw_ded_armed == "1"
 --     and bw_ded_enable ~= "0"; 100% hidden and inert otherwise):
 --       - Reads pre-split dvars published by bwded.dll:
@@ -8,17 +10,21 @@
 --           bw_lobby_bot_shader_1..17 (F1-verified startup-resident shader),
 --           with unused slots cleared to "" and bw_lobby_gen published LAST.
 --       - Draws [Name] [Emblem] [Level] rows directly beneath real human rows
---         (row 0 at y=35 is the host; fixed slots 1..17 sit at y = 35 + ((i * 39) // 2),
---         ha=3, va=1; all SetRect args are strict Lua 5.3 integers because Plutonium
---         Kaguya binds SetRect(int,int,int,int,int,int) and throws on floats, and all
---         rects are fixed before menu:AddItem() because MenuOverlay copies rects on AddItem).
---       - Trickles bots in one-by-one using pure frame-counter stagger + instant drop.
+--         (row 0 at y=34..53.5 is the host; fixed slots 1..17 sit at y = 34 + (i * 20),
+--         h = 20, ha=3, va=1; uniform integer pitch & height so rows sit flush with zero gaps,
+--         and all SetRect args stay strict Lua 5.3 integers because Plutonium Kaguya binds
+--         SetRect(int,int,int,int,int,int) and throws on floats, and all rects are fixed before
+--         menu:AddItem() because MenuOverlay copies rects on AddItem).
+--       - Trickles bots in one-by-one using wall-clock ms (bw_lobby_clock_ms, FPS-independent) + instant drop.
 --       - Includes live N/18 Players count and compact SHUFFLE LOBBY button at y=6 (h=25, opaque cover).
 
 BW_LobbyMenu = nil
 BW_LobbyRefs = {}
-BW_LobbyWarnItem = nil
-BW_LobbyLastWarn = nil
+BW_LobbyBotBtn = nil
+BW_LobbyUpdateBtn = nil
+BW_LobbyPollItem = nil
+BW_LobbyLastArmed = nil
+BW_LobbyLastUpdateText = ""
 
 BW_LobbyHeaderBg = nil
 BW_LobbyHeaderText = nil
@@ -33,6 +39,10 @@ BW_LobbyState = {
     roster = {},
     target_count = 0,
     shown_count = 0,
+    next_tick_ms = 0,
+    last_clock_str = "",
+    clock_ticks = 0,
+    stale_frames = 0,
     next_tick_frame = 0,
     frame_counter = 0,
     req_seq = 0,
@@ -43,13 +53,11 @@ BW_LobbyState = {
     last_header_text = "",
 }
 
-local BW_INACTIVE_NOTICE = "^3Bot Server inactive - disabled in Online mode for account safety. Launch in LAN mode for bots (or check plugins/bwded/arm_error.txt if Plutonium updated)."
-
 -- All SetRect coordinates MUST stay strict Lua 5.3 integers (Kaguya SetRect binds int, not float).
 local BW_LIST_X = -281
-local BW_LIST_Y = 35
+local BW_LIST_Y = 34
 local BW_LIST_W = 281
-local BW_ROW_H = 19
+local BW_ROW_H = 20
 local BW_HEADER_Y = 6
 local BW_HEADER_H = 25
 local BW_MAX_BOTS = 17
@@ -187,12 +195,24 @@ local function bw_hide_all_lobby_bots()
     end
 end
 
-local function bw_schedule_next_trickle(slot_idx, gen_seq)
-    local step = 10 + ((slot_idx * 7 + gen_seq * 3) % 10)
-    BW_LobbyState.next_tick_frame = BW_LobbyState.frame_counter + step
+local function bw_schedule_next_trickle(slot_idx, gen_seq, now_ms)
+    local delay_ms = 50 + (((slot_idx + gen_seq) % 2) * 50)
+    if now_ms > 0 then
+        BW_LobbyState.next_tick_ms = now_ms + delay_ms
+    else
+        BW_LobbyState.next_tick_ms = 0
+        local step = 4 + ((slot_idx + gen_seq) % 4)
+        BW_LobbyState.next_tick_frame = BW_LobbyState.frame_counter + step
+    end
 end
 
-local function bw_trickle_due()
+local function bw_trickle_due(now_ms)
+    if now_ms > 0 then
+        if BW_LobbyState.next_tick_ms <= 0 or BW_LobbyState.next_tick_ms > now_ms + 5000 then
+            return true
+        end
+        return now_ms >= BW_LobbyState.next_tick_ms
+    end
     return BW_LobbyState.frame_counter >= BW_LobbyState.next_tick_frame
 end
 
@@ -207,7 +227,8 @@ local function bw_settings_signature(humans)
         .. bw_dvar_str("bw_ded_random_names", "1") .. "|"
         .. bw_dvar_str("bw_ded_owner_name_pct", "20") .. "|"
         .. humans .. "|"
-        .. bw_dvar_str("bots_skill_unc_cameo", "50")
+        .. bw_dvar_str("bots_skill_unc_cameo", "50") .. "|"
+        .. bw_dvar_str("bots_personality_femboy", "10")
 end
 
 -- Signals bwded.dll's background dvar poller without requiring any pre-START-GAME engine command:
@@ -267,19 +288,41 @@ local function bw_render_lobby_bots(humans)
     end
 end
 
-local function refresh_lobby_warn()
-    if BW_LobbyWarnItem == nil then
+local function refresh_lobby_bot_btn()
+    if BW_LobbyBotBtn == nil then
         return
     end
     local armed = (Game.GetDvarString("bw_ded_armed") == "1")
-    local text = armed and "" or BW_INACTIVE_NOTICE
-    if text ~= BW_LobbyLastWarn then
-        BW_LobbyLastWarn = text
-        BW_LobbyWarnItem:SetText(text)
+    if armed ~= BW_LobbyLastArmed then
+        BW_LobbyLastArmed = armed
+        if armed then
+            BW_LobbyBotBtn:SetText("BOT WARFARE")
+        else
+            BW_LobbyBotBtn:SetText("")
+            BW_LobbyBotBtn:SetMaterial("")
+        end
+    end
+    if BW_LobbyUpdateBtn ~= nil then
+        local upd_txt = ""
+        if armed and Game.GetDvarString("bw_update_available") == "1" then
+            local lbl = Game.GetDvarString("bw_update_label")
+            if lbl ~= nil and lbl ~= "" then
+                upd_txt = "^3UPDATE AVAILABLE (" .. lbl .. ")"
+            else
+                upd_txt = "^3UPDATE AVAILABLE"
+            end
+        end
+        if upd_txt ~= BW_LobbyLastUpdateText then
+            BW_LobbyLastUpdateText = upd_txt
+            BW_LobbyUpdateBtn:SetText(upd_txt)
+            if upd_txt == "" then
+                BW_LobbyUpdateBtn:SetMaterial("")
+            end
+        end
     end
 end
 
-local function refresh_lobby_bots()
+local function refresh_lobby_bots(now_ms)
     -- Strictly hidden and inert whenever unarmed (Online mode) or dedicated server toggled off.
     if not bw_is_lobby_active() then
         if BW_LobbyState.active or BW_LobbyState.header_shown then
@@ -289,8 +332,10 @@ local function refresh_lobby_bots()
             BW_LobbyState.roster = {}
             BW_LobbyState.target_count = 0
             BW_LobbyState.shown_count = 0
+            BW_LobbyState.next_tick_ms = 0
             bw_hide_all_lobby_bots()
         end
+        BW_LobbyState.ui_dirty = false
         return
     end
 
@@ -315,12 +360,12 @@ local function refresh_lobby_bots()
         if BW_LobbyState.pending_shuffle or prev_gen == nil then
             BW_LobbyState.pending_shuffle = false
             BW_LobbyState.shown_count = 0
-            bw_schedule_next_trickle(1, BW_LobbyState.gen_seq)
+            bw_schedule_next_trickle(1, BW_LobbyState.gen_seq, now_ms)
         elseif new_target < BW_LobbyState.shown_count then
             -- Instant drop when fill is lowered or more humans join.
             BW_LobbyState.shown_count = new_target
         elseif new_target > BW_LobbyState.shown_count then
-            bw_schedule_next_trickle(BW_LobbyState.shown_count + 1, BW_LobbyState.gen_seq)
+            bw_schedule_next_trickle(BW_LobbyState.shown_count + 1, BW_LobbyState.gen_seq, now_ms)
         end
         BW_LobbyState.ui_dirty = true
     end
@@ -337,13 +382,13 @@ local function refresh_lobby_bots()
         BW_LobbyState.ui_dirty = true
     end
 
-    -- Organic one-by-one join trickle using pure frame-counter stagger + subtle join tick sound.
+    -- Organic one-by-one join trickle paced in real wall-clock ms (50..100 ms/bot, FPS-independent) + join tick sound.
     local cap = bw_min2(BW_MAX_BOTS, BW_MAX_PLAYERS - humans)
     local want = bw_min3(BW_LobbyState.target_count, #BW_LobbyState.roster, cap)
-    if BW_LobbyState.shown_count < want and bw_trickle_due() then
+    if not BW_LobbyState.pending_shuffle and BW_LobbyState.shown_count < want and bw_trickle_due(now_ms) then
         BW_LobbyState.shown_count = BW_LobbyState.shown_count + 1
         Game.PlaySound("mouse_over")
-        bw_schedule_next_trickle(BW_LobbyState.shown_count + 1, BW_LobbyState.gen_seq)
+        bw_schedule_next_trickle(BW_LobbyState.shown_count + 1, BW_LobbyState.gen_seq, now_ms)
         BW_LobbyState.ui_dirty = true
     end
 
@@ -416,12 +461,12 @@ local function build_lobby_bot_widgets(menu)
     bw_add_item(menu, sbtn)
     BW_LobbyShuffleBtn = sbtn
 
-    -- Pre-allocate 17 fixed-rect pure-Lua row slots directly under host row 0 (y = 35):
+    -- Pre-allocate 17 fixed-rect pure-Lua row slots directly under host row 0 (y = 34..53.5):
     -- native MW3 column order aligned under host row: Name (+8, w=188) | Emblem (+202, 16x16) | Level (+222, w=28).
-    -- Uses Lua 5.3 integer floor division ((i * 39) // 2) for 19.5 px pitch with 100% integer SetRect args.
+    -- Uses uniform integer pitch == BW_ROW_H (20) starting at y = 54 so adjacent rows sit flush with zero gaps.
     BW_LobbySlots = {}
     for i = 1, BW_MAX_BOTS do
-        local row_y = BW_LIST_Y + ((i * 39) // 2)
+        local row_y = BW_LIST_Y + (i * BW_ROW_H)
 
         local bg = UI.Item.new()
         bg:SetRect(BW_LIST_X, row_y, BW_LIST_W, BW_ROW_H, 3, 1)
@@ -472,36 +517,111 @@ function Init()
     local menu = UI.MenuOverlay.new("menu_xboxlive_privatelobby")
     -- Anchor overlay menu in a global so Lua GC never frees it (and all overlay items) after 5-10 s.
     BW_LobbyMenu = menu
-    -- Seed req_seq from engine dvar so post-match Com_Restart lobby shuffles advance past bwded's last_req.
-    BW_LobbyState.req_seq = Game.GetDvarInt("bw_lobby_roll_req") or 0
-    local bw_btn = Menu_AddButton(menu, 5, "BOT WARFARE", function(m, button)
-        Game.OpenMenu("bots_warfare")
-    end)
-    if bw_btn ~= nil then
-        BW_LobbyRefs[#BW_LobbyRefs + 1] = bw_btn
+    -- Seed req_seq via GetDvarString (bw_lobby_roll_req is a type-7 string dvar; never read with GetDvarInt).
+    -- Starting at 1 when already "1" (so first roll sends "2") and 0 otherwise (so first roll sends "1")
+    -- guarantees the first post-Com_Restart roll is always positive and always differs from bwded's last_req.
+    if Game.GetDvarString("bw_lobby_roll_req") == "1" then
+        BW_LobbyState.req_seq = 1
+    else
+        BW_LobbyState.req_seq = 0
     end
+    -- Row 5 BOT WARFARE button using exact common.lua Menu_AddButton row-5 geometry,
+    -- starting hidden and strictly gated on bw_ded_armed == "1" (zero :IsVisible callbacks).
+    local bw_btn = UI.Item.new()
+    bw_btn:SetRect(-64, 135, 300, 17, 1, 1)
+    bw_btn:SetType(UI.ItemType.Button)
+    bw_btn:SetFont(UI.Fonts.NormalFont)
+    bw_btn:SetTextScale(0.375)
+    bw_btn:SetTextOffset(277, 18)
+    bw_btn:SetTextInvertX(true)
+    bw_btn:SetText("")
+    bw_btn:SetMaterial("")
+    bw_btn:OnFocus(function(m, btn)
+        if Game.GetDvarString("bw_ded_armed") == "1" then
+            btn:SetMaterial("navbar_selection_bar")
+            Game.PlaySound("mouse_over")
+        end
+    end)
+    bw_btn:OnLeaveFocus(function(m, btn)
+        btn:SetMaterial("")
+    end)
+    bw_btn:OnClick(function(m, btn)
+        if Game.GetDvarString("bw_ded_armed") == "1" then
+            Game.PlaySound("mouse_click")
+            Game.OpenMenu("bots_warfare")
+        end
+    end)
+    bw_add_item(menu, bw_btn)
+    BW_LobbyBotBtn = bw_btn
 
-    -- Row 6 status line (y = 35 + 20 * 6 = 155, clear of theater toggle at y = 182).
-    -- Registered before lobby bot widgets so safety banner + throttled lobby poller always arm.
-    local warn = UI.Item.new()
-    warn:SetRect(-64, 155, 636, 18, 1, 1)
-    warn:SetType(UI.ItemType.Text)
-    warn:SetFont(UI.Fonts.NormalFont)
-    warn:SetTextScale(0.25)
-    warn:SetTextOffset(12, 15)
-    warn:SetTextInvertX(false)
-    warn:SetText("")
-    warn:OnFrame(function(m, item)
+    -- Row 6 UPDATE AVAILABLE button (y=155, strictly hidden unless bw_ded_armed=="1" and bw_update_available=="1").
+    local upd_btn = UI.Item.new()
+    upd_btn:SetRect(-64, 155, 300, 17, 1, 1)
+    upd_btn:SetType(UI.ItemType.Button)
+    upd_btn:SetFont(UI.Fonts.NormalFont)
+    upd_btn:SetTextScale(0.35)
+    upd_btn:SetTextOffset(277, 18)
+    upd_btn:SetTextInvertX(true)
+    upd_btn:SetText("")
+    upd_btn:SetMaterial("")
+    upd_btn:OnFocus(function(m, btn)
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+            btn:SetMaterial("navbar_selection_bar")
+            Game.PlaySound("mouse_over")
+        end
+    end)
+    upd_btn:OnLeaveFocus(function(m, btn)
+        btn:SetMaterial("")
+    end)
+    upd_btn:OnClick(function(m, btn)
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+            Game.PlaySound("mouse_click")
+            Game.OpenMenu("bw_update_popup")
+        end
+    end)
+    bw_add_item(menu, upd_btn)
+    BW_LobbyUpdateBtn = upd_btn
+
+    -- Invisible throttled ~40 ms poller anchor (toggles Row 5/6 buttons + lobby bot roster in LAN mode only).
+    local poll = UI.Item.new()
+    poll:SetRect(-64, 174, 1, 1, 1, 1)
+    poll:SetType(UI.ItemType.Text)
+    poll:SetFont(UI.Fonts.NormalFont)
+    poll:SetTextScale(0.25)
+    poll:SetTextOffset(0, 0)
+    poll:SetTextInvertX(false)
+    poll:SetText("")
+    poll:OnFrame(function(m, item)
         BW_LobbyState.frame_counter = BW_LobbyState.frame_counter + 1
-        if (BW_LobbyState.frame_counter % 10) ~= 1 then
+        local clk_s = Game.GetDvarString("bw_lobby_clock_ms")
+        if clk_s ~= nil and clk_s ~= "" and clk_s ~= BW_LobbyState.last_clock_str then
+            BW_LobbyState.last_clock_str = clk_s
+            BW_LobbyState.clock_ticks = BW_LobbyState.clock_ticks + 1
+            BW_LobbyState.stale_frames = 0
+            local now_ms = BW_LobbyState.clock_ticks * 50
+            refresh_lobby_bot_btn()
+            refresh_lobby_bots(now_ms)
             return
         end
-        refresh_lobby_warn()
-        refresh_lobby_bots()
+        BW_LobbyState.stale_frames = BW_LobbyState.stale_frames + 1
+        if BW_LobbyState.ui_dirty then
+            refresh_lobby_bot_btn()
+            refresh_lobby_bots(BW_LobbyState.clock_ticks * 50)
+        elseif clk_s == nil or clk_s == "" then
+            if (BW_LobbyState.frame_counter % 10) == 1 then
+                refresh_lobby_bot_btn()
+                refresh_lobby_bots(0)
+            end
+        elseif BW_LobbyState.stale_frames >= 60 then
+            BW_LobbyState.stale_frames = 0
+            BW_LobbyState.clock_ticks = BW_LobbyState.clock_ticks + 1
+            refresh_lobby_bot_btn()
+            refresh_lobby_bots(BW_LobbyState.clock_ticks * 50)
+        end
     end)
-    bw_add_item(menu, warn)
-    BW_LobbyWarnItem = warn
-    refresh_lobby_warn()
+    bw_add_item(menu, poll)
+    BW_LobbyPollItem = poll
+    refresh_lobby_bot_btn()
 
     build_lobby_bot_widgets(menu)
 end

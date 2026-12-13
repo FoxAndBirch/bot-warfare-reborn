@@ -990,6 +990,11 @@ pick_personality_id()
 		}
 	}
 
+	if ( self bot_is_femboy_name() && getdvarint( "bots_personality_femboy" ) > 0 && self bot_personality_available( "femboy" ) )
+	{
+		return "femboy";
+	}
+
 	total = 0;
 
 	for ( i = 0; i < level.bot_personality_ids.size; i++ )
@@ -1282,10 +1287,23 @@ bot_tdm_team_cap_watch()
 	}
 }
 
+bot_is_femboy_name()
+{
+	if ( !isdefined( self.name ) )
+	{
+		return false;
+	}
+
+	n = tolower( self.name );
+
+	return issubstr( n, "uwu" ) || issubstr( n, "owo" ) || issubstr( n, "nya" ) ||
+		issubstr( n, "fox" ) || issubstr( n, "cat" ) || issubstr( n, "_boy" ) ||
+		issubstr( n, "nasenbluten" );
+}
+
 bot_personality_available( id )
 {
 	max_alive = BotPF( id, "max_alive" );
-	is_nasen = isdefined( self.name ) && issubstr( tolower( self.name ), "nasenbluten" );
 
 	// Difficulty v3.2 unc_roster filter (strictly gated on bots_skill_sheet >= 1; forced personalities bypass pick_personality_id).
 	if ( getdvarint( "bots_skill_sheet" ) >= 1 && self maps\mp\bots\_bot_difficulty::diff_bot_unc_roster() && bot_is_unc_excluded( id ) )
@@ -1347,18 +1365,17 @@ bot_personality_available( id )
 
 	if ( id == "femboy" )
 	{
-		if ( is_nasen )
-		{
-			if ( getdvarint( "bots_personality_femboy" ) == 0 )
-			{
-				return false;
-			}
-			return true;
-		}
-		if ( !level.bot_femboy_allowed )
+		if ( getdvarint( "bots_personality_femboy" ) == 0 )
 		{
 			return false;
 		}
+
+		if ( !self bot_is_femboy_name() )
+		{
+			return false;
+		}
+
+		return true;
 	}
 
 	if ( !isdefined( max_alive ) || max_alive <= 0 )
