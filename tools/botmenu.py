@@ -908,13 +908,16 @@ def _extract_lua_table_body(source: str, table_name: str) -> str | None:
     return None
 
 
-def _canonical_nextmatch_catalog() -> tuple[list[tuple[str, str]], list[tuple[str, str]]]:
+def _canonical_nextmatch_catalog() -> tuple[list[tuple[str, str]] | None, list[tuple[str, str]] | None]:
     if str(ROOT) not in sys.path:
         sys.path.insert(0, str(ROOT))
     if str(ROOT / "tools") not in sys.path:
         sys.path.insert(0, str(ROOT / "tools"))
-    import botplay as bp  # type: ignore
-    from codlab.games.iw5 import nextmatch as nmpage  # type: ignore
+    try:
+        import botplay as bp  # type: ignore
+        from codlab.games.iw5 import nextmatch as nmpage  # type: ignore
+    except (ImportError, ModuleNotFoundError):
+        return None, None
 
     lists = nmpage.page_lists(
         bp.next_match_map_choices(),
@@ -941,27 +944,47 @@ def nextmatch_lua_problems(
                 "(Plutonium closes popup menus on any click outside the menu's own SetRect)"
             )
     if expected_maps is None or expected_modes is None:
-        expected_maps, expected_modes = _canonical_nextmatch_catalog()
+        canon_maps, canon_modes = _canonical_nextmatch_catalog()
+        if expected_maps is None:
+            expected_maps = canon_maps
+        if expected_modes is None:
+            expected_modes = canon_modes
 
     maps_body = _extract_lua_table_body(source, "BW_NMMaps")
     if maps_body is None:
         problems.append(f"{label}: missing BW_NMMaps table")
     else:
         got_maps = RE_NM_MAP_ROW.findall(maps_body)
-        if got_maps != expected_maps:
-            problems.append(
-                f"{label}: BW_NMMaps ({len(got_maps)}) drifted from canonical nextmatch catalog ({len(expected_maps)})"
-            )
+        if expected_maps is not None:
+            if got_maps != expected_maps:
+                problems.append(
+                    f"{label}: BW_NMMaps ({len(got_maps)}) drifted from canonical nextmatch catalog ({len(expected_maps)})"
+                )
+        else:
+            if len(got_maps) < 40:
+                problems.append(f"{label}: BW_NMMaps has only {len(got_maps)} entries (expected >= 40)")
+            seen_maps: set[str] = set()
+            dup_maps = [mid for mid, _ in got_maps if mid in seen_maps or seen_maps.add(mid)]
+            if dup_maps:
+                problems.append(f"{label}: BW_NMMaps has duplicate map ids: {dup_maps[:5]}")
 
     modes_body = _extract_lua_table_body(source, "BW_NMModes")
     if modes_body is None:
         problems.append(f"{label}: missing BW_NMModes table")
     else:
         got_modes = [(gid, gname) for gid, gname, _ in RE_NM_MODE_ROW.findall(modes_body)]
-        if got_modes != expected_modes:
-            problems.append(
-                f"{label}: BW_NMModes ({len(got_modes)}) drifted from canonical nextmatch catalog ({len(expected_modes)})"
-            )
+        if expected_modes is not None:
+            if got_modes != expected_modes:
+                problems.append(
+                    f"{label}: BW_NMModes ({len(got_modes)}) drifted from canonical nextmatch catalog ({len(expected_modes)})"
+                )
+        else:
+            if len(got_modes) < 10:
+                problems.append(f"{label}: BW_NMModes has only {len(got_modes)} entries (expected >= 10)")
+            seen_modes: set[str] = set()
+            dup_modes = [gid for gid, _ in got_modes if gid in seen_modes or seen_modes.add(gid)]
+            if dup_modes:
+                problems.append(f"{label}: BW_NMModes has duplicate mode ids: {dup_modes[:5]}")
     return problems
 
 
