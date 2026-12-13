@@ -1,0 +1,2 @@
+# Preserve exact file line endings across all checkouts.
+* -text

@@ -291,7 +291,11 @@ def compact_tree(src, dest, *, protect=()):
     canonical = {p: defaultpack.normalize_member(p) for p in data}
     _need(len(set(canonical.values())) == len(canonical), "normalized member collision")
     _need(not any(name == HELPER and p != HELPER for p, name in canonical.items()), "noncanonical helper collision")
-    _need(HELPER not in data or data[HELPER] == HELPER_SOURCE, "unknown helper collision")
+    _need(
+        HELPER not in data
+        or data[HELPER].replace(b"\r\n", b"\n") == HELPER_SOURCE.replace(b"\r\n", b"\n"),
+        "unknown helper collision",
+    )
     made, modules, preserved = dict(data), [], []
     for path, raw in sorted(data.items()):
         if path.lower().endswith(".gsc") and path != HELPER:
