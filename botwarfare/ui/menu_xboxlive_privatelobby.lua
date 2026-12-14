@@ -304,7 +304,9 @@ local function refresh_lobby_bot_btn()
     end
     if BW_LobbyUpdateBtn ~= nil then
         local upd_txt = ""
-        if armed and Game.GetDvarString("bw_update_available") == "1" then
+        if armed and Game.GetDvarString("bw_map_data_missing") == "1" then
+            upd_txt = "^1MISSING MAP DATA - CLICK TO DOWNLOAD"
+        elseif armed and Game.GetDvarString("bw_update_available") == "1" then
             local lbl = Game.GetDvarString("bw_update_label")
             if lbl ~= nil and lbl ~= "" then
                 upd_txt = "^3UPDATE AVAILABLE (" .. lbl .. ")"
@@ -554,7 +556,7 @@ function Init()
     bw_add_item(menu, bw_btn)
     BW_LobbyBotBtn = bw_btn
 
-    -- Row 6 UPDATE AVAILABLE button (y=155, strictly hidden unless bw_ded_armed=="1" and bw_update_available=="1").
+    -- Row 6 UPDATE AVAILABLE / MISSING MAP DATA button (y=155, strictly hidden unless armed in LAN mode).
     local upd_btn = UI.Item.new()
     upd_btn:SetRect(-64, 155, 300, 17, 1, 1)
     upd_btn:SetType(UI.ItemType.Button)
@@ -565,7 +567,8 @@ function Init()
     upd_btn:SetText("")
     upd_btn:SetMaterial("")
     upd_btn:OnFocus(function(m, btn)
-        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+        if Game.GetDvarString("bw_ded_armed") == "1" and
+           (Game.GetDvarString("bw_map_data_missing") == "1" or Game.GetDvarString("bw_update_available") == "1") then
             btn:SetMaterial("navbar_selection_bar")
             Game.PlaySound("mouse_over")
         end
@@ -574,7 +577,13 @@ function Init()
         btn:SetMaterial("")
     end)
     upd_btn:OnClick(function(m, btn)
-        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+        if Game.GetDvarString("bw_ded_armed") ~= "1" then
+            return
+        end
+        if Game.GetDvarString("bw_map_data_missing") == "1" then
+            Game.PlaySound("mouse_click")
+            Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
+        elseif Game.GetDvarString("bw_update_available") == "1" then
             Game.PlaySound("mouse_click")
             Game.OpenMenu("bw_update_popup")
         end

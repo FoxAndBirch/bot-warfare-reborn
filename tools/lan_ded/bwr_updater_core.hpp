@@ -637,6 +637,20 @@ struct InstalledState {
     bool is_setup_install = false;
 };
 
+inline bool dir_has_any_bna_file(const fs::path& dir) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return false;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        std::string ext = entry.path().extension().string();
+        for (char& c : ext) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (ext == ".bna") return true;
+    }
+    return false;
+}
+
 inline InstalledState detect_installed_state(const fs::path& pluto_root, const fs::path& state_dir) {
     InstalledState st;
     const fs::path bundle = pluto_root / "plugins" / "bwded";
@@ -678,14 +692,17 @@ inline InstalledState detect_installed_state(const fs::path& pluto_root, const f
         }
     }
 
-    // Check plugins/bwded/data_manifest.json
+    // Check plugins/bwded/data_manifest.json + actual .bna presence
     {
         std::string dm_txt;
         bwded::JsonVal dj;
         if (bwded::read_file_text(bundle / "data_manifest.json", &dm_txt) &&
             bwded::json_parse(dm_txt, &dj) && dj.type == bwded::JsonVal::kObj &&
             dj.int_or("version", 0) == 1 && dj.int_or("map_data_version", 0) > 0 &&
-            dj.obj.find("files") != dj.obj.end() && dj.obj["files"].type == bwded::JsonVal::kObj) {
+            dj.obj.find("files") != dj.obj.end() && dj.obj["files"].type == bwded::JsonVal::kObj &&
+            !dj.obj["files"].obj.empty() &&
+            (dir_has_any_bna_file(bundle / "data") ||
+             dir_has_any_bna_file(pluto_root / "storage" / "iw5" / "botnav"))) {
             st.map_data_version = static_cast<int>(dj.int_or("map_data_version", 0));
             st.data_manifest_missing_or_corrupt = false;
         } else {
@@ -694,6 +711,17 @@ inline InstalledState detect_installed_state(const fs::path& pluto_root, const f
         }
     }
     return st;
+}
+
+inline bool is_map_data_missing(const InstalledState& inst) {
+    return inst.map_data_version <= 0 || inst.data_manifest_missing_or_corrupt;
+}
+
+inline std::string format_installed_map_data_label(const InstalledState& inst) {
+    if (is_map_data_missing(inst)) {
+        return "Map Data: Not Installed";
+    }
+    return "Map Data v" + std::to_string(inst.map_data_version);
 }
 
 enum class UpdateKind {
@@ -826,6 +854,74 @@ inline UpdatePlan plan_update(const InstalledState& inst, const LatestManifest& 
         p.summary = !latest.map_data.summary.empty() ? latest.map_data.summary : latest.summary;
     }
     return p;
+}
+
+inline std::string format_updater_header(const InstalledState& inst, const LatestManifest* latest) {
+    std::string header = "Installed: Core v" + inst.core_version +
+                         " | " + format_installed_map_data_label(inst);
+    if (latest) {
+        header += "    |    Latest: Core v" + latest->version;
+        if (latest->has_map_data) {
+            header += " | Map Data v" + std::to_string(latest->map_data.version);
+        }
+    }
+    return header;
+}
+
+inline std::string format_updater_details(const InstalledState& inst, const LatestManifest* latest,
+                                          const UpdatePlan& plan, const std::string& last_err) {
+    if (!last_err.empty()) {
+        return "Could not complete update check:\r\n" + last_err;
+    }
+    if (!latest) {
+        return "Checking GitHub Releases for signed update manifest...";
+    }
+    if (plan.available) {
+        std::string details;
+        if (plan.need_map_data && is_map_data_missing(inst)) {
+            details = "Missing BWR Map Data Pack (66 pre-baked MW3 maps).\r\n"
+                      "Do you want to download and install the signed Map Data Pack from GitHub?\r\n\r\n"
+                      "Download: " + plan.label + " (" + plan.size_label + ")\r\n";
+        } else {
+            details = "Do you want to download and install this update from GitHub?\r\n\r\n"
+                      "Update: " + plan.label + " (" + plan.size_label + ")\r\n";
+        }
+        if (!plan.summary.empty()) {
+            details += "Changes: " + plan.summary + "\r\n";
+        }
+        details += "\r\nDownload URL(s):\r\n";
+        if (plan.need_core) details += "  " + plan.core_asset.url + "\r\n";
+        if (plan.need_map_data) details += "  " + plan.map_asset.url + "\r\n";
+        return details;
+    }
+    return "Bot Warfare Reborn is up to date.\r\n\r\n"
+           "Core: v" + inst.core_version + "\r\n" +
+           format_installed_map_data_label(inst);
+}
+
+inline std::string format_map_data_download_progress(const InstalledState& inst, const UpdatePlan& plan,
+                                                     int latest_map_ver, bool with_size) {
+    if (is_map_data_missing(inst)) {
+        std::string s = "Missing Map Data Pack - Downloading Map Data v" + std::to_string(latest_map_ver);
+        if (with_size) {
+            s += " (" + format_mb_tenths(plan.map_asset.size_bytes) + " MB)";
+        }
+        s += "...";
+        return s;
+    }
+    std::string s = "Downloading " + plan.map_asset.filename;
+    if (with_size) {
+        s += " (" + format_mb_tenths(plan.map_asset.size_bytes) + " MB)";
+    }
+    s += "...";
+    return s;
+}
+
+inline std::string format_map_data_apply_progress(const InstalledState& inst, int latest_map_ver) {
+    if (is_map_data_missing(inst)) {
+        return "Missing Map Data Pack - Installing Map Data v" + std::to_string(latest_map_ver) + "...";
+    }
+    return "Verifying and applying Map Data v" + std::to_string(latest_map_ver) + "...";
 }
 
 // Re-evaluate post-apply installed state: clear last_attempted_apply_version ONLY if the

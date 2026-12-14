@@ -489,12 +489,15 @@ bool self_copy_and_reexec(const CliOptions& opt) {
 
 int run_check_only(const CliOptions& opt) {
     UpdaterPrefs prefs = read_updater_prefs(opt.state_dir);
+    const InstalledState inst = detect_installed_state(opt.root, opt.state_dir);
     if (!opt.force) {
         if (!prefs.auto_check) return 0;
-        if (!is_cooldown_elapsed(prefs.last_checked_utc, now_utc_unix_seconds())) return 0;
+        if (!is_map_data_missing(inst) &&
+            !is_cooldown_elapsed(prefs.last_checked_utc, now_utc_unix_seconds())) {
+            return 0;
+        }
     }
 
-    const InstalledState inst = detect_installed_state(opt.root, opt.state_dir);
     LatestManifest latest;
     std::string err;
     if (!fetch_verified_latest(&latest, &err)) {
@@ -638,12 +641,12 @@ bool execute_apply_pipeline(const CliOptions& opt, const LatestManifest* cached_
     // 4. Download & apply Map Data Pack if needed (with automatic delta -> full fallback)
     if (plan.need_map_data) {
         const fs::path map_file = staging / plan.map_asset.filename;
-        report("Downloading " + plan.map_asset.filename + " (" +
-                   format_mb_tenths(plan.map_asset.size_bytes) + " MB)...", 60);
+        report(format_map_data_download_progress(inst, plan, latest.map_data.version, /*with_size=*/true), 60);
         auto prog = [&](uint64_t done, uint64_t total) {
             const uint64_t denom = (total > 0) ? total : plan.map_asset.size_bytes;
             const int frac = denom > 0 ? static_cast<int>((done * 25ull) / denom) : 0;
-            report("Downloading " + plan.map_asset.filename + "...", 60 + std::clamp(frac, 0, 25));
+            report(format_map_data_download_progress(inst, plan, latest.map_data.version, /*with_size=*/false),
+                   60 + std::clamp(frac, 0, 25));
         };
         if (!winhttp_fetch_impl(plan.map_asset.url, kDownloadTimeoutMs, 0,
                                 &map_file, plan.map_asset.sha256, nullptr, prog, cb.cancel, err)) {
@@ -651,7 +654,7 @@ bool execute_apply_pipeline(const CliOptions& opt, const LatestManifest* cached_
             return false;
         }
 
-        report("Verifying and applying Map Data v" + std::to_string(latest.map_data.version) + "...", 88);
+        report(format_map_data_apply_progress(inst, latest.map_data.version), 88);
         stamp_apply_attempt();
         std::string map_err;
         bool map_ok = apply_map_data_zip(opt.root, map_file, plan.use_map_delta, &map_err);
@@ -738,36 +741,9 @@ void set_ctrl_text(HWND h, const std::string& utf8) {
 void refresh_interactive_ui(GuiState* st) {
     std::lock_guard<std::mutex> lk(st->mu);
     const bool busy = st->busy.load();
-    std::string header = "Installed: Core v" + st->inst.core_version +
-                         " | Map Data v" + std::to_string(st->inst.map_data_version);
-    if (st->has_latest) {
-        header += "    |    Latest: Core v" + st->latest.version;
-        if (st->latest.has_map_data) {
-            header += " | Map Data v" + std::to_string(st->latest.map_data.version);
-        }
-    }
-    set_ctrl_text(st->lbl_status, header);
-
-    std::string details;
-    if (!st->last_err.empty()) {
-        details = "Could not complete update check:\r\n" + st->last_err;
-    } else if (!st->has_latest) {
-        details = "Checking GitHub Releases for signed update manifest...";
-    } else if (st->plan.available) {
-        details = "Do you want to download and install this update from GitHub?\r\n\r\n"
-                  "Update: " + st->plan.label + " (" + st->plan.size_label + ")\r\n";
-        if (!st->plan.summary.empty()) {
-            details += "Changes: " + st->plan.summary + "\r\n";
-        }
-        details += "\r\nDownload URL(s):\r\n";
-        if (st->plan.need_core) details += "  " + st->plan.core_asset.url + "\r\n";
-        if (st->plan.need_map_data) details += "  " + st->plan.map_asset.url + "\r\n";
-    } else {
-        details = "Bot Warfare Reborn is up to date.\r\n\r\n"
-                  "Core: v" + st->inst.core_version + "\r\n"
-                  "Map Data Pack: v" + std::to_string(st->inst.map_data_version);
-    }
-    set_ctrl_text(st->edit_details, details);
+    const LatestManifest* latest_ptr = st->has_latest ? &st->latest : nullptr;
+    set_ctrl_text(st->lbl_status, format_updater_header(st->inst, latest_ptr));
+    set_ctrl_text(st->edit_details, format_updater_details(st->inst, latest_ptr, st->plan, st->last_err));
 
     SendMessageW(st->chk_autocheck, BM_SETCHECK, st->prefs.auto_check ? BST_CHECKED : BST_UNCHECKED, 0);
     EnableWindow(st->btn_install, !busy && st->plan.available);

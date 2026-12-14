@@ -1302,10 +1302,18 @@ function BW_refresh_update_btn()
     if BW_HeaderUpdateBtn == nil then
         return
     end
-    local show = (Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1")
-    if show then
+    local armed = (Game.GetDvarString("bw_ded_armed") == "1")
+    local missing_maps = (armed and Game.GetDvarString("bw_map_data_missing") == "1")
+    local upd_avail = (armed and Game.GetDvarString("bw_update_available") == "1")
+    if missing_maps then
+        BW_HeaderUpdateBtn:SetRect(185, 4, 90, 22, 1, 1)
+        BW_HeaderUpdateBtn:SetBackColor(0.48, 0.11, 0.09, 0.96)
+        BW_HeaderUpdateBtn:SetTextOffset(11, 16)
+        BW_HeaderUpdateBtn:SetText("^3GET MAPS")
+    elseif upd_avail then
         BW_HeaderUpdateBtn:SetRect(185, 4, 90, 22, 1, 1)
         BW_HeaderUpdateBtn:SetBackColor(0.32, 0.24, 0.08, 0.94)
+        BW_HeaderUpdateBtn:SetTextOffset(18, 16)
         BW_HeaderUpdateBtn:SetText("^3UPDATE")
     else
         BW_HeaderUpdateBtn:SetRect(0, 0, 0, 0, 1, 1)
@@ -1428,16 +1436,33 @@ function BW_refresh_safety_banner()
         return
     end
     local armed = (Game.GetDvarString("bw_ded_armed") == "1")
-    if armed == BW_SafetyLastArmed then
+    local missing = (armed and Game.GetDvarString("bw_map_data_missing") == "1")
+    if armed == BW_SafetyLastArmed and missing == BW_SafetyLastMissing then
         return
     end
     BW_SafetyLastArmed = armed
-    if armed then
-        BW_SafetyBannerBg:SetBackColor(0.08, 0.17, 0.09, 0.88)
-        BW_SafetyBannerText:SetText("^2Bot Server Ready (LAN)  ^7-  Press START GAME in the Private Match lobby to play with native bots.")
+    BW_SafetyLastMissing = missing
+    if armed and missing then
+        BW_SafetyBannerBg:SetBackColor(0.42, 0.08, 0.08, 0.96)
+        BW_SafetyBannerText:SetText("")
+        if BW_MapDataBannerBtn ~= nil then
+            BW_MapDataBannerBtn:SetRect(-56, 32, 624, 17, 1, 1)
+            BW_MapDataBannerBtn:SetBackColor(0.46, 0.10, 0.08, 0.96)
+            BW_MapDataBannerBtn:SetText("^1Missing BWR Map Data - Click to Download Now  ^3(66 pre-baked MW3 maps)")
+        end
     else
-        BW_SafetyBannerBg:SetBackColor(0.26, 0.20, 0.07, 0.92)
-        BW_SafetyBannerText:SetText("^3Bot Server inactive - disabled in Online mode for account safety. Launch in LAN mode for bots (or check plugins/bwded/arm_error.txt if Plutonium updated).")
+        if BW_MapDataBannerBtn ~= nil then
+            BW_MapDataBannerBtn:SetRect(0, 0, 0, 0, 1, 1)
+            BW_MapDataBannerBtn:SetBackColor(0, 0, 0, 0)
+            BW_MapDataBannerBtn:SetText("")
+        end
+        if armed then
+            BW_SafetyBannerBg:SetBackColor(0.08, 0.17, 0.09, 0.88)
+            BW_SafetyBannerText:SetText("^2Bot Server Ready (LAN)  ^7-  Press START GAME in the Private Match lobby to play with native bots.")
+        else
+            BW_SafetyBannerBg:SetBackColor(0.26, 0.20, 0.07, 0.92)
+            BW_SafetyBannerText:SetText("^3Bot Server inactive - disabled in Online mode for account safety. Launch in LAN mode for bots (or check plugins/bwded/arm_error.txt if Plutonium updated).")
+        end
     end
 end
 
@@ -1487,6 +1512,7 @@ function BW_build_root()
         end
         BW_LocalValues = {}
         BW_SafetyLastArmed = nil
+        BW_SafetyLastMissing = nil
         BW_refresh_all()
         BW_refresh_safety_banner()
         if Game.GetDvarString("bw_ded_armed") ~= "1" then
@@ -1531,7 +1557,18 @@ function BW_build_root()
     hdr_upd:SetText("")
     hdr_upd:SetBackColor(0, 0, 0, 0)
     hdr_upd:OnFocus(function(menu, b)
-        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+        if Game.GetDvarString("bw_ded_armed") ~= "1" then
+            return
+        end
+        if Game.GetDvarString("bw_map_data_missing") == "1" then
+            b:SetBackColor(0.68, 0.16, 0.12, 0.98)
+            Game.PlaySound("mouse_over")
+            BW_set_info(
+                "^1Missing BWR Map Data Pack",
+                "66 pre-baked MW3 maps require the signed Map Data Pack.",
+                "Click to close MW3, download & install Map Data automatically, and relaunch."
+            )
+        elseif Game.GetDvarString("bw_update_available") == "1" then
             b:SetBackColor(0.46, 0.35, 0.10, 0.98)
             Game.PlaySound("mouse_over")
             BW_set_info(
@@ -1545,7 +1582,18 @@ function BW_build_root()
         BW_refresh_update_btn()
     end)
     hdr_upd:OnClick(function(menu, b)
-        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+        if Game.GetDvarString("bw_ded_armed") ~= "1" then
+            return
+        end
+        if Game.GetDvarString("bw_map_data_missing") == "1" then
+            Game.PlaySound("mouse_click")
+            Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
+            BW_set_info(
+                "^3Downloading BWR Map Data Pack...",
+                "Closing MW3 and launching bwr-updater.exe to install the signed Map Data Pack.",
+                "MW3 will reopen automatically in LAN mode once the 66 pre-baked maps finish installing."
+            )
+        elseif Game.GetDvarString("bw_update_available") == "1" then
             Game.PlaySound("mouse_click")
             Game.OpenMenu("bw_update_popup")
         end
@@ -1560,9 +1608,48 @@ function BW_build_root()
     sep_top:SetMaterial("gradient_fadein")
     BW_add_item(screen, refs, sep_top)
 
-    -- Persistent fail-closed Bot Server status banner (refreshed in OnOpen; 0 per-frame callbacks)
+    -- Persistent fail-closed Bot Server status banner + clickable Missing Map Data download banner
     BW_SafetyBannerBg = BW_make_rect(screen, refs, -56, 32, 624, 17, 1, 1, 0.26, 0.20, 0.07, 0.92)
     BW_SafetyBannerText = BW_make_text(screen, refs, -48, 32, 612, 17, UI.Fonts.NormalFont, 0.24, 0, 13, false, "")
+
+    local md_btn = UI.Item.new()
+    md_btn:SetRect(0, 0, 0, 0, 1, 1)
+    md_btn:SetType(UI.ItemType.Button)
+    md_btn:SetFont(UI.Fonts.NormalFont)
+    md_btn:SetTextScale(0.25)
+    md_btn:SetTextOffset(8, 13)
+    md_btn:SetTextInvertX(false)
+    md_btn:SetText("")
+    md_btn:SetBackColor(0, 0, 0, 0)
+    md_btn:OnFocus(function(menu, b)
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_map_data_missing") == "1" then
+            b:SetBackColor(0.66, 0.16, 0.12, 0.98)
+            Game.PlaySound("mouse_over")
+            BW_set_info(
+                "^1Missing BWR Map Data Pack",
+                "This install is missing the signed Map Data Pack (66 pre-baked MW3 maps).",
+                "Click this banner to download & install Map Data automatically via bwr-updater.exe."
+            )
+        end
+    end)
+    md_btn:OnLeaveFocus(function(menu, b)
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_map_data_missing") == "1" then
+            b:SetBackColor(0.46, 0.10, 0.08, 0.96)
+        end
+    end)
+    md_btn:OnClick(function(menu, b)
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_map_data_missing") == "1" then
+            Game.PlaySound("mouse_click")
+            Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
+            BW_set_info(
+                "^3Downloading BWR Map Data Pack...",
+                "Closing MW3 and launching bwr-updater.exe to install the signed Map Data Pack.",
+                "MW3 will reopen automatically in LAN mode once the 66 pre-baked maps finish installing."
+            )
+        end
+    end)
+    BW_add_item(screen, refs, md_btn)
+    BW_MapDataBannerBtn = md_btn
 
     -- Two main column cards: Left Sidebar & Right Settings Pane
     BW_make_rect(screen, refs, -56, 52, 186, 318, 1, 1, 0.08, 0.10, 0.09, 0.88)

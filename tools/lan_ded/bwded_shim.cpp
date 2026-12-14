@@ -529,6 +529,26 @@ std::mutex g_update_mu;
 bool g_update_status_loaded = false;
 fs::file_time_type g_update_status_mtime{};
 std::string g_last_update_key;
+bool g_map_data_missing_set = false;
+bool g_last_map_data_missing = false;
+
+bool refresh_map_data_missing_dvar(bool force) {
+    const bool missing = detect_map_data_missing(g_plutonium_root, g_plugins_dir);
+    bool publish = false;
+    {
+        std::lock_guard<std::mutex> lk(g_update_mu);
+        if (force || !g_map_data_missing_set || missing != g_last_map_data_missing) {
+            g_map_data_missing_set = true;
+            g_last_map_data_missing = missing;
+            publish = true;
+        }
+    }
+    if (publish) {
+        queue_cmd(format_map_data_missing_cmd(missing));
+        log_line("map_data_missing published: " + std::string(missing ? "1" : "0"));
+    }
+    return missing;
+}
 
 std::wstring shim_utf8_to_wide(const std::string& s) {
     if (s.empty()) return {};
@@ -632,6 +652,7 @@ void poll_update_status_file(bool force) {
 }
 
 void maybe_launch_startup_update_check() {
+    const bool map_data_missing = refresh_map_data_missing_dvar(/*force=*/true);
     const fs::path state_dir = get_bwr_updater_state_dir();
     if (state_dir.empty()) return;
     const std::string game_dir = seh_read_string_dvar("fs_basepath");
@@ -643,11 +664,20 @@ void maybe_launch_startup_update_check() {
     std::error_code ec;
     if (!fs::is_regular_file(updater_exe, ec)) return;
     const int64_t now_sec = static_cast<int64_t>(std::time(nullptr));
-    if (!should_spawn_startup_update_check(state_dir, now_sec)) return;
+    if (!should_spawn_startup_update_check(state_dir, now_sec, kUpdaterCheckCooldownSeconds,
+                                           /*bypass_cooldown=*/map_data_missing)) {
+        return;
+    }
+    std::vector<std::string> argv = {updater_exe.string(), "--check-only"};
+    if (map_data_missing) {
+        argv.push_back("--force");
+    }
     uint32_t pid = 0;
     std::string err;
-    if (spawn_hidden({updater_exe.string(), "--check-only"}, g_plugins_dir / "bwded", nullptr, &pid, &err)) {
-        log_line("spawned startup bwr-updater.exe --check-only pid=" + std::to_string(pid));
+    if (spawn_hidden(argv, g_plugins_dir / "bwded", nullptr, &pid, &err)) {
+        log_line(std::string("spawned startup bwr-updater.exe --check-only") +
+                 (map_data_missing ? " --force (map_data_missing)" : "") +
+                 " pid=" + std::to_string(pid));
     } else {
         log_line("startup bwr-updater.exe --check-only failed: " + err);
     }
@@ -704,7 +734,7 @@ void handle_update_request_action(const std::string& action) {
         return;
     }
 
-    if (action == "apply") {
+    if (action == "apply" || action == "download_maps") {
         if (!has_updater) {
             queue_cmd(format_update_error_cmd("Updater not found: plugins/bwded/bwr-updater.exe"));
             return;
@@ -719,11 +749,11 @@ void handle_update_request_action(const std::string& action) {
         // 3. Launch detached visible bwr-updater.exe; queue quit ONLY if CreateProcessW succeeds
         std::string err;
         if (!spawn_detached_visible_w(argv, g_plugins_dir / "bwded", &err)) {
-            log_line("bwr-updater.exe --apply launch failed: " + err);
+            log_line("bwr-updater.exe --apply (" + action + ") launch failed: " + err);
             queue_cmd(format_update_error_cmd(err));
             return;
         }
-        log_line("launched bwr-updater.exe --apply; queueing clean MW3 quit");
+        log_line("launched bwr-updater.exe --apply (" + action + "); queueing clean MW3 quit");
         queue_cmd(format_update_error_cmd("") + "quit\n");
     }
 }
@@ -731,8 +761,9 @@ void handle_update_request_action(const std::string& action) {
 // Polls bw_lobby_roll_req on g_arm_thread every ~50 ms using only thread-safe engine calls
 // (Dvar_GetBool, Dvar_GetInt, Dvar_GetString on type-7 string dvar, CS-locked Cbuf_AddText).
 // Publishes monotonic wall-clock bw_lobby_clock_ms while in Private Match lobby so Lua bot-join
-// trickle is decoupled from FPS, refreshes bw_usermaps + update_status.json every ~2 s, and
-// processes latched bw_update_req commands. Zero SDK scheduler(), zero Cmd_AddCommand off main thread.
+// trickle is decoupled from FPS, refreshes bw_usermaps + update_status.json + bw_map_data_missing
+// every ~2 s, and processes latched bw_update_req commands both in lobby and in-game.
+// Zero SDK scheduler(), zero Cmd_AddCommand off main thread.
 void lobby_roll_poll_loop() {
     auto get_bool = reinterpret_cast<DvarGetBoolFn>(kFnDvarGetBool);
     auto get_int = reinterpret_cast<DvarGetIntFn>(kFnDvarGetInt);
@@ -741,37 +772,45 @@ void lobby_roll_poll_loop() {
     int ticks_since_usermaps = 40;
     UpdateReqLatch update_latch;
     while (!g_arm_stop.load()) {
-        if (g_armed.load() && !get_bool("cl_ingame")) {
-            if (get_bool("xblive_privatematch")) {
-                queue_cmd(format_lobby_clock_cmd(GetTickCount64() - t0));
-            }
+        if (g_armed.load()) {
             const std::string upd_action = update_latch.poll(seh_read_string_dvar("bw_update_req"));
             if (!upd_action.empty()) {
                 queue_cmd("set bw_update_req \"\"\n");
                 handle_update_request_action(upd_action);
             }
-            const int req = get_int("bw_lobby_roll_req");
-            if (should_trigger_lobby_poll(true, false, req, last_req)) {
-                last_req = req;
-                LobbyRollConfig cfg;
-                const std::string spec = seh_read_string_dvar("bw_lobby_roll_spec");
-                parse_lobby_roll_spec(spec, &cfg);
-                if (cfg.femboy_chance_pct < 0) {
-                    const std::string raw_fem = seh_read_string_dvar("bots_personality_femboy");
-                    if (!raw_fem.empty()) {
-                        cfg.femboy_chance_pct = std::clamp(parse_dvar_int_default(raw_fem.c_str(), -1), 0, 100);
-                    } else {
-                        const int fv = get_int("bots_personality_femboy");
-                        if (fv > 0) cfg.femboy_chance_pct = std::clamp(fv, 0, 100);
-                    }
+            if (!get_bool("cl_ingame")) {
+                if (get_bool("xblive_privatematch")) {
+                    queue_cmd(format_lobby_clock_cmd(GetTickCount64() - t0));
                 }
-                roll_and_publish_lobby_roster_from_cfg(std::move(cfg));
-                refresh_usermaps_dvar(/*force=*/false);
-                poll_update_status_file(/*force=*/false);
-                ticks_since_usermaps = 0;
+                const int req = get_int("bw_lobby_roll_req");
+                if (should_trigger_lobby_poll(true, false, req, last_req)) {
+                    last_req = req;
+                    LobbyRollConfig cfg;
+                    const std::string spec = seh_read_string_dvar("bw_lobby_roll_spec");
+                    parse_lobby_roll_spec(spec, &cfg);
+                    if (cfg.femboy_chance_pct < 0) {
+                        const std::string raw_fem = seh_read_string_dvar("bots_personality_femboy");
+                        if (!raw_fem.empty()) {
+                            cfg.femboy_chance_pct = std::clamp(parse_dvar_int_default(raw_fem.c_str(), -1), 0, 100);
+                        } else {
+                            const int fv = get_int("bots_personality_femboy");
+                            if (fv > 0) cfg.femboy_chance_pct = std::clamp(fv, 0, 100);
+                        }
+                    }
+                    roll_and_publish_lobby_roster_from_cfg(std::move(cfg));
+                    refresh_usermaps_dvar(/*force=*/false);
+                    refresh_map_data_missing_dvar(/*force=*/false);
+                    poll_update_status_file(/*force=*/false);
+                    ticks_since_usermaps = 0;
+                } else if (++ticks_since_usermaps >= 40) {
+                    ticks_since_usermaps = 0;
+                    refresh_usermaps_dvar(/*force=*/false);
+                    refresh_map_data_missing_dvar(/*force=*/false);
+                    poll_update_status_file(/*force=*/false);
+                }
             } else if (++ticks_since_usermaps >= 40) {
                 ticks_since_usermaps = 0;
-                refresh_usermaps_dvar(/*force=*/false);
+                refresh_map_data_missing_dvar(/*force=*/false);
                 poll_update_status_file(/*force=*/false);
             }
         }

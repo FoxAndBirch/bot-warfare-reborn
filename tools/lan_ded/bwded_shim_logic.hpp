@@ -1395,6 +1395,52 @@ inline std::string format_update_error_cmd(const std::string& err) {
     return "set bw_update_error \"" + sanitize_cfg_value(err) + "\"\n";
 }
 
+inline std::string format_map_data_missing_cmd(bool missing) {
+    return std::string("set bw_map_data_missing \"") + (missing ? "1" : "0") + "\"\n";
+}
+
+inline bool dir_has_any_bna_file(const fs::path& dir) {
+    if (dir.empty()) return false;
+    std::error_code ec;
+    if (!fs::is_directory(dir, ec)) return false;
+    for (const auto& entry : fs::directory_iterator(dir, ec)) {
+        if (ec) break;
+        if (!entry.is_regular_file(ec)) continue;
+        const std::string ext = trim_ascii_lower(entry.path().extension().string());
+        if (ext == ".bna") return true;
+    }
+    return false;
+}
+
+// Offline instant check for missing MW3 Map Data Pack:
+// Returns true if plugins/bwded/data_manifest.json is missing/corrupt OR there are 0 .bna files
+// in both plugins/bwded/data/ and storage/iw5/botnav/.
+inline bool detect_map_data_missing(const fs::path& pluto_root, const fs::path& plugins_dir) {
+    const fs::path bundle = !plugins_dir.empty()
+        ? (plugins_dir / "bwded")
+        : (!pluto_root.empty() ? (pluto_root / "plugins" / "bwded") : fs::path{});
+    if (bundle.empty()) return true;
+
+    bool manifest_ok = false;
+    {
+        std::string dm_txt;
+        JsonVal dj;
+        if (read_file_text(bundle / "data_manifest.json", &dm_txt) &&
+            json_parse(dm_txt, &dj) && dj.type == JsonVal::kObj &&
+            dj.int_or("version", 0) == 1 && dj.int_or("map_data_version", 0) > 0) {
+            auto fit = dj.obj.find("files");
+            if (fit != dj.obj.end() && fit->second.type == JsonVal::kObj && !fit->second.obj.empty()) {
+                manifest_ok = true;
+            }
+        }
+    }
+    if (!manifest_ok) return true;
+
+    const bool has_bundle_bna = dir_has_any_bna_file(bundle / "data");
+    const bool has_storage_bna = !pluto_root.empty() && dir_has_any_bna_file(pluto_root / "storage" / "iw5" / "botnav");
+    return !has_bundle_bna && !has_storage_bna;
+}
+
 // Edge-triggered latch for bw_update_req: fires once per non-empty action string, then
 // refuses re-triggering until the main thread clears bw_update_req back to "".
 struct UpdateReqLatch {
@@ -1407,7 +1453,7 @@ struct UpdateReqLatch {
             return {};
         }
         if (!latched.empty()) return {};
-        if (v == "check" || v == "skip" || v == "disable" || v == "apply") {
+        if (v == "check" || v == "skip" || v == "disable" || v == "apply" || v == "download_maps") {
             latched = v;
             return v;
         }
@@ -1471,7 +1517,8 @@ inline bool persist_updater_last_game_dir(const fs::path& state_dir, const std::
 }
 
 inline bool should_spawn_startup_update_check(const fs::path& state_dir, int64_t now_unix,
-                                              int64_t cooldown_sec = kUpdaterCheckCooldownSeconds) {
+                                              int64_t cooldown_sec = kUpdaterCheckCooldownSeconds,
+                                              bool bypass_cooldown = false) {
     if (state_dir.empty()) return false;
     std::string text;
     if (!read_file_text(state_dir / "updater.json", &text)) {
@@ -1480,6 +1527,7 @@ inline bool should_spawn_startup_update_check(const fs::path& state_dir, int64_t
     JsonVal j;
     if (!json_parse(text, &j) || j.type != JsonVal::kObj) return true;
     if (!j.bool_or("auto_check", true)) return false;
+    if (bypass_cooldown) return true;
     const std::string last = j.str_or("last_checked_utc", "");
     if (last.empty()) return true;
     int64_t prev = 0;

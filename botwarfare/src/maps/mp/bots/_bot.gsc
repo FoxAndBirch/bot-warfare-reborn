@@ -149,10 +149,91 @@ bot_no_plugin_banner()
 	}
 }
 
+bot_is_shipped_map( mapname )
+{
+	if ( !isdefined( mapname ) )
+		return false;
+	switch ( tolower( mapname ) )
+	{
+		case "mp_abandon":
+		case "mp_afghan":
+		case "mp_aground_ss":
+		case "mp_alpha":
+		case "mp_boardwalk":
+		case "mp_boneyard":
+		case "mp_bootleg":
+		case "mp_bravo":
+		case "mp_brecourt":
+		case "mp_burn_ss":
+		case "mp_carbon":
+		case "mp_cement":
+		case "mp_checkpoint":
+		case "mp_citystreets":
+		case "mp_compact":
+		case "mp_complex":
+		case "mp_convoy":
+		case "mp_countdown":
+		case "mp_courtyard_ss":
+		case "mp_crash":
+		case "mp_creek":
+		case "mp_crossfire":
+		case "mp_crosswalk_ss":
+		case "mp_derail":
+		case "mp_dome":
+		case "mp_estate":
+		case "mp_exchange":
+		case "mp_farm":
+		case "mp_favela":
+		case "mp_fuel2":
+		case "mp_hardhat":
+		case "mp_highrise":
+		case "mp_hillside_ss":
+		case "mp_interchange":
+		case "mp_invasion":
+		case "mp_italy":
+		case "mp_lambeth":
+		case "mp_meteora":
+		case "mp_moab":
+		case "mp_mogadishu":
+		case "mp_morningwood":
+		case "mp_nightshift":
+		case "mp_nola":
+		case "mp_nuked":
+		case "mp_overgrown":
+		case "mp_overwatch":
+		case "mp_paris":
+		case "mp_park":
+		case "mp_plaza2":
+		case "mp_qadeem":
+		case "mp_radar":
+		case "mp_restrepo_ss":
+		case "mp_roughneck":
+		case "mp_rust":
+		case "mp_seatown":
+		case "mp_shipbreaker":
+		case "mp_shipment":
+		case "mp_six_ss":
+		case "mp_storm":
+		case "mp_subbase":
+		case "mp_terminal_cls":
+		case "mp_trailerpark":
+		case "mp_underground":
+		case "mp_underpass":
+		case "mp_vacant":
+		case "mp_village":
+			return true;
+	}
+	return false;
+}
+
 bot_no_navmesh_notice()
 {
 	level endon( "game_ended" );
-	BotBuiltinPrintConsole( "Bot Warfare: map " + getdvar( "mapname" ) + " has no bot navmesh - bots disabled for this match." );
+	mapname = getdvar( "mapname" );
+	if ( bot_is_shipped_map( mapname ) )
+		BotBuiltinPrintConsole( "Bot Warfare: Missing BWR Map Data for " + mapname + "! This map ships pre-baked - open the Bot Warfare menu or Private Match lobby and click Download Map Data (or run bwr-updater.exe)." );
+	else
+		BotBuiltinPrintConsole( "Bot Warfare: Custom map " + mapname + " has no bot navmesh yet - bots are disabled for this match. Bake it with BWR Map Studio." );
 	if ( isdefined( level.players ) )
 	{
 		for ( i = 0; i < level.players.size; i++ )
@@ -183,8 +264,17 @@ bot_no_navmesh_notify_player()
 		return;
 	if ( isdefined( self.pers ) )
 		self.pers[ "bw_no_nav_notified" ] = true;
-	self iprintlnbold( "^3Custom map has no bot navmesh yet - bots are disabled for this match." );
-	self iprintln( "^3Custom map has no bot navmesh yet - bots are disabled for this match. Bake it with BWR Map Studio." );
+	mapname = getdvar( "mapname" );
+	if ( bot_is_shipped_map( mapname ) )
+	{
+		self iprintlnbold( "^1Missing BWR Map Data for " + mapname + "!^7 Open Bot Warfare menu or Private Lobby -> ^3Download Map Data^7." );
+		self iprintln( "^1Missing BWR Map Data for " + mapname + "!^7 This map ships pre-baked - open the Bot Warfare menu or Private Match lobby and click ^3Download Map Data^7 (or run bwr-updater.exe)." );
+	}
+	else
+	{
+		self iprintlnbold( "^3Custom map " + mapname + " has no bot navmesh yet - bots are disabled for this match." );
+		self iprintln( "^3Custom map " + mapname + " has no bot navmesh yet - bots are disabled for this match. Bake it with BWR Map Studio." );
+	}
 }
 
 bot_no_navmesh_wait_spawn()

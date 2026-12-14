@@ -13,6 +13,7 @@ BW_IGRefs = {}
 BW_IGHdrItem = nil
 BW_IGMsgItem = nil
 BW_IGTargetItem = nil
+BW_IGMapDataBtn = nil
 BW_IGTabBtns = {}
 BW_IGRowBgs = {}
 BW_IGRowLbls = {}
@@ -154,6 +155,7 @@ BW_IGState = {
     last_hdr = nil,
     last_msg = nil,
     last_target = nil,
+    last_map_missing = nil,
     last_vals = {},
     sent_close = false,
 }
@@ -532,6 +534,22 @@ local function bw_ig_refresh(force_rows)
         end
     end
 
+    local map_missing = (Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_map_data_missing") == "1")
+    if map_missing ~= BW_IGState.last_map_missing then
+        BW_IGState.last_map_missing = map_missing
+        if BW_IGMapDataBtn ~= nil then
+            if map_missing then
+                BW_IGMapDataBtn:SetRect(58, -171, 114, 24, 2, 2)
+                BW_IGMapDataBtn:SetBackColor(0.52, 0.11, 0.09, 0.96)
+                BW_IGMapDataBtn:SetText("^3GET MAP DATA")
+            else
+                BW_IGMapDataBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
+                BW_IGMapDataBtn:SetBackColor(0, 0, 0, 0)
+                BW_IGMapDataBtn:SetText("")
+            end
+        end
+    end
+
     if need_tabs then
         bw_ig_style_tabs()
     end
@@ -581,6 +599,7 @@ local function bw_ig_build()
         BW_IGState.last_hdr = nil
         BW_IGState.last_msg = nil
         BW_IGState.last_target = nil
+        BW_IGState.last_map_missing = nil
         BW_IGState.last_vals = {}
         bw_ig_refresh(true)
     end)
@@ -660,6 +679,22 @@ local function bw_ig_build()
         0.22, 0.56, 0.26, 0.98,
         function(m, b)
             bw_ig_send("bwig_fill_inc")
+        end
+    )
+
+    BW_IGMapDataBtn = bw_ig_make_button(
+        menu, -9999, -9999, 1, 1, 12, 17, 0.25,
+        "",
+        0.52, 0.11, 0.09, 0.96,
+        0.70, 0.16, 0.12, 0.98,
+        function(m, b)
+            if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_map_data_missing") == "1" then
+                Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
+                if BW_IGMsgItem ~= nil then
+                    BW_IGState.last_msg = "__downloading_maps__"
+                    BW_IGMsgItem:SetText("^3Launching bwr-updater.exe to download signed Map Data Pack...")
+                end
+            end
         end
     )
 

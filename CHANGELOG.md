@@ -4,6 +4,24 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 
 ---
 
+## v1.0.11: 1-Click Map Data Download & Clearer Missing-Map Notices
+
+- **Clickable 1-Click Map Data Download In-Game:**
+  - If the core mod is installed without the **Map Data Pack**, Bot Warfare Reborn now detects it immediately offline (bypassing the 6-hour update check cooldown) and shows a clickable **Download Map Data** banner/button in the Private Match lobby, Bot Warfare menu, in-game pause menu, and status bar.
+  - Clicking **Download Map Data** launches `bwr-updater.exe` to automatically download, signature-verify, and install all 66 pre-baked maps.
+- **Clear Shipped-Map vs. Custom-Map Notices:**
+  - When bots are disabled because a map's `.bna` file is missing, the in-game notice now distinguishes all **66 pre-baked shipped maps** (directing you to click **Download Map Data** or run `bwr-updater.exe`) from **unknown custom maps** (directing you to bake them in **BWR Map Studio**).
+- **Cleaner Updater Copy:**
+  - Replaced generic `Map Data v0` status labels with clear `Map Data: Not Installed` and `Missing Map Data Pack - Downloading Map Data...` progress messages.
+
+---
+
+## v1.0.10: Toolchain Compatibility Fix
+
+- Pinned the release build runner to Visual Studio v143 (`windows-2022`) with a PE linker version check so shipped DLLs stay 100% compatible with older Windows / Plutonium installs.
+
+---
+
 ## v1.0.9: Believable Gunplay, Tactical Foresight, Offensive Launchers & Menu Overhaul
 
 ### Gunplay, Movement & Tactical Intelligence

@@ -16,10 +16,13 @@ BW_DedStatusItem = nil
 BW_DedDetailItem = nil
 BW_DedLastText = ""
 BW_DedLastDetail = ""
+BW_UpdTitleItem = nil
+BW_UpdQuestionItem = nil
 BW_UpdInfoItem = nil
 BW_UpdSummaryItem = nil
 BW_UpdUrlItem = nil
 BW_UpdErrItem = nil
+BW_UpdLastMissing = nil
 BW_UpdLastInfo = ""
 BW_UpdLastSummary = ""
 BW_UpdLastUrl = ""
@@ -207,9 +210,32 @@ local function build_arm_error_popup()
 end
 
 local function refresh_update_popup()
+    local missing = (Game.GetDvarString("bw_map_data_missing") == "1")
+    if missing ~= BW_UpdLastMissing then
+        BW_UpdLastMissing = missing
+        if BW_UpdTitleItem ~= nil then
+            if missing then
+                BW_UpdTitleItem:SetText("BOT WARFARE REBORN - MISSING MAP DATA")
+            else
+                BW_UpdTitleItem:SetText("BOT WARFARE REBORN - UPDATE AVAILABLE")
+            end
+        end
+        if BW_UpdQuestionItem ~= nil then
+            if missing then
+                BW_UpdQuestionItem:SetText("^1Missing BWR Map Data Pack! ^7Download and install from GitHub?")
+            else
+                BW_UpdQuestionItem:SetText("^7Do you want to download and install this update from GitHub?")
+            end
+        end
+    end
+
     local lbl = Game.GetDvarString("bw_update_label")
     if lbl == nil or lbl == "" then
-        lbl = "New Update"
+        if missing then
+            lbl = "Map Data Pack (66 pre-baked MW3 maps)"
+        else
+            lbl = "New Update"
+        end
     end
     local sz = Game.GetDvarString("bw_update_size")
     local info = "^3" .. lbl
@@ -261,6 +287,7 @@ local function build_update_popup()
             Game.CloseMenu(BW_UpdatePopupName)
             return
         end
+        BW_UpdLastMissing = nil
         BW_UpdLastInfo = ""
         BW_UpdLastSummary = ""
         BW_UpdLastUrl = ""
@@ -285,6 +312,7 @@ local function build_update_popup()
     title:SetTextOffset(0, 21)
     title:SetText("BOT WARFARE REBORN - UPDATE AVAILABLE")
     add_item(menu, BW_UpdateRefs, title)
+    BW_UpdTitleItem = title
 
     local q = UI.Item.new()
     q:SetType(UI.ItemType.Text)
@@ -294,6 +322,7 @@ local function build_update_popup()
     q:SetTextOffset(0, 16)
     q:SetText("^7Do you want to download and install this update from GitHub?")
     add_item(menu, BW_UpdateRefs, q)
+    BW_UpdQuestionItem = q
 
     local info = UI.Item.new()
     info:SetType(UI.ItemType.Text)
@@ -348,7 +377,11 @@ local function build_update_popup()
     BW_UpdErrItem = err_item
 
     add_button(menu, BW_UpdateRefs, -274, 62, 336, "^2DOWNLOAD & INSTALL (RELAUNCH MW3)", function(m, btn)
-        Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "apply"')
+        if Game.GetDvarString("bw_map_data_missing") == "1" then
+            Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
+        else
+            Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "apply"')
+        end
     end)
     add_button(menu, BW_UpdateRefs, 72, 62, 202, "^7NOT NOW", function(m, btn)
         Game.CloseMenu(BW_UpdatePopupName)
