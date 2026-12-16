@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Bot Warfare — Tactical Positioning Pure C++20 Logic.
 //
 // Pure C++20 engine-free header (zero Windows or IW5 engine headers) providing:
@@ -32,8 +33,8 @@
 
 namespace bottact {
 
-constexpr int kMaxBots = 18;
-constexpr int kMaxContexts = 18;   // 0..1 team modes, 0..17 lazy FFA contexts
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
+constexpr int kMaxContexts = botnav::hal::GameTraits::kMaxClients;   // 0..1 team modes, 0..17 lazy FFA contexts
 constexpr int kMaxZones = 256;
 constexpr int kMaxAngleBurnsPerBot = 8;
 

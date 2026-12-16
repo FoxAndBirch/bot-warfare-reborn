@@ -25,7 +25,7 @@ namespace sightg {
 const auto kSightTrace = reinterpret_cast<void(__cdecl*)(int*, const float*, const float*, int, int, int)>(0x0050D080);
 const auto kBulletTrace = reinterpret_cast<void(__cdecl*)(void*, const float*, const float*, int, int, int)>(0x0050CFB0);
 const auto kSurfaceName = reinterpret_cast<const char*(__cdecl*)(int)>(0x005C4750);
-constexpr int kNoEntity = 0x7ff;
+constexpr int kNoEntity = botnav::common::kEntityNumNone;
 constexpr int kSightMask = 0x801803;                       // sighttracepassed, characters off
 constexpr int kBulletMask = 0x806831;                      // bullettrace, characters off: today's bullet half
 constexpr int kContentsFoliage = 0x2;                      // CONTENTS_FOLIAGE (iw5mp.exe 0x544890 / 0x5E0C30)

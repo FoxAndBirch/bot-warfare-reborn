@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // After an enemy ducks out of sight, a bot watches the edge it would come back from, not the wall.
 //
 // Pure engine-free logic. Once a target is out of sight:
@@ -42,7 +43,7 @@
 namespace botlost {
 
 // The same size as botbody::kBotBodyMaxSlots; the glue asserts it.
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 
 constexpr std::int32_t kHoldMs = 400;          // a human's hold on the spot where it vanished
 constexpr std::int32_t kRememberMs = 4000;     // the eyes' remember_ms

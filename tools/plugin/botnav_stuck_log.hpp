@@ -14,6 +14,7 @@
 //   objs_clear(), obj(...)          when the script sends the objective list
 // One text line per record. The first word is the type, and the "columns" lines at the top name its fields.
 #pragma once
+#include "hal/game_traits.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +28,7 @@
 
 namespace botstuck {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::int32_t kSampleMs = 250;
 constexpr std::uint64_t kMaxBytes = 64ull * 1024ull * 1024ull;
 constexpr std::size_t kMaxPoints = 96;

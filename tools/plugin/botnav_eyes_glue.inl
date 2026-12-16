@@ -26,7 +26,7 @@ constexpr std::uintptr_t kLevelTimeAddr     = 0x01C6D980u;
 constexpr std::uintptr_t kGEntitiesBase     = 0x01A66E28u;
 constexpr std::uintptr_t kGEntityStride     = 0x274u;
 constexpr int            kMaxWorldEnts      = 2048;
-constexpr std::int32_t   kEntityNumNone     = 2047;  // IW5 ENTITYNUM_NONE (0x7FF, NOT CoD4/MW2 1023!)
+constexpr std::int32_t   kEntityNumNone     = botnav::common::kEntityNumNone;
 constexpr std::uintptr_t kSkelEpochAddr     = 0x02108218u;
 constexpr std::uintptr_t kTagHeadAddr       = 0x01C8DF88u;  // uint16_t scr_string_t
 constexpr std::uintptr_t kTagSpine4Addr     = 0x01C8DF84u;  // uint16_t scr_string_t
@@ -194,7 +194,7 @@ bool seh_read_player_snap(int entnum, int lvl_time, botnav::eyes::PlayerSnap* ou
         const int pm_type = *reinterpret_cast<const std::int32_t*>(cl + 0x04u);
         const bool view_link = (*reinterpret_cast<const std::uint8_t*>(cl + 0x14u) & 4u) != 0u;
         const bool ent_link  = (*reinterpret_cast<const std::uint32_t*>(cl + 0xF8u) & 0x3800u) != 0u;
-        g_remote_or_linked[entnum] = (pm_type >= 8) || view_link || ent_link;
+        g_remote_or_linked[entnum] = botnav::hal::GameTraits::is_dead_or_spectator_pm(pm_type) || view_link || ent_link;
         float eye_out[3] = {0.0f, 0.0f, 0.0f};
         bool got_eye = false;
         if (view_link || ent_link) {
@@ -330,7 +330,8 @@ bool do_frame_sync(std::uint32_t flags) {
         std::array<botnav::eyes::PlayerSnap, botnav::eyes::kMaxEnts> dummy{};
         return g_eyes.begin_frame_sync(now, flags, dummy);
     }
-    std::array<botnav::eyes::PlayerSnap, botnav::eyes::kMaxEnts> snaps{};
+    static std::array<botnav::eyes::PlayerSnap, botnav::eyes::kMaxEnts> snaps{};
+    snaps.fill(botnav::eyes::PlayerSnap{});
     for (int i = 0; i < botnav::eyes::kMaxEnts; ++i) {
         seh_read_player_snap(i, now, &snaps[i]);
     }
@@ -547,7 +548,7 @@ bool trace_eyes_dispatch(botnav::opcodes::BotOp op) {
         g_eyes.on_damage(victim, attacker, dmg, mod, dir, now);
         trace_belief_on_damage(victim, now);
         trace_body_on_damage(victim, attacker, dmg, mod, dir, now);
-        trace_brain_on_damage(victim, attacker, dmg, now);
+        trace_brain_on_damage(victim, attacker, dmg, now, dir);
         if (attacker >= 0 && attacker != victim && dmg > 0 && !s_weapon.empty()) {
             on_ordnance_hitmarker_hook(attacker, victim, s_weapon.c_str(), hit_blast_shield, now);
         }

@@ -10,6 +10,7 @@
 // Writer     numbers the lines, splits the files between two game steps, and ends each one with its counts.
 // Table      for each bot and field, the last event that changed it, and the value that it wrote.
 #pragma once
+#include "hal/game_traits.hpp"
 
 #include <algorithm>
 #include <array>
@@ -27,7 +28,7 @@ namespace botbox {
 
 constexpr int kFormat = 1;                                       // the file format
 constexpr int kRecorder = 1;                                     // what is recorded, and how
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::uint64_t kSplitBytes = 250ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMinFreeBytes = 10ull * 1024ull * 1024ull * 1024ull;
 constexpr std::int64_t kFlushUs = 1000000;                       // real time between two writes

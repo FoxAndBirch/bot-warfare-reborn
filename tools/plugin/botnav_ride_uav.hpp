@@ -2,6 +2,8 @@
 // botnav_ride_uav.hpp -- Native C++20 Recon Drone flight, aerial .bna polyline navigation,
 // 4-band verticality, belief-driven scouting, and fair target-tagging controller.
 
+#include "hal/game_traits.hpp"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -45,10 +47,12 @@ constexpr std::uint32_t kFlagVisDefusing  = 1u << 9;
 constexpr int kActWantTag  = 1 << 0;
 constexpr int kActWantExit = 1 << 1;
 
-constexpr std::size_t kMaxBots       = 32u;
+constexpr std::size_t kMaxBots       = (botnav::hal::GameTraits::kMaxClients > 32)
+                                         ? static_cast<std::size_t>(botnav::hal::GameTraits::kMaxClients)
+                                         : 32u;
 constexpr std::size_t kMaxWaypts     = 64u;
 constexpr std::size_t kMaxAvoidLinks = 8u;
-constexpr std::size_t kMaxTeammates  = 18u;
+constexpr std::size_t kMaxTeammates  = static_cast<std::size_t>(botnav::hal::GameTraits::kMaxClients);
 
 struct Vec3 {
     float x = 0.0f;
@@ -339,7 +343,7 @@ struct RideUavIn {
     std::uint32_t flags = 0u;
     Vec3 pick_pos{};
     int pick_ent = -1;
-    std::uint32_t marked_mask = 0u;
+    std::uint64_t marked_mask = 0ull;
     int damagetaken = 0;
     float max_height = 0.0f;
     float max_dist = 0.0f;
@@ -1405,7 +1409,7 @@ private:
             bool found_s = false;
             float best_sc = -1e9f;
             for (int e = 0; e < static_cast<int>(kMaxBots); ++e) {
-                if ((in.marked_mask & (1u << static_cast<unsigned>(e))) != 0u) continue;
+                if ((in.marked_mask & (1ull << static_cast<unsigned>(e))) != 0ull) continue;
                 const auto sq = env.belief->last_sighting(env.belief_ctx, e, env.callout_filter);
                 if (!sq.ok) continue;
                 if (env.now_ms < sq.seen_ms || (env.now_ms - sq.seen_ms) > 6000) continue;

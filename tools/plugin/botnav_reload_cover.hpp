@@ -13,6 +13,7 @@
 //   - Enforces strict LOS-occlusion or .btc1 directional cover_mask_8 on Branch A, objective anchor
 //     step veto, kFmFlagCombat + no-sprint invariants, pause_stuck_clock, and 1-tick replan_free on exit.
 
+#include "hal/game_traits.hpp"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -28,7 +29,7 @@ constexpr std::uint32_t kFmFlagCombat = 0x08u;
 constexpr std::uint8_t kArchRusher = 0u;
 
 constexpr std::size_t  kMaxCoverCands = 6u;
-constexpr std::size_t  kMaxMates = 18u;
+constexpr std::size_t  kMaxMates = static_cast<std::size_t>(botnav::hal::GameTraits::kMaxClients);
 constexpr int          kMaxLosRaysPerDecision = 2;
 
 constexpr std::int32_t kTier0MaxMs = 750;

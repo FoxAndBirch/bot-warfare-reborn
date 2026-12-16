@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // A bot that can't get on because a player stands in its way walks to a real point beside them, then past them
 // and (d)). The rules are section 2.1 (c) and (d) of
 // docs/reviews/goals-and-movement-design-.md in version 4, which gameplay approved (aa99): version
@@ -83,7 +84,7 @@ using botlegs::Floor;
 using botlegs::V3;
 
 // Bots and people. The same size as botbody::kBotBodyMaxSlots; the glue has to assert it.
-constexpr int kMaxPlayers = 18;
+constexpr int kMaxPlayers = botnav::hal::GameTraits::kMaxClients;
 
 // From the design (updated teammate-steering-and-jump-combat).
 constexpr float kSlowUps = 65.0f;

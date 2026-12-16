@@ -243,12 +243,13 @@ constexpr float kSlowKeepU = 60.0f;        // and speeds up again only this much
 
 // 5 Generic Spatial Objective Primitives (covering Wave 5a war/dm/conf/dom/sd + all 11 Wave 5b modes)
 enum ObjectiveKind : uint8_t {
-    OBJ_NONE           = 0,
-    OBJ_CAPTURE_ZONE   = 1,  // dom A/B/C, hq/koth hill, grnd, gtnw
-    OBJ_INTERACT_POINT = 2,  // sd/sab/dd bomb plant & defuse, care-package/crates
-    OBJ_COLLECT_ITEM   = 3,  // conf dog tags, dropped ctf/tdef flag
-    OBJ_ESCORT_CARRIER = 4,  // ctf/oneflag/tdef carrier, vip, bomb carrier
-    OBJ_SURVIVE_HUNT   = 5,  // war, dm, infect, oic, gun, arena
+    OBJ_NONE             = 0,
+    OBJ_CAPTURE_ZONE     = 1,  // dom A/B/C, hq/koth hill, grnd, gtnw
+    OBJ_INTERACT_POINT   = 2,  // sd/sab/dd bomb plant & defuse, care-package/crates
+    OBJ_COLLECT_ITEM     = 3,  // conf dog tags, dropped ctf/tdef flag
+    OBJ_ESCORT_CARRIER   = 4,  // ctf/oneflag/tdef carrier, vip, bomb carrier
+    OBJ_SURVIVE_HUNT     = 5,  // war, dm, infect, oic, gun, arena
+    OBJ_FRONTLINE_ANCHOR = 6,  // WaW twar locked adjacent frontline anchor (NEVER a capture target!)
 };
 
 // ObjectiveDescriptor::obj_flags
@@ -260,6 +261,8 @@ constexpr uint32_t kObjFlagDefensePost     = 1u << 4;  // S&D site defender / li
 constexpr uint32_t kObjFlagEnemyOnly       = 1u << 5;  // Wave 5b: skip own team on OBJ_COLLECT_ITEM (home CTF flag)
 constexpr uint32_t kObjFlagFriendlyOnly    = 1u << 6;  // Wave 5b: skip !friendly_car on OBJ_ESCORT_CARRIER (vip/tjugg anti-cheat!)
 constexpr uint32_t kObjFlagDroppedBomb     = 1u << 7;  // S&D dropped bomb (bots_sd_fix): distinguishes from KC dog tags
+constexpr uint32_t kObjFlagBlitzAxis       = 1u << 8;  // WaW twar: Axis holds active Blitzkrieg momentum surge
+constexpr uint32_t kObjFlagBlitzAllies     = 1u << 9;  // WaW twar: Allies holds active Blitzkrieg momentum surge
 
 struct ObjectiveDescriptor {
     ObjectiveKind kind = OBJ_NONE;
@@ -764,6 +767,8 @@ struct BrainDecisionOut {
     bool           vantage_assigned = false;   // bots_tact_vantages: goal_pos is a .btc1 v2 VantagePost::stand_pos
     uint32_t       vantage_post_idx = 0u;      // index into Btc1Store::vantages()
     int32_t        vantage_hold_cap_ms = 0;    // 3-4 s sky-perch, 8-12 s walled, or 24 s active objective
+    bool           in_via_transit = false;     // Proposal D+ WS1.3: Leg-1 Via-Gate transit (suppresses WaW anchored_objective)
+    bool           in_wave_stage = false;      // Proposal D+ WS2.2: 2.5 s contested cover wave-sync staging
     BrainActionOut action{};
 };
 
@@ -1238,6 +1243,7 @@ public:
         ctf_home_valid_.fill(false);
         human_ctx_.fill(botmode::HumanContext{});
         carrier_pings_.fill(botmode::PublicCarrierPing{});
+        clear_battlefront_team_state();
         vantage_dead_end_mask_.fill(0u);
         vantage_dead_end_count_ = 0u;
         rebuild_dead_end_zone_mask();
@@ -1375,6 +1381,16 @@ public:
             b.last_obj_util = botutil::ObjectiveUtilOut{};
             b.last_holdout_util = botutil::HoldoutGearOut{};
             b.last_combat_util = botutil::CombatUtilOut{};
+            b.wave_stage_until_ms = 0;
+            b.wave_stage_done_until_ms = 0;
+            b.wave_stage_obj_slot = -1;
+            b.perch_zone = kNoZone;
+            b.perch_dwell_since_ms = -1;
+            b.counter_flush_slot = -1;
+            b.counter_flush_seen_slot = -1;
+            b.counter_flush_seen_expire_ms = 0;
+            b.personal_space_yielded = false;
+            b.ear_inv_cleared_cue_ms = -1;
         }
         sky_places_.clear();
         sky_kills_.fill(SkyKillSlot{});
@@ -1384,6 +1400,7 @@ public:
         ctf_standoff_since_ms_.fill(-1);
         ctf_home_pos_.fill(Vec3f{});
         ctf_home_valid_.fill(false);
+        clear_battlefront_team_state();
     }
 
     void on_player_spawn(int bot_ent, int32_t now_ms) noexcept {
@@ -1423,6 +1440,16 @@ public:
         b.committed_site_lock = false;
         b.committed_hold_on_arrival = false;
         b.was_arrived = false;
+        b.wave_stage_until_ms = 0;
+        b.wave_stage_done_until_ms = 0;
+        b.wave_stage_obj_slot = -1;
+        b.perch_zone = kNoZone;
+        b.perch_dwell_since_ms = -1;
+        b.counter_flush_slot = -1;
+        b.counter_flush_seen_slot = -1;
+        b.counter_flush_seen_expire_ms = 0;
+        b.personal_space_yielded = false;
+        b.ear_inv_cleared_cue_ms = -1;
         b.was_bad_path = false;
         b.bad_path_backoff_until_ms = 0;
         b.mate_abort_backoff_until_ms = 0;
@@ -1884,7 +1911,8 @@ public:
                                      : botsky::noticed_at(true, craft.appeared_ms, botsky::kNever, skill01);
         bool carrying_obj = in.is_bomb_carrier || b.prof.is_bomb_carrier;
         for (uint32_t j = 0; !carrying_obj && j < obj_count_; ++j) {
-            if (objectives_[j].kind != OBJ_NONE && objectives_[j].carrier_ent == bot_ent) carrying_obj = true;
+            if (objectives_[j].kind != OBJ_NONE && objectives_[j].kind != OBJ_FRONTLINE_ANCHOR &&
+                objectives_[j].carrier_ent == bot_ent) carrying_obj = true;
         }
         lin.bot.carrying = carrying_obj;
         lin.bot.planting = b.sky_bot.planting;
@@ -1947,6 +1975,49 @@ public:
     // teammates per zone (N=3 non-TDM; TDM team-size-aware 1 on 4v4 / 2 on 6v6+ cluster-aware).
     void set_hunt_spread(bool on) noexcept { hunt_spread_ = on; }
     bool hunt_spread_on() const noexcept { return hunt_spread_; }
+
+    // Tunable 0%-100% Route & Flank Spread (bots_route_spread; default 50 = exact MW3 parity).
+    // Immediately clears claims and drops all cached BotState::route plans when changed mid-match.
+    void set_route_spread_pct(int pct) noexcept {
+        const int clamped = (pct < 0) ? 50 : ((pct > 100) ? 100 : pct);
+        if (clamped == route_spread_pct_) return;
+        route_spread_pct_ = clamped;
+        splitter_.clear_all();
+        for (int i = 0; i < static_cast<int>(kMaxBots); ++i) {
+            drop_route(i);
+            bots_[static_cast<std::size_t>(i)].route_spread_dirty = true;
+        }
+    }
+    int route_spread_pct() const noexcept { return route_spread_pct_; }
+
+    // Proposal D+ (bots_battlefront_v1): 2-bit bitmask (0=v1.0.11 legacy, 1=Core Anti-DHL/Battlefront/Overwatch,
+    // 2=Fair Counter-Perch Flush, 3=both). Default member init is 0 (OFF) for bit-identical .bnir off replay!
+    void set_battlefront_v1(int mask) noexcept {
+        const int clamped = (mask < 0) ? 0 : ((mask > 3) ? 3 : mask);
+        if (clamped == battlefront_v1_mask_) return;
+        battlefront_v1_mask_ = clamped;
+        splitter_.clear_all();
+        for (int i = 0; i < static_cast<int>(kMaxBots); ++i) {
+            drop_route(i);
+            bots_[static_cast<std::size_t>(i)].route_spread_dirty = true;
+        }
+    }
+    int battlefront_v1() const noexcept { return battlefront_v1_mask_; }
+    bool battlefront_core_on() const noexcept { return (battlefront_v1_mask_ & 1) != 0; }
+    bool battlefront_flush_on() const noexcept { return (battlefront_v1_mask_ & 2) != 0; }
+#ifdef BOTNAV_GAME_T4
+    // WaW (T4) Unified Brain Objectives: bots_play_obj (0=Normal, 1=High, 2=Slayer; preserves hard_floor),
+    // public route-claim clear (tank/vehicle entry & Op 903 override), and stagger-safe spread-dirty check.
+    void set_play_obj_mode(int mode) noexcept {
+        play_obj_mode_ = (mode >= 0 && mode <= 2) ? mode : 0;
+    }
+    int play_obj_mode() const noexcept { return play_obj_mode_; }
+    void clear_bot_route(int bot_ent) noexcept { drop_route(bot_ent); }
+    bool is_route_spread_dirty(int bot_ent) const noexcept {
+        return (bot_ent >= 0 && bot_ent < static_cast<int>(kMaxBots)) &&
+               bots_[static_cast<std::size_t>(bot_ent)].route_spread_dirty;
+    }
+#endif
 
     // Wave B: optional per-VantagePost BNA polygon dead-end mask injected at map init from glue
     // (rejects tiny single-entry dead-end mantle perches like Dome area 603 inside multi-area zones).
@@ -2356,7 +2427,7 @@ public:
             bool atk = b.prof.is_bomb_carrier;
             for (uint32_t j = 0u; j < obj_count_; ++j) {
                 const auto& ob = objectives_[j];
-                if (ob.kind == OBJ_NONE) continue;
+                if (ob.kind == OBJ_NONE || ob.kind == OBJ_FRONTLINE_ANCHOR) continue;
                 if (ob.carrier_ent == bot_ent) out.carrying_obj = true;
                 if (team != kTeamNone && ob.kind == OBJ_INTERACT_POINT) {
                     if ((ob.obj_flags & kObjFlagDefensePost) != 0u && ob.owner_team == team) {
@@ -2764,12 +2835,14 @@ public:
             if (objectives_[i].kind != OBJ_NONE) cnt = i + 1u;
         }
         obj_count_ = cnt;
+        battlefront_objs_dirty_ = true;
         return true;
     }
 
     // ---- Event Feeders (honest events only; connected natively in botnav_brain_glue.inl) ----
 
-    void on_damage_taken(int victim_ent, int attacker_ent, int32_t damage, int32_t now_ms) noexcept {
+    void on_damage_taken(int victim_ent, int attacker_ent, int32_t damage, int32_t now_ms,
+                         const Vec3f& vdir = Vec3f{0.0f, 0.0f, 0.0f}) noexcept {
         if (victim_ent < 0 || victim_ent >= static_cast<int>(kMaxBots)) return;
         auto& v = bots_[static_cast<std::size_t>(victim_ent)];
         const float dmg_f = detail::clampf(static_cast<float>(damage) * 0.45f, 6.0f, 45.0f);
@@ -2777,6 +2850,7 @@ public:
         v.last_contact_ms = now_ms;
         v.last_personal_combat_ms = now_ms;
         v.last_fight_ms = now_ms;
+        v.last_damage_ms = now_ms;
         // Survived exchange on a holdout burns the overlook slightly too
         if (v.holdout_zone != kNoZone && v.my_zone == v.holdout_zone) {
             v.angle_burn = detail::clampf(v.angle_burn + 18.0f, 0.0f, 100.0f);
@@ -2791,6 +2865,8 @@ public:
                 victim_ent, attacker_ent, damage, false, buddy_now_u(now_ms),
                 snaps.data(), botbuddy::kMaxSlots, gcb);
         }
+        // Proposal D+ WS3.2: Fair admitted-intel Counter-Perch OverwatchThreat (NEVER reads unseen enemy!)
+        record_overwatch_threat(victim_ent, attacker_ent, /*is_kill=*/false, now_ms, vdir);
     }
 
     // Honest kill/death event: updates Confidence via Surprise Rule, Hunger/Bloodlust, Grudge,
@@ -3047,6 +3123,9 @@ public:
 
             // Broadcast shock ripple to nearby living teammates (<= 700 u or same zone)
             broadcast_death_shock(victim_ent, now_ms);
+            // Proposal D+ WS3.2: Clear threats owned by dead shooter; record fair admitted-intel threat on victim's team
+            clear_overwatch_threats_for_shooter(victim_ent);
+            record_overwatch_threat(victim_ent, killer_ent, /*is_kill=*/true, now_ms);
         }
 
         // Moment #2: avenger trade completion (KC tag window + human-only banter) & teammate death trade trigger!
@@ -3248,6 +3327,10 @@ public:
         // 5.: Event-Driven Buddy Teamwork (4 Hz Objective Overwatch, Human Loud Push, TTL breakoff).
         if (buddy_active_flag() && graph_ != nullptr) {
             tick_buddy(now_ms);
+        }
+        // 6. Proposal D+ Battlefront (4 Hz): en-route capper counts, mid-match en_front_zone, OverwatchThreat expiry.
+        if (battlefront_core_on() || battlefront_flush_on()) {
+            tick_battlefront_state(now_ms);
         }
     }
 
@@ -3681,7 +3764,24 @@ private:
 
         botroute::Plan   route{};                  // claimed route-split path
         bool             route_avoided_fall_dmg = false;
+        bool             route_spread_dirty = false;
         botroute::Role   role = botroute::Role::kNone;  // attack roles: for this way
+        uint8_t          via_zone = kNoZone;           // Proposal D+: Leg-1 Via-Gate target zone
+        uint16_t         via_exit = botroute::kNoExit; // Proposal D+: Leg-1 outgoing portal exit ID
+        Vec3f            via_pos{};                    // Proposal D+: Leg-1 projected standable waypoint
+        bool             via_passed = true;            // Proposal D+: true when Leg 1 finished or inactive
+        bool             via_owned_last_tick = false;  // Proposal D+: true if Leg 1 owned mover goal last tick
+        uint8_t          via_final_zone = kNoZone;     // Proposal D+: final target_zone this Via-Gate serves
+        int32_t          last_damage_ms = -100000;     // last on_damage_taken timestamp (close-combat Leg-1 wakeup)
+        int32_t          wave_stage_until_ms = 0;      // Proposal D+ WS2.2: 2.5 s contested wave-sync cover hold end
+        int32_t          wave_stage_done_until_ms = 0; // Proposal D+ WS2.2: cooldown after wave-sync push
+        int16_t          wave_stage_obj_slot = -1;
+        uint8_t          perch_zone = kNoZone;         // Proposal D+ WS3.1: active Green->Red approach-denial perch
+        int32_t          perch_dwell_since_ms = -1;    // Proposal D+ WS3.1: quiet dwell clock on Green perch
+        int8_t           counter_flush_slot = -1;      // Proposal D+ WS3.2: active OverwatchThreat slot being flushed
+        int8_t           counter_flush_seen_slot = -1; // WS5.3 Bug 2A: one-shot urgent_interrupt latch per threat slot
+        int32_t          counter_flush_seen_expire_ms = 0;
+        bool             personal_space_yielded = false; // WS5.3 Bug 2C: true when ps.must_yield owns out.goal_pos this tick
         int32_t          press_throw_ms = -100000;
         WaitState        wait{};
         DoorState        door{};
@@ -3792,6 +3892,9 @@ private:
         uint8_t          sky_held_hold_zone = kNoZone;
         bool             ear_inv_active = false;
         bool             ear_inv_committed = false;
+        int32_t          ear_inv_committed_ms = -10000;
+        int32_t          ear_inv_cue_ms = -1;
+        int32_t          ear_inv_cleared_cue_ms = -1;
         Vec3f            ear_inv_pos{};
         uint8_t          ear_inv_zone = kNoZone;
         int32_t          ear_inv_until_ms = 0;
@@ -3872,6 +3975,8 @@ private:
     static void clear_ear_inv(BotState& b) noexcept {
         b.ear_inv_active = false;
         b.ear_inv_committed = false;
+        b.ear_inv_committed_ms = -10000;
+        b.ear_inv_cue_ms = -1;
         b.ear_inv_pos = Vec3f{};
         b.ear_inv_zone = kNoZone;
         b.ear_inv_until_ms = 0;
@@ -3890,6 +3995,15 @@ private:
         b.sky_route_threat = botskyshadow::RouteThreat{};
         b.sky_held_hold_idx = 0xFFFFFFFFu;
         b.sky_held_hold_zone = kNoZone;
+        b.wave_stage_until_ms = 0;
+        b.wave_stage_done_until_ms = 0;
+        b.wave_stage_obj_slot = -1;
+        b.perch_zone = kNoZone;
+        b.perch_dwell_since_ms = -1;
+        b.counter_flush_slot = -1;
+        b.counter_flush_seen_slot = -1;
+        b.counter_flush_seen_expire_ms = 0;
+        b.personal_space_yielded = false;
         b.sky_goal_active = false;
         b.sky_goal_zone = kNoZone;
         b.sky_goal_pos = Vec3f{};
@@ -4606,7 +4720,8 @@ private:
         botsky::BotState bs{};
         bool carrying_obj = in.is_bomb_carrier || b.prof.is_bomb_carrier;
         for (uint32_t j = 0; !carrying_obj && j < obj_count_; ++j) {
-            if (objectives_[j].kind != OBJ_NONE && objectives_[j].carrier_ent == bot_ent) carrying_obj = true;
+            if (objectives_[j].kind != OBJ_NONE && objectives_[j].kind != OBJ_FRONTLINE_ANCHOR &&
+                objectives_[j].carrier_ent == bot_ent) carrying_obj = true;
         }
         bs.carrying = carrying_obj;
         bs.planting = b.sky_bot.planting;
@@ -5065,12 +5180,23 @@ private:
                detail::top_up_level(in, b.prof.archetype);
     }
 
+    void clear_via_gate(BotState& b) noexcept {
+        b.via_zone = kNoZone;
+        b.via_exit = botroute::kNoExit;
+        b.via_pos = Vec3f{};
+        b.via_passed = true;
+        b.via_owned_last_tick = false;
+        b.via_final_zone = kNoZone;
+    }
+
     void drop_route(int bot_ent) noexcept {
         if (bot_ent < 0 || bot_ent >= static_cast<int>(kMaxBots)) return;
         auto& b = bots_[static_cast<std::size_t>(bot_ent)];
         b.route = botroute::Plan{};
         b.route_avoided_fall_dmg = false;
+        b.route_spread_dirty = false;
         b.role = botroute::Role::kNone;
+        clear_via_gate(b);
         splitter_.clear(bot_ent);
     }
 
@@ -5078,9 +5204,149 @@ private:
         for (auto& b : bots_) {
             b.route = botroute::Plan{};
             b.route_avoided_fall_dmg = false;
+            b.route_spread_dirty = false;
             b.role = botroute::Role::kNone;
+            clear_via_gate(b);
         }
         splitter_.clear_all();
+    }
+
+    bool is_single_life_mode() const noexcept {
+        return (mode_id_ == botmode::MODE_SD || mode_id_ == botmode::MODE_OIC ||
+                ((match_.mode_flags & kModeFlagFiniteLives) != 0u));
+    }
+
+    bool is_non_respawn_protected(const BotState& b, const BotBrainIn& in) const noexcept {
+        if (is_single_life_mode()) return true;
+        if (mode_id_ == botmode::MODE_INFECT && !(in.team == kTeamAxis || b.mode_ctx.is_infected)) return true;
+        if (mode_id_ == botmode::MODE_KOTH && in.team != kTeamNone) {
+            bool team_owns_hq = false;
+            for (uint32_t oi = 0u; oi < obj_count_; ++oi) {
+                const auto& ob = objectives_[oi];
+                if (ob.kind == OBJ_CAPTURE_ZONE && ob.owner_team == in.team &&
+                    (ob.obj_flags & kObjFlagNoRespawnHolder) != 0u) {
+                    team_owns_hq = true;
+                    break;
+                }
+            }
+            if (team_owns_hq) {
+                int alive_mates = 0;
+                for (int i = 0; i < static_cast<int>(kMaxBots); ++i) {
+                    const auto& o = bots_[static_cast<std::size_t>(i)];
+                    if (o.active && o.alive && o.team == in.team) ++alive_mates;
+                }
+                const int tctx = detail::team_to_ctx(in.team);
+                if (tctx >= 0) {
+                    const auto& hc = human_ctx_[static_cast<std::size_t>(tctx)];
+                    if (hc.present && hc.alive && hc.same_team) ++alive_mates;
+                }
+                if (alive_mates <= 2) return true;
+            }
+        }
+        return false;
+    }
+
+    void init_via_gate_from_route(BotState& b, uint8_t final_tz) noexcept {
+        b.via_zone = kNoZone;
+        b.via_exit = botroute::kNoExit;
+        b.via_pos = Vec3f{};
+        b.via_passed = true;
+        b.via_final_zone = kNoZone;
+        if (!battlefront_core_on() || !graph_ || !graph_->loaded() || !b.route.ok || !b.route.steer ||
+            b.route.via_zone == kNoZone || b.route.via_zone >= graph_->zone_count() ||
+            b.route.via_zone == final_tz) {
+            return;
+        }
+        const auto* vzd = graph_->zone(b.route.via_zone);
+        if (!vzd) return;
+        Vec3f raw_pt{vzd->center[0], vzd->center[1], vzd->center[2]};
+        bool got_portal = false;
+        if (b.route.via_exit != botroute::kNoExit) {
+            const auto ex = graph_->exit_slice(b.route.via_zone);
+            if (b.route.via_exit >= vzd->exit_start &&
+                static_cast<std::size_t>(b.route.via_exit - vzd->exit_start) < ex.second) {
+                const auto& e = ex.first[b.route.via_exit - vzd->exit_start];
+                if (e.link_kind == botnav::btz::kLinkWalk) {
+                    raw_pt = Vec3f{e.center[0], e.center[1], e.center[2]};
+                } else {
+                    raw_pt = Vec3f{e.p0[0], e.p0[1], e.p0[2]};
+                }
+                got_portal = true;
+            }
+        }
+        Vec3f proj_pt = raw_pt;
+        if (floor_project_ != nullptr) {
+            if (!floor_project_(raw_pt, proj_pt, floor_project_user_)) {
+                if (got_portal) {
+                    const Vec3f zc{vzd->center[0], vzd->center[1], vzd->center[2]};
+                    if (!floor_project_(zc, proj_pt, floor_project_user_)) {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+        }
+        b.via_zone = b.route.via_zone;
+        b.via_exit = b.route.via_exit;
+        b.via_pos = proj_pt;
+        b.via_passed = false;
+        b.via_final_zone = final_tz;
+    }
+
+    void apply_via_gate_post(int bot_ent, BotState& b, const BotBrainIn& in, bool was_via_goal,
+                             BrainDecisionOut& out) noexcept {
+        b.via_owned_last_tick = false;
+        out.in_via_transit = false;
+        if (!battlefront_core_on() || !out.valid || out.goal_active == 0u || !in.alive || in.remote_or_dead ||
+            b.personal_space_yielded) {
+            return;
+        }
+        if (b.via_passed || b.via_zone == kNoZone || b.via_zone >= graph_->zone_count()) {
+            return;
+        }
+        if (out.target_zone != b.via_final_zone || out.in_wave_stage ||
+            out.intent == INTENT_COVER_RETREAT || out.intent == INTENT_STREAK_SHELTER) {
+            b.via_passed = true;
+            return;
+        }
+        const bool stride_reached =
+            (in.my_zone == b.via_zone) ||
+            (detail::dist2d_sq(in.origin, b.via_pos) <= 210.0f * 210.0f) ||
+            (was_via_goal && in.corridor_arrived);
+        const bool took_recent_hit =
+            (in.now_ms >= b.last_damage_ms && (in.now_ms - b.last_damage_ms) <= 1500);
+        bool close_enemy = false;
+        if ((in.has_target || in.visible_enemies > 0) && belief_ != nullptr) {
+            const int ctx = belief_->context_for_ent(bot_ent);
+            if (ctx >= 0) {
+                for (int e = 0; e < static_cast<int>(kMaxBots); ++e) {
+                    const auto sq = belief_->last_sighting(ctx, e);
+                    if (!sq.ok) continue;
+                    if (in.now_ms >= sq.seen_ms && (in.now_ms - sq.seen_ms) <= 400) {
+                        const Vec3f ef{sq.feet.x, sq.feet.y, sq.feet.z};
+                        if (detail::dist2d_sq(in.origin, ef) < 500.0f * 500.0f) {
+                            close_enemy = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if (stride_reached || b.route_clock_urgent || took_recent_hit || close_enemy) {
+            b.via_passed = true;
+            return;
+        }
+        // Leg 1 active: override ONLY mover goal_pos/radius/seq/vantage/in_via_transit;
+        // keep out.target_zone and b.last_decision.target_zone 100% invariant (== final_target_zone)!
+        out.goal_active = 1u;
+        out.goal_pos = b.via_pos;
+        out.goal_radius = 96.0f;
+        out.stance_pref = 0;  // Stand up during Leg-1 Via-Gate travel (never crouch/prone-crawl across the map!)
+        out.goal_seq = 0x20000000u | (out.goal_seq & 0x0FFFFFFFu);
+        out.vantage_assigned = false;
+        out.in_via_transit = true;
+        b.via_owned_last_tick = true;
     }
 
     // For the fallback, with no_empty_goal_ on: the other area with the shortest walk that isn't on the bot's bad list.
@@ -5172,6 +5438,7 @@ private:
                  (static_cast<uint64_t>(b.hunt_roll_epoch) * 0xBF58476D1CE4E5B9ull);
         r.penalize_unneeded_climbs = true;
         r.avoid_fall_dmg = (in.health < 85 || in.recent_upward_climb);
+        r.spread_pct = route_spread_pct_;
         r.now_ms = in.now_ms;
         return r;
     }
@@ -5896,12 +6163,12 @@ private:
         const float flag_dz_u = std::fabs(in.origin.z - ob.pos.z);
         const bool same_floor_1step = (flag_dist_u <= 150.0f && flag_dz_u <= 72.0f && wd <= 12u);
 
-        uint32_t carrier_mask = 0u;
+        uint64_t carrier_mask = 0ull;
         for (uint32_t cj = 0u; cj < obj_count_; ++cj) {
             const auto& cob = objectives_[cj];
             if (cob.kind == OBJ_ESCORT_CARRIER && cob.carrier_ent >= 0 &&
                 cob.carrier_ent < static_cast<int>(kMaxBots)) {
-                carrier_mask |= (1u << static_cast<uint32_t>(cob.carrier_ent));
+                carrier_mask |= (1ull << static_cast<uint32_t>(cob.carrier_ent));
             }
         }
 
@@ -5909,7 +6176,7 @@ private:
         if (in.team != kTeamNone) {
             for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
                 if (ai == bot_ent) continue;
-                if ((carrier_mask & (1u << static_cast<uint32_t>(ai))) != 0u) continue;
+                if ((carrier_mask & (1ull << static_cast<uint32_t>(ai))) != 0ull) continue;
                 const auto& ao = bots_[static_cast<std::size_t>(ai)];
                 if (!ao.active || !ao.alive || ao.buddy_meta.is_human || ao.team != in.team || ao.my_zone >= Z) {
                     continue;
@@ -6096,7 +6363,7 @@ private:
     // while the target area stays the same, it is still on it, and its path works: later claims do not turn it around.
     void update_route(int bot_ent, BotState& b, const BotBrainIn& in, const BrainDecisionOut& out, uint8_t mz, int ctx,
                       bool urgent, bool force_flank = false,
-                      bool is_escaping_carrier = false) noexcept;
+                      bool is_escaping_carrier = false, bool allow_via_arm = true) noexcept;
 
     // Gun switch-back: sidearm (or doorway gun) in hand and main gun ready, with nobody in sight, and
     // no enemy seen and no hit for kSwapBackQuietMs. As in the old rule, the "Actual Bot" never thinks of it.
@@ -7279,7 +7546,8 @@ private:
 
     bool has_active_spatial_objective() const noexcept {
         for (uint32_t j = 0u; j < obj_count_; ++j) {
-            if (objectives_[j].kind != OBJ_NONE && objectives_[j].kind != OBJ_SURVIVE_HUNT) {
+            if (objectives_[j].kind != OBJ_NONE && objectives_[j].kind != OBJ_SURVIVE_HUNT &&
+                objectives_[j].kind != OBJ_FRONTLINE_ANCHOR) {
                 return true;
             }
         }
@@ -7533,6 +7801,1018 @@ private:
                 }
             }
         }
+    }
+
+    // ---- Proposal D+ Battlefront Helpers (WS2, WS3, WS4) ----
+
+    void clear_battlefront_team_state() noexcept {
+        for (int t = 0; t < 2; ++t) {
+            committed_cappers_[static_cast<std::size_t>(t)].fill(0u);
+            human_on_obj_[static_cast<std::size_t>(t)].fill(false);
+            en_front_zone_[static_cast<std::size_t>(t)] = kNoZone;
+            frontline_dir_xy_[static_cast<std::size_t>(t)] = Vec3f{};
+            frontline_dir_valid_[static_cast<std::size_t>(t)] = false;
+            overwatch_threats_[static_cast<std::size_t>(t)].fill(OverwatchThreat{});
+            green_vis_cache_[static_cast<std::size_t>(t)] = GreenVisCache{};
+        }
+        battlefront_objs_dirty_ = true;
+    }
+
+    void clear_overwatch_threats_for_shooter(int dead_ent) noexcept {
+        if (dead_ent < 0) return;
+        for (int t = 0; t < 2; ++t) {
+            auto& arr = overwatch_threats_[static_cast<std::size_t>(t)];
+            for (auto& th : arr) {
+                if (th.active && th.shooter_ent == dead_ent) {
+                    th = OverwatchThreat{};
+                }
+            }
+        }
+    }
+
+    // WS3.2: 100% Fair Admitted-Intel Counter-Perch OverwatchThreat recorder.
+    // STRICT ANTI-CHEAT: NEVER reads bots_[attacker_ent].origin / my_zone / dwell / holdout or KillerSpotMemory!
+    // Resolves admitted_shooter_z ONLY from (1) BeliefEngine::last_sighting <= 3.5 s, or
+    // (2) BeliefEngine::find_recent_heard_shot <= 2.0 s (unsuppressed only, exact subject OR vDir dot >= 0.50!).
+    // Rejects world/fall damage (attacker_ent < 0) and friendly fire.
+    void record_overwatch_threat(int victim_ent, int attacker_ent, bool is_kill, int32_t now_ms,
+                                 const Vec3f& vdir = Vec3f{0.0f, 0.0f, 0.0f}) noexcept {
+        if (!battlefront_flush_on() || !graph_ || !graph_->loaded() || !belief_ || !belief_->loaded()) return;
+        if (victim_ent < 0 || victim_ent >= static_cast<int>(kMaxBots)) return;
+        if (attacker_ent < 0 || attacker_ent == victim_ent) return;  // reject world/fall damage & self-damage
+        const auto& v = bots_[static_cast<std::size_t>(victim_ent)];
+        if (!v.active || v.team == kTeamNone) return;
+        if (attacker_ent < static_cast<int>(kMaxBots)) {
+            const auto& atk = bots_[static_cast<std::size_t>(attacker_ent)];
+            if (atk.active && atk.team == v.team) return;  // reject friendly fire
+        }
+        const uint32_t Z = graph_->zone_count();
+        if (v.my_zone >= Z) return;
+        const int v_tctx = detail::team_to_ctx(v.team);
+        if (v_tctx < 0) return;
+
+        uint8_t admitted_z = kNoZone;
+        Vec3f admitted_pos{};
+        bool resolved = false;
+
+        // Source 1: Fresh admitted team sighting (<= 3.5 s)
+        if (attacker_ent >= 0 && attacker_ent < static_cast<int>(kMaxBots)) {
+            const auto sq = belief_->last_sighting(v_tctx, attacker_ent);
+            if (sq.ok && sq.zone_id < Z && now_ms >= sq.seen_ms && (now_ms - sq.seen_ms) <= 3500) {
+                const Vec3f sf{sq.feet.x, sq.feet.y, sq.feet.z};
+                if (detail::dist2d_sq(sf, v.origin) >= 260.0f * 260.0f) {
+                    admitted_z = sq.zone_id;
+                    admitted_pos = sf;
+                    resolved = true;
+                }
+            }
+        }
+        // Source 2: Fresh unsuppressed HeardShot cue (<= 2.0 s, exact subject OR vDir-consistent dot >= 0.50!)
+        if (!resolved) {
+            uint8_t hs_z = kNoZone;
+            const botnav::belief::Vec3f v_orig{v.origin.x, v.origin.y, v.origin.z};
+            const botnav::belief::Vec3f v_dir{vdir.x, vdir.y, vdir.z};
+            if (belief_->find_recent_heard_shot(v_tctx, now_ms, 2000, attacker_ent, hs_z, v_orig, v_dir) &&
+                hs_z < Z) {
+                const auto* hzd = graph_->zone(hs_z);
+                if (hzd) {
+                    const Vec3f hc{hzd->center[0], hzd->center[1], hzd->center[2]};
+                    if (detail::dist2d_sq(hc, v.origin) >= 260.0f * 260.0f) {
+                        admitted_z = hs_z;
+                        admitted_pos = hc;
+                        resolved = true;
+                    }
+                }
+            }
+        }
+        if (!resolved || admitted_z >= Z || admitted_z == v.my_zone) return;
+
+        const auto* szd = graph_->zone(admitted_z);
+        if (!szd) return;
+        const bool elevated =
+            ((admitted_pos.z - v.origin.z) >= 40.0f) ||
+            ((szd->flags & (botnav::btz::kZoneFlagHasOverlook | botnav::btz::kZoneFlagElevatedDeck)) != 0u);
+
+        auto& slots = overwatch_threats_[static_cast<std::size_t>(v_tctx)];
+        int match_idx = -1;
+        int free_idx = -1;
+        int oldest_idx = 0;
+        int32_t oldest_exp = 0x7fffffff;
+        for (int s = 0; s < static_cast<int>(kOverwatchThreatSlots); ++s) {
+            const auto& th = slots[static_cast<std::size_t>(s)];
+            if (th.admitted_shooter_z == admitted_z &&
+                (th.active || (th.last_kill_ms >= 0 && now_ms >= th.last_kill_ms && (now_ms - th.last_kill_ms) <= 18000))) {
+                match_idx = s;
+                break;
+            }
+            if (!th.active && free_idx < 0 &&
+                !(th.last_kill_ms >= 0 && now_ms >= th.last_kill_ms && (now_ms - th.last_kill_ms) <= 18000)) {
+                free_idx = s;
+            }
+            if (th.expire_ms < oldest_exp) {
+                oldest_exp = th.expire_ms;
+                oldest_idx = s;
+            }
+        }
+        const int idx = (match_idx >= 0) ? match_idx : ((free_idx >= 0) ? free_idx : oldest_idx);
+        auto& dst = slots[static_cast<std::size_t>(idx)];
+        uint8_t kcnt = 0u;
+        if (match_idx >= 0 && dst.last_kill_ms >= 0 && now_ms >= dst.last_kill_ms &&
+            (now_ms - dst.last_kill_ms) <= 18000) {
+            kcnt = dst.kills_from_z;
+        }
+        if (is_kill && kcnt < 250u) ++kcnt;
+        if (!elevated && kcnt < 2u) {
+            // Track 1st kill from flat zone silently so a 2nd admitted kill within 18 s triggers flush.
+            if (is_kill) {
+                dst.active = false;
+                dst.admitted_shooter_z = admitted_z;
+                dst.pinned_red_z = v.my_zone;
+                dst.shooter_ent = attacker_ent;
+                dst.last_kill_ms = now_ms;
+                dst.kills_from_z = kcnt;
+                dst.expire_ms = now_ms + 18000;
+            }
+            return;
+        }
+        dst.active = true;
+        dst.admitted_shooter_z = admitted_z;
+        dst.pinned_red_z = v.my_zone;
+        dst.shooter_ent = attacker_ent;
+        dst.expire_ms = now_ms + 14000;
+        if (is_kill) dst.last_kill_ms = now_ms;
+        dst.kills_from_z = kcnt;
+    }
+
+    static bool is_team_twar_blitzkrieg(int team, const ObjectiveDescriptor& ob) noexcept {
+        if (team == kTeamAxis) return (ob.obj_flags & kObjFlagBlitzAxis) != 0u;
+        if (team == kTeamAllies) return (ob.obj_flags & kObjFlagBlitzAllies) != 0u;
+        return false;
+    }
+
+    bool is_respawn_objective_mode() const noexcept {
+        return (mode_id_ == botmode::MODE_DOM || mode_id_ == botmode::MODE_KOTH ||
+                mode_id_ == botmode::MODE_GRND || mode_id_ == botmode::MODE_DD ||
+                mode_id_ == botmode::MODE_SAB || mode_id_ == botmode::MODE_CTF ||
+                mode_id_ == botmode::MODE_TDEF || mode_id_ == botmode::MODE_JUGG ||
+                mode_id_ == botmode::MODE_TJUGG
+#ifdef BOTNAV_GAME_T4
+                || mode_id_ == botmode::MODE_TWAR
+#endif
+               );
+    }
+
+    void tick_battlefront_state(int32_t now_ms) const noexcept {
+        if (!graph_ || !graph_->loaded() || !belief_ || !belief_->loaded()) return;
+        const uint32_t Z = graph_->zone_count();
+        if (Z == 0u) return;
+
+        // 1. Committed cappers (en-route + on-flag) & human Slot #1 per objective
+        auto& cc_mut = const_cast<std::array<std::array<uint8_t, kMaxObjectives>, 2>&>(committed_cappers_);
+        auto& ho_mut = const_cast<std::array<std::array<bool, kMaxObjectives>, 2>&>(human_on_obj_);
+        auto& ef_mut = const_cast<std::array<uint8_t, 2>&>(en_front_zone_);
+        auto& fd_mut = const_cast<std::array<Vec3f, 2>&>(frontline_dir_xy_);
+        auto& fv_mut = const_cast<std::array<bool, 2>&>(frontline_dir_valid_);
+        auto& ow_mut = const_cast<std::array<std::array<OverwatchThreat, kOverwatchThreatSlots>, 2>&>(overwatch_threats_);
+        battlefront_objs_dirty_ = false;
+
+        for (int tctx = 0; tctx < 2; ++tctx) {
+            const int my_team = (tctx == 0) ? kTeamAxis : kTeamAllies;
+            const int en_team = (tctx == 0) ? kTeamAllies : kTeamAxis;
+            cc_mut[static_cast<std::size_t>(tctx)].fill(0u);
+            ho_mut[static_cast<std::size_t>(tctx)].fill(false);
+
+            const auto& hc = human_ctx_[static_cast<std::size_t>(tctx)];
+            const bool hc_live = hc.present && hc.alive && hc.same_team;
+            const Vec3f hc_pos{hc.origin.x, hc.origin.y, hc.origin.z};
+
+            for (uint32_t j = 0u; j < obj_count_ && j < kMaxObjectives; ++j) {
+                const auto& ob = objectives_[j];
+                if (ob.kind == OBJ_NONE || ob.kind == OBJ_SURVIVE_HUNT || ob.kind == OBJ_FRONTLINE_ANCHOR) continue;
+                uint8_t cnt = 0u;
+                if (hc_live && detail::dist2d_sq(hc_pos, ob.pos) <= 320.0f * 320.0f) {
+                    ho_mut[static_cast<std::size_t>(tctx)][j] = true;
+                    ++cnt;
+                }
+                const float ring_r = std::max(ob.radius, 96.0f);
+                const float ring_r2 = ring_r * ring_r;
+                for (uint32_t i = 0u; i < kMaxBots; ++i) {
+                    const auto& bo = bots_[i];
+                    if (!bo.active || !bo.alive || bo.team != my_team) continue;
+                    const bool phys_on = (detail::dist2d_sq(bo.origin, ob.pos) <= ring_r2 &&
+                                          std::fabs(bo.origin.z - ob.pos.z) <= 64.0f);
+                    const bool en_route = bo.last_decision.valid &&
+                                          bo.last_decision.intent == INTENT_OBJECTIVE &&
+                                          bo.last_decision.is_active_play &&
+                                          (bo.committed_obj_slot == static_cast<int16_t>(j) ||
+                                           (ob.zone_id < Z && bo.last_decision.target_zone == ob.zone_id));
+                    if (phys_on || en_route) {
+                        if (cnt < 250u) ++cnt;
+                    }
+                }
+                cc_mut[static_cast<std::size_t>(tctx)][j] = cnt;
+            }
+
+            // 2. Mid-match en_front_zone & frontline vector (WS2.3 + WS4.1 2-pass twar + Flag 1/5 boundary math)
+            uint8_t efz = kNoZone;
+            Vec3f fdir{};
+            bool fdir_ok = false;
+
+            // Priority 1: OBJ_FRONTLINE_ANCHOR (WaW 2-pass twar)
+            int active_cap_idx = -1;
+            int friendly_adj_idx = -1;
+            int enemy_adj_idx = -1;
+            for (uint32_t j = 0u; j < obj_count_; ++j) {
+                const auto& ob = objectives_[j];
+                if (ob.kind == OBJ_CAPTURE_ZONE && active_cap_idx < 0) {
+                    active_cap_idx = static_cast<int>(j);
+                } else if (ob.kind == OBJ_FRONTLINE_ANCHOR) {
+                    if (ob.owner_team == my_team && friendly_adj_idx < 0) friendly_adj_idx = static_cast<int>(j);
+                    else if (ob.owner_team == en_team && enemy_adj_idx < 0) enemy_adj_idx = static_cast<int>(j);
+                }
+            }
+            if (friendly_adj_idx >= 0 && enemy_adj_idx >= 0) {
+                const auto& fa = objectives_[static_cast<std::size_t>(friendly_adj_idx)];
+                const auto& ea = objectives_[static_cast<std::size_t>(enemy_adj_idx)];
+                const float dx = ea.pos.x - fa.pos.x;
+                const float dy = ea.pos.y - fa.pos.y;
+                const float len = std::sqrt(dx * dx + dy * dy);
+                if (len > 1.0f) {
+                    fdir = Vec3f{dx / len, dy / len, 0.0f};
+                    fdir_ok = true;
+                }
+                if (ea.zone_id < Z) efz = ea.zone_id;
+            } else if (active_cap_idx >= 0 && (friendly_adj_idx >= 0 || enemy_adj_idx >= 0)) {
+                // Boundary Flag 1 or Flag 5 single-anchor math: owner == enemy ? (adj - active) : (active - adj)
+                const auto& ac = objectives_[static_cast<std::size_t>(active_cap_idx)];
+                if (enemy_adj_idx >= 0) {
+                    const auto& ea = objectives_[static_cast<std::size_t>(enemy_adj_idx)];
+                    const float dx = ea.pos.x - ac.pos.x;
+                    const float dy = ea.pos.y - ac.pos.y;
+                    const float len = std::sqrt(dx * dx + dy * dy);
+                    if (len > 1.0f) {
+                        fdir = Vec3f{dx / len, dy / len, 0.0f};
+                        fdir_ok = true;
+                    }
+                    if (ea.zone_id < Z) efz = ea.zone_id;
+                } else {
+                    const auto& fa = objectives_[static_cast<std::size_t>(friendly_adj_idx)];
+                    const float dx = ac.pos.x - fa.pos.x;
+                    const float dy = ac.pos.y - fa.pos.y;
+                    const float len = std::sqrt(dx * dx + dy * dy);
+                    if (len > 1.0f) {
+                        fdir = Vec3f{dx / len, dy / len, 0.0f};
+                        fdir_ok = true;
+                        // Pick reachable zone furthest along +fdir from active flag
+                        float best_proj = 100.0f;
+                        for (uint32_t zi = 0u; zi < Z; ++zi) {
+                            const auto* zd = graph_->zone(static_cast<uint8_t>(zi));
+                            if (!zd) continue;
+                            const float proj = (zd->center[0] - ac.pos.x) * fdir.x + (zd->center[1] - ac.pos.y) * fdir.y;
+                            if (proj > best_proj) {
+                                best_proj = proj;
+                                efz = static_cast<uint8_t>(zi);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Priority 2: Enemy-owned OBJ_CAPTURE_ZONE / enemy OBJ_INTERACT_POINT
+            if (efz >= Z) {
+                Vec3f my_ref = map_center_xy_;
+                for (uint32_t j = 0u; j < obj_count_; ++j) {
+                    const auto& ob = objectives_[j];
+                    if (ob.kind == OBJ_CAPTURE_ZONE && ob.owner_team == my_team && ob.zone_id < Z) {
+                        my_ref = ob.pos;
+                        break;
+                    }
+                }
+                for (uint32_t j = 0u; j < obj_count_; ++j) {
+                    const auto& ob = objectives_[j];
+                    if ((ob.kind == OBJ_CAPTURE_ZONE || ob.kind == OBJ_INTERACT_POINT) &&
+                        ob.owner_team == en_team && ob.zone_id < Z) {
+                        efz = ob.zone_id;
+                        const float dx = ob.pos.x - my_ref.x;
+                        const float dy = ob.pos.y - my_ref.y;
+                        const float len = std::sqrt(dx * dx + dy * dy);
+                        if (len > 1.0f) {
+                            fdir = Vec3f{dx / len, dy / len, 0.0f};
+                            fdir_ok = true;
+                        }
+                        break;
+                    }
+                }
+            }
+
+            // Priority 3: Fallback expected_enemies-weighted zone medoid (adapts cleanly on spawn flip!)
+            if (efz >= Z) {
+                float best_score = 0.05f;
+                for (uint32_t zi = 0u; zi < Z; ++zi) {
+                    const uint8_t zu = static_cast<uint8_t>(zi);
+                    float e_sum = belief_->expected_enemies(tctx, zu);
+                    if (e_sum <= 0.01f) continue;
+                    const auto exs = graph_->exit_slice(zu);
+                    for (std::size_t ei = 0u; ei < exs.second; ++ei) {
+                        const uint8_t nb = exs.first[ei].to_zone;
+                        if (nb < Z) e_sum += 0.35f * belief_->expected_enemies(tctx, nb);
+                    }
+                    if (e_sum > best_score) {
+                        best_score = e_sum;
+                        efz = zu;
+                    }
+                }
+                if (efz < Z && !fdir_ok) {
+                    const auto* ezd = graph_->zone(efz);
+                    if (ezd) {
+                        const float dx = ezd->center[0] - map_center_xy_.x;
+                        const float dy = ezd->center[1] - map_center_xy_.y;
+                        const float len = std::sqrt(dx * dx + dy * dy);
+                        if (len > 1.0f) {
+                            fdir = Vec3f{dx / len, dy / len, 0.0f};
+                            fdir_ok = true;
+                        }
+                    }
+                }
+            }
+            ef_mut[static_cast<std::size_t>(tctx)] = efz;
+            fd_mut[static_cast<std::size_t>(tctx)] = fdir;
+            fv_mut[static_cast<std::size_t>(tctx)] = fdir_ok;
+
+            // 3. Expire OverwatchThreats & clear on friendly arrival with 0 visible enemies
+            auto& slots = ow_mut[static_cast<std::size_t>(tctx)];
+            for (auto& th : slots) {
+                if (!th.active) continue;
+                if (now_ms >= th.expire_ms || th.admitted_shooter_z >= Z) {
+                    th = OverwatchThreat{};
+                    continue;
+                }
+                for (uint32_t i = 0u; i < kMaxBots; ++i) {
+                    const auto& bo = bots_[i];
+                    if (bo.active && bo.alive && bo.team == my_team &&
+                        bo.my_zone == th.admitted_shooter_z && bo.known_local_enemies == 0) {
+                        th = OverwatchThreat{};
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    // WS2.3: Rear-site-safe objective spawn exclusion:
+    // min(0.22f * max_wd, 0.65f * walk_time_ds(spawn_z, nearest_defended_obj_z)) — bans ONLY rear spawn closet
+    // behind any defended objective so Demolition/Sabotage/CTF/Dom/War rear sites stay 100% defensible!
+    void build_obj_spawn_excl_mask(const BotState& b, int team, std::array<uint8_t, 256>& out_mask) const noexcept {
+        out_mask.fill(0u);
+        if (!graph_ || !graph_->loaded()) return;
+        const uint32_t Z = graph_->zone_count();
+        if (b.spawn_zone >= Z || Z < 4u) return;
+
+        uint16_t max_wd = 0u;
+        for (uint32_t z = 0u; z < Z; ++z) {
+            const uint16_t wd = graph_->walk_time_ds(b.spawn_zone, static_cast<uint8_t>(z));
+            if (wd != kWalkUnreachable && wd > max_wd) max_wd = wd;
+        }
+        if (max_wd == 0u) return;
+
+        uint16_t nearest_def_wd = kWalkUnreachable;
+        for (uint32_t j = 0u; j < obj_count_; ++j) {
+            const auto& ob = objectives_[j];
+            if (ob.kind == OBJ_NONE || ob.kind == OBJ_SURVIVE_HUNT || ob.kind == OBJ_FRONTLINE_ANCHOR) continue;
+            if (ob.zone_id >= Z) continue;
+            const bool is_defended =
+                (ob.kind == OBJ_CAPTURE_ZONE && ob.owner_team == team) ||
+                (ob.kind == OBJ_INTERACT_POINT && (ob.owner_team == team || ob.owner_team == kTeamNone) &&
+                 ((ob.obj_flags & (kObjFlagDefensePost | kObjFlagIsDefuse)) != 0u)) ||
+                (ob.kind == OBJ_COLLECT_ITEM && mode_id_ == botmode::MODE_CTF && ob.owner_team == team);
+            if (!is_defended) continue;
+            const uint16_t d = graph_->walk_time_ds(b.spawn_zone, ob.zone_id);
+            if (d < nearest_def_wd) nearest_def_wd = d;
+        }
+        float cut_f = 0.22f * static_cast<float>(max_wd);
+        if (nearest_def_wd < kWalkUnreachable) {
+            const float site_cap = 0.65f * static_cast<float>(nearest_def_wd);
+            if (site_cap < cut_f) cut_f = site_cap;
+        }
+        const uint16_t rear_cut = static_cast<uint16_t>(cut_f);
+        if (rear_cut < 6u) return;  // spawn sits right on top of a defended site -> exclude nothing!
+        out_mask[b.spawn_zone] = 1u;
+        for (uint32_t z = 0u; z < Z; ++z) {
+            const uint16_t wd = graph_->walk_time_ds(b.spawn_zone, static_cast<uint8_t>(z));
+            if (wd != kWalkUnreachable && wd <= rear_cut) {
+                out_mask[z] = 1u;
+            }
+        }
+        // Never exclude any zone that IS a defended objective itself
+        for (uint32_t j = 0u; j < obj_count_; ++j) {
+            const auto& ob = objectives_[j];
+            if (ob.zone_id < Z && ob.kind != OBJ_NONE && ob.kind != OBJ_SURVIVE_HUNT && ob.kind != OBJ_FRONTLINE_ANCHOR) {
+                out_mask[ob.zone_id] = 0u;
+            }
+        }
+    }
+
+    // WS2.1: Mode-accurate en-route + on-flag capper limit
+    int mode_eff_cap_limit(const ObjectiveDescriptor& ob, int team_size, bool is_dom_home_capper,
+                           int dom_owned_count, bool contested, bool is_hq_pre_unlock) const noexcept {
+        if (is_hq_pre_unlock) return 0;
+#ifdef BOTNAV_GAME_T4
+        if (mode_id_ == botmode::MODE_TWAR) {
+            if (ob.expire_ms > 2800 && !contested) return 0;  // Stage Ring-2 perches / Ring-3 cutoffs while War flag is locked > 2.8 s!
+            return 3;  // War: 3 pole cappers (even during Blitzkrieg; surplus becomes forward screeners!)
+        }
+#endif
+        if (mode_id_ == botmode::MODE_DOM) {
+            if (dom_owned_count >= 2 && ob.owner_team != kTeamNone && !contested) return 0;  // 0 flagpole campers when safely holding >= 2; step on if contested!
+            if (is_dom_home_capper) return 2;
+            return (contested && team_size >= 7) ? 3 : 2;
+        }
+        if (mode_id_ == botmode::MODE_GRND) {
+            return (team_size >= 7) ? 5 : 4;  // Preserve Drop Zone uncapped +20 pts/sec/player & crate pickups!
+        }
+        if (mode_id_ == botmode::MODE_KOTH) {
+            return (team_size >= 6) ? 3 : 2;
+        }
+        if (mode_id_ == botmode::MODE_SAB || mode_id_ == botmode::MODE_CTF) {
+            return 2;
+        }
+        if (mode_id_ == botmode::MODE_DD) {
+            int alive_sites = 0;
+            for (uint32_t j = 0u; j < obj_count_; ++j) {
+                if (objectives_[j].kind == OBJ_INTERACT_POINT &&
+                    (objectives_[j].obj_flags & kObjFlagDefensePost) == 0u) {
+                    ++alive_sites;
+                }
+            }
+            return (alive_sites <= 1 && team_size >= 6) ? 3 : 2;
+        }
+        return (ob.max_atk > 0u) ? static_cast<int>(ob.max_atk) : 2;
+    }
+
+    // WS2.1 & WS2.2: Compute bot's distance/capper rank on objective j, human Slot #1 / lead check,
+    // trailing capper presence (for 2.5 s contested wave-sync), and empty-hill step-in info.
+    int compute_bot_cap_rank(int bot_ent, const BotBrainIn& in, uint32_t obj_slot,
+                             const ObjectiveDescriptor& ob, uint8_t oz, uint16_t my_wd,
+                             int eff_cap_limit,
+                             bool& out_human_leads, bool& out_human_slot1,
+                             bool& out_has_trailing_capper, int& out_team_phys_on,
+                             bool& out_reserved_capper_near) const noexcept {
+        out_human_leads = false;
+        out_human_slot1 = false;
+        out_has_trailing_capper = false;
+        out_team_phys_on = 0;
+        out_reserved_capper_near = false;
+        if (!graph_ || !graph_->loaded() || in.team == kTeamNone) return 0;
+        const uint32_t Z = graph_->zone_count();
+        const int tctx = detail::team_to_ctx(in.team);
+        const float cap_r = std::max(ob.radius, 96.0f);
+        const float cap_r2 = cap_r * cap_r;
+        const float my_d2 = detail::dist2d_sq(in.origin, ob.pos);
+
+        int rank = 0;
+        if (tctx >= 0) {
+            const auto& hc = human_ctx_[static_cast<std::size_t>(tctx)];
+            if (hc.present && hc.alive && hc.same_team) {
+                const Vec3f hp{hc.origin.x, hc.origin.y, hc.origin.z};
+                const float hd2 = detail::dist2d_sq(hp, ob.pos);
+                if (hd2 <= cap_r2) {
+                    ++out_team_phys_on;
+                    out_human_leads = true;
+                    out_human_slot1 = true;
+                    ++rank;
+                } else if (hd2 <= 320.0f * 320.0f) {
+                    out_human_slot1 = true;
+                    ++rank;
+                    if (hd2 <= my_d2) out_human_leads = true;
+                    else if (hd2 <= (std::sqrt(my_d2) + 650.0f) * (std::sqrt(my_d2) + 650.0f)) {
+                        out_has_trailing_capper = true;
+                    }
+                } else if (hd2 < my_d2 && hd2 <= 750.0f * 750.0f) {
+                    out_human_leads = true;
+                } else if (hd2 > my_d2 + 180.0f * 180.0f && hd2 <= 1050.0f * 1050.0f) {
+                    out_has_trailing_capper = true;
+                }
+            }
+        }
+
+        // Rank living non-retreating teammates by (phys_on first, then walk_time_ds to oz, then ent id)
+        const bool my_phys_on = (my_d2 <= cap_r2 && std::fabs(in.origin.z - ob.pos.z) <= 64.0f);
+        for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
+            if (ai == bot_ent) continue;
+            const auto& ao = bots_[static_cast<std::size_t>(ai)];
+            if (!ao.active || !ao.alive || ao.team != in.team || ao.my_zone >= Z) continue;
+            if (ao.last_decision.valid &&
+                (ao.last_decision.intent == INTENT_COVER_RETREAT ||
+                 ao.last_decision.intent == INTENT_STREAK_SHELTER)) {
+                continue;
+            }
+            const float ad2 = detail::dist2d_sq(ao.origin, ob.pos);
+            const bool a_phys_on = (ad2 <= cap_r2 && std::fabs(ao.origin.z - ob.pos.z) <= 64.0f);
+            if (a_phys_on) ++out_team_phys_on;
+            // In multi-flag Domination, don't count teammates committed to a DIFFERENT unowned flag
+            if (mode_id_ == botmode::MODE_DOM && ao.last_decision.valid &&
+                ao.last_decision.intent == INTENT_OBJECTIVE &&
+                ao.committed_obj_slot >= 0 && ao.committed_obj_slot != static_cast<int16_t>(obj_slot) &&
+                !a_phys_on) {
+                continue;
+            }
+            const uint16_t awd = graph_->walk_time_ds(ao.my_zone, oz);
+            if (awd == kWalkUnreachable) continue;
+            const bool a_ahead = (a_phys_on && !my_phys_on) ||
+                                 (a_phys_on == my_phys_on &&
+                                  (awd < my_wd || (awd == my_wd && (ad2 < my_d2 - 1.0f || (std::fabs(ad2 - my_d2) <= 1.0f && ai < bot_ent)))));
+            if (a_ahead) {
+                ++rank;
+                if (awd <= 40u) out_reserved_capper_near = true;
+            } else if (awd >= my_wd + 10u && awd <= my_wd + 35u) {
+                out_has_trailing_capper = true;
+            }
+        }
+        // Check if any reserved capper (even if slightly behind us) is within 40 ds
+        if (rank < eff_cap_limit && my_wd <= 40u) out_reserved_capper_near = true;
+        return rank;
+    }
+
+    // WS3.1: Two-hop Violet -> Red -> Green Approach-Denial Overwatch Scorer.
+    // Emits INTENT_HIGHGROUND / INTENT_HOLDOUT_PRIMARY (NEVER INTENT_OBJECTIVE -> WaW FightLegs free!).
+    // Zero walk_time_ds(gz, oz) leash; deep indoor tunnels walk out to <= 95 ds for exterior Red gates.
+    struct ApproachPerchOut {
+        bool     ok = false;
+        uint8_t  green_zone = kNoZone;
+        uint8_t  top_red_zone = kNoZone;
+        Vec3f    pos{};
+        Vec3f    look_pt{};
+        float    radius = 48.0f;
+        int32_t  stance = 0;
+        bool     vantage_assigned = false;
+        uint32_t vantage_post_idx = 0u;
+        int32_t  hold_cap_ms = 17000;
+        float    score = 0.0f;
+    };
+
+    ApproachPerchOut pick_approach_denial_perch(
+        int bot_ent, const BotState& b, const BotBrainIn& in, uint8_t mz, int ctx,
+        uint8_t oz, const Vec3f& ob_pos, uint8_t en_front,
+        const std::array<uint8_t, 256>& spawn_excl, bool team_active_on_obj) const noexcept {
+        ApproachPerchOut out{};
+        if (!graph_ || !graph_->loaded() || !belief_ || !belief_->loaded() || ctx < 0) return out;
+        const uint32_t Z = graph_->zone_count();
+        if (oz >= Z || mz >= Z) return out;
+
+        // Step 1: Use per-team 4 Hz cached Green->Red visibility table (rebuilt ONCE per team per 250 ms
+        // instead of repeating O(Z * n_red) for all 32 teammates on 64-player Seelow!).
+        const int g_tctx = (in.team == kTeamAxis) ? 0 : ((in.team == kTeamAllies) ? 1 : -1);
+        GreenVisCache local_gvc{};
+        GreenVisCache& gvc = (g_tctx >= 0) ? green_vis_cache_[static_cast<std::size_t>(g_tctx)] : local_gvc;
+        const bool need_rebuild = (g_tctx < 0) || (gvc.oz != oz) || (gvc.en_front != en_front) ||
+                                  (in.now_ms < gvc.built_ms) || ((in.now_ms - gvc.built_ms) >= 250);
+        if (need_rebuild) {
+            gvc.oz = oz;
+            gvc.en_front = en_front;
+            gvc.built_ms = in.now_ms;
+            for (uint32_t zi = 0u; zi < Z; ++zi) {
+                gvc.sum_vis[zi] = 0.0f;
+                gvc.top_red[zi] = kNoZone;
+            }
+            float red_w[256];
+            for (uint32_t zi = 0u; zi < Z; ++zi) red_w[zi] = 0.0f;
+            const uint16_t wd_eo = (en_front < Z && en_front != oz) ? graph_->walk_time_ds(en_front, oz) : kWalkUnreachable;
+
+            auto fill_red_ring = [&](uint16_t max_wd_ro, float max_d2d, bool exterior_only) -> int {
+                int cnt = 0;
+                for (uint32_t zi = 0u; zi < Z; ++zi) {
+                    if (zi == oz || red_w[zi] > 0.0f) continue;
+                    const uint8_t rz = static_cast<uint8_t>(zi);
+                    if (exterior_only && indoor_zone_mask_[rz] != 0u && walk_deg_[rz] < 3u) continue;
+                    const uint16_t wd_ro = graph_->walk_time_ds(rz, oz);
+                    if (wd_ro == kWalkUnreachable || wd_ro < 8u || wd_ro > max_wd_ro) continue;
+                    const auto* rzd = graph_->zone(rz);
+                    if (!rzd) continue;
+                    const Vec3f rc{rzd->center[0], rzd->center[1], rzd->center[2]};
+                    const float d2 = detail::dist2d_sq(rc, ob_pos);
+                    if (d2 < 150.0f * 150.0f || d2 > max_d2d * max_d2d) continue;
+                    float flux = 0.50f;
+                    if (en_front < Z && wd_eo != kWalkUnreachable && wd_eo > 0u) {
+                        const uint16_t wd_er = graph_->walk_time_ds(en_front, rz);
+                        if (wd_er != kWalkUnreachable) {
+                            const float slack = static_cast<float>(wd_er + wd_ro) / static_cast<float>(wd_eo);
+                            if (slack <= 1.25f) {
+                                const float excess = (slack > 1.0f) ? (slack - 1.0f) : 0.0f;
+                                flux = 1.0f - 0.50f * (excess / 0.25f);
+                            } else if (slack <= 1.55f) {
+                                flux = 0.30f;
+                            } else {
+                                flux = 0.05f;
+                            }
+                        }
+                    }
+                    const float ee = belief_->expected_enemies(ctx, rz);
+                    const float cent = belief_->zone_centrality(rz);
+                    red_w[rz] = 0.40f + 0.60f * flux * (0.50f + cent) +
+                                0.45f * std::sqrt(ee > 0.0f ? ee : 0.0f);
+                    ++cnt;
+                }
+                return cnt;
+            };
+
+            int n_red = fill_red_ring(68u, 880.0f, false);
+            int n_ext_red = 0;
+            for (uint32_t zi = 0u; zi < Z; ++zi) {
+                if (red_w[zi] > 0.0f && indoor_zone_mask_[zi] == 0u) ++n_ext_red;
+            }
+            if (indoor_zone_mask_[oz] != 0u && n_ext_red < 2) {
+                n_red += fill_red_ring(95u, 1200.0f, true);
+            }
+            if (n_red > 0) {
+                uint8_t red_list[256];
+                uint32_t red_cnt = 0u;
+                for (uint32_t rzi = 0u; rzi < Z; ++rzi) {
+                    if (red_w[rzi] > 0.0f) red_list[red_cnt++] = static_cast<uint8_t>(rzi);
+                }
+                constexpr float kCacheVisMaxD2 = 1750.0f * 1750.0f;
+                for (uint32_t zi = 0u; zi < Z; ++zi) {
+                    if (zi == oz) continue;
+                    const uint8_t gz = static_cast<uint8_t>(zi);
+                    const auto* gzd = graph_->zone(gz);
+                    if (!gzd) continue;
+                    const Vec3f gc{gzd->center[0], gzd->center[1], gzd->center[2]};
+                    const float d2_obj = detail::dist2d_sq(gc, ob_pos);
+                    if (d2_obj < 280.0f * 280.0f || d2_obj > 1650.0f * 1650.0f) continue;
+                    float sum_vis = 0.0f;
+                    float best_red_c = 0.0f;
+                    uint8_t top_rz = kNoZone;
+                    for (uint32_t ri = 0u; ri < red_cnt; ++ri) {
+                        const uint8_t rz = red_list[ri];
+                        if (rz == gz) continue;
+                        const float tv = graph_->threat_vis_frac(gz, rz);
+                        if (tv < 0.20f) continue;
+                        const auto* rzd = graph_->zone(rz);
+                        if (!rzd) continue;
+                        const Vec3f rc{rzd->center[0], rzd->center[1], rzd->center[2]};
+                        if (detail::dist2d_sq(gc, rc) > kCacheVisMaxD2) continue;
+                        const float contrib = tv * red_w[rz];
+                        sum_vis += contrib;
+                        if (contrib > best_red_c) {
+                            best_red_c = contrib;
+                            top_rz = rz;
+                        }
+                    }
+                    gvc.sum_vis[gz] = sum_vis;
+                    gvc.top_red[gz] = top_rz;
+                }
+            }
+        }
+
+        // Collect active teammate perch centers for >= 300 u spacing
+        Vec3f peer_perches[kMaxBots];
+        int n_peers = 0;
+        if (in.team != kTeamNone) {
+            for (int oe = 0; oe < static_cast<int>(kMaxBots); ++oe) {
+                if (oe == bot_ent) continue;
+                const auto& o = bots_[static_cast<std::size_t>(oe)];
+                if (!o.active || !o.alive || o.team != in.team) continue;
+                if (o.last_decision.valid &&
+                    (o.last_decision.intent == INTENT_HIGHGROUND || o.last_decision.intent == INTENT_HOLDOUT_PRIMARY)) {
+                    const uint8_t pz = (o.perch_zone < Z) ? o.perch_zone : o.last_decision.target_zone;
+                    const auto* pzd = (pz < Z) ? graph_->zone(pz) : nullptr;
+                    peer_perches[n_peers++] = pzd
+                        ? Vec3f{pzd->center[0], pzd->center[1], pzd->center[2]}
+                        : o.last_decision.goal_pos;
+                }
+            }
+        }
+
+        // Step 2: Fast O(Z) shortlist of top 4 Green perches using cached sum_vis / top_red!
+        const float gun_range = (in.gun_window_range > 1.0f) ? in.gun_window_range : 1050.0f;
+        const float max_vis_dist = std::max(gun_range * 1.25f, 950.0f);
+        const float max_vis_d2 = max_vis_dist * max_vis_dist;
+        const bool vantages_on = belief_->vantages_active();
+        struct GreenShort {
+            uint8_t gz = kNoZone;
+            uint8_t top_rz = kNoZone;
+            uint16_t wd_me = 0u;
+            float base_sc = -1e9f;
+        };
+        GreenShort top4[4]{};
+        int top4_n = 0;
+
+        for (uint32_t zi = 0u; zi < Z; ++zi) {
+            const uint8_t gz = static_cast<uint8_t>(zi);
+            const float sum_vis = gvc.sum_vis[gz];
+            const uint8_t top_rz = gvc.top_red[gz];
+            if (sum_vis < 0.16f || top_rz >= Z) continue;
+            if (gz == oz || spawn_excl[gz] != 0u) continue;
+            if (is_bad_zone(b, gz, in.now_ms) || is_bored_holdout_zone(b, gz, in.now_ms)) continue;
+            const uint16_t wd_me = (gz == mz) ? 0u : graph_->walk_time_ds(mz, gz);
+            if (wd_me == kWalkUnreachable) continue;
+            const auto* gzd = graph_->zone(gz);
+            const auto* trzd = graph_->zone(top_rz);
+            if (!gzd || !trzd) continue;
+            const Vec3f gc{gzd->center[0], gzd->center[1], gzd->center[2]};
+            const Vec3f trc{trzd->center[0], trzd->center[1], trzd->center[2]};
+            if (detail::dist2d_sq(gc, trc) > max_vis_d2) continue;
+
+            bool too_close_peer = false;
+            for (int pi = 0; pi < n_peers; ++pi) {
+                if (detail::dist2d_sq(gc, peer_perches[pi]) < 300.0f * 300.0f) {
+                    too_close_peer = true;
+                    break;
+                }
+            }
+            if (too_close_peer) continue;
+
+            const bool elev = (gzd->center[2] > trzd->center[2] + 40.0f);
+            const bool has_ov = ((gzd->flags & (botnav::btz::kZoneFlagHasOverlook | botnav::btz::kZoneFlagElevatedDeck)) != 0u);
+            const bool has_btc1 = vantages_on && belief_->btc1()->zone_vantage_count(static_cast<uint16_t>(gz)) > 0u;
+            const uint32_t h = (static_cast<uint32_t>(bot_ent) * 2654435761u) ^ (static_cast<uint32_t>(gz) * 40503u);
+            float base_sc = sum_vis * 2.2f + (elev ? 0.85f : 0.0f) + (has_ov ? 0.55f : 0.0f) +
+                            (has_btc1 ? 0.70f : 0.0f) + static_cast<float>((h >> 24) & 31u) * 0.008f;
+            base_sc /= (1.0f + 0.008f * static_cast<float>(wd_me));
+
+            if (top4_n < 4) {
+                top4[top4_n++] = GreenShort{gz, top_rz, wd_me, base_sc};
+            } else {
+                int wi = 0;
+                for (int k = 1; k < 4; ++k) {
+                    if (top4[k].base_sc < top4[wi].base_sc) wi = k;
+                }
+                if (base_sc > top4[wi].base_sc) {
+                    top4[wi] = GreenShort{gz, top_rz, wd_me, base_sc};
+                }
+            }
+        }
+
+        float best_sc = -1e9f;
+        for (int ci = 0; ci < top4_n; ++ci) {
+            const uint8_t gz = top4[ci].gz;
+            const uint8_t top_rz = top4[ci].top_rz;
+            const auto* gzd = graph_->zone(gz);
+            const auto* trzd = graph_->zone(top_rz);
+            if (!gzd) continue;
+            const Vec3f gc{gzd->center[0], gzd->center[1], gzd->center[2]};
+            VantagePick vp{};
+            if (vantages_on && belief_->btc1()->zone_vantage_count(static_cast<uint16_t>(gz)) > 0u) {
+                vp = pick_vantage_post_in_zone(bot_ent, b, in, ctx, gz, top_rz, b.hunger, true);
+            }
+            const float sc = top4[ci].base_sc +
+                             (vp.ok ? (0.40f + detail::clampf(vp.score * 0.25f, 0.0f, 0.60f)) : 0.0f);
+            if (sc > best_sc) {
+                if (vp.ok) {
+                    best_sc = sc;
+                    out.ok = true;
+                    out.green_zone = gz;
+                    out.top_red_zone = top_rz;
+                    out.hold_cap_ms = team_active_on_obj ? 29000 : 17000;
+                    out.pos = vp.stand_pos;
+                    out.look_pt = vp.look_pt;
+                    out.radius = kVantageGoalRadiusU;
+                    out.stance = vp.crouch_shoot ? 1 : 0;
+                    out.vantage_assigned = true;
+                    out.vantage_post_idx = vp.post_idx;
+                    out.score = 78.0f + detail::clampf(sc * 3.5f, 0.0f, 10.0f);
+                } else {
+                    Vec3f chosen_pt = gc;
+                    bool pt_ok = true;
+                    if (floor_project_ != nullptr) {
+                        pt_ok = false;
+                        if ((gzd->flags & botnav::btz::kZoneFlagHasOverlook) != 0u &&
+                            std::isfinite(gzd->overlook[0]) && std::isfinite(gzd->overlook[1]) &&
+                            floor_project_(Vec3f{gzd->overlook[0], gzd->overlook[1], gzd->overlook[2]},
+                                           chosen_pt, floor_project_user_)) {
+                            pt_ok = true;
+                        } else if (gzd->cover_count > 0u &&
+                                   floor_project_(Vec3f{gzd->cover_pos[0][0], gzd->cover_pos[0][1], gzd->cover_pos[0][2]},
+                                                  chosen_pt, floor_project_user_)) {
+                            pt_ok = true;
+                        } else if (floor_project_(gc, chosen_pt, floor_project_user_)) {
+                            pt_ok = true;
+                        }
+                    } else if ((gzd->flags & botnav::btz::kZoneFlagHasOverlook) != 0u &&
+                               std::isfinite(gzd->overlook[0]) && std::isfinite(gzd->overlook[1])) {
+                        chosen_pt = Vec3f{gzd->overlook[0], gzd->overlook[1], gzd->overlook[2]};
+                    } else if (gzd->cover_count > 0u) {
+                        chosen_pt = Vec3f{gzd->cover_pos[0][0], gzd->cover_pos[0][1], gzd->cover_pos[0][2]};
+                    }
+                    if (!pt_ok) continue;
+                    best_sc = sc;
+                    out.ok = true;
+                    out.green_zone = gz;
+                    out.top_red_zone = top_rz;
+                    out.hold_cap_ms = team_active_on_obj ? 29000 : 17000;
+                    out.pos = chosen_pt;
+                    out.look_pt = trzd ? Vec3f{trzd->center[0], trzd->center[1], trzd->center[2] + 44.0f}
+                                       : Vec3f{ob_pos.x, ob_pos.y, ob_pos.z + 44.0f};
+                    out.radius = 48.0f;
+                    out.stance = (gzd->cover_count > 0u) ? 1 : 0;
+                    out.vantage_assigned = false;
+                    out.vantage_post_idx = 0u;
+                    out.score = 78.0f + detail::clampf(sc * 3.5f, 0.0f, 10.0f);
+                }
+            }
+        }
+        return out;
+    }
+
+    // WS2.3 & WS4.1: Non-carrier Frontline Geodesic Cutoff + Outer-Wing Flank Prober (INTENT_BELIEF_HUNT).
+    struct FrontlineCutOut {
+        bool    ok = false;
+        bool    is_flank_probe = false;
+        uint8_t zone_id = kNoZone;
+        Vec3f   pos{};
+        float   score = 0.0f;
+    };
+
+    FrontlineCutOut eval_frontline_cutoff_or_flank(
+        int bot_ent, const BotState& b, const BotBrainIn& in, uint8_t mz, int ctx,
+        uint8_t oz, const Vec3f& ob_pos, uint8_t en_front,
+        const Vec3f& fdir, bool fdir_ok,
+        const std::array<uint8_t, 256>& spawn_excl,
+        uint8_t dom_third_flag_z, bool dom_flip_guard,
+        bool want_flank_probe, bool blitz_forward_screen) const noexcept {
+        FrontlineCutOut out{};
+        if (!graph_ || !graph_->loaded() || !belief_ || !belief_->loaded() || ctx < 0) return out;
+        const uint32_t Z = graph_->zone_count();
+        if (mz >= Z) return out;
+
+        const uint16_t dom_guard_wd = (dom_flip_guard && dom_third_flag_z < Z && map_max_wd_ > 0u)
+            ? static_cast<uint16_t>(0.30f * static_cast<float>(map_max_wd_))
+            : 0u;
+
+        auto violates_dom_guard = [&](uint8_t z) noexcept -> bool {
+            if (!dom_flip_guard || dom_third_flag_z >= Z) return false;
+            if (z == dom_third_flag_z) return true;
+            const uint16_t d = graph_->walk_time_ds(z, dom_third_flag_z);
+            return (d != kWalkUnreachable && d <= dom_guard_wd);
+        };
+
+        // Pre-index living teammates once (O(kMaxBots)) instead of O(Z * kMaxBots) inside loops!
+        uint8_t mate_z_occ[256]{};
+        Vec3f mate_pts[kMaxBots];
+        int mate_n = 0;
+        if (in.team != kTeamNone) {
+            for (int oe = 0; oe < static_cast<int>(kMaxBots); ++oe) {
+                if (oe == bot_ent) continue;
+                const auto& o = bots_[static_cast<std::size_t>(oe)];
+                if (!o.active || !o.alive || o.team != in.team) continue;
+                if (o.my_zone < Z && mate_z_occ[o.my_zone] < 250u) ++mate_z_occ[o.my_zone];
+                if (o.last_decision.valid && o.last_decision.target_zone < Z && mate_z_occ[o.last_decision.target_zone] < 250u) {
+                    ++mate_z_occ[o.last_decision.target_zone];
+                }
+                mate_pts[mate_n++] = o.origin;
+            }
+        }
+        auto near_mate_cnt = [&](const Vec3f& pt, uint8_t z, float r2) noexcept -> int {
+            int cnt = static_cast<int>(mate_z_occ[z]);
+            for (int mi = 0; mi < mate_n; ++mi) {
+                if (detail::dist2d_sq(pt, mate_pts[mi]) <= r2) ++cnt;
+            }
+            return cnt;
+        };
+
+        if (want_flank_probe) {
+            // Outer-Wing Flank Prober: lateral_offset >= 450 u, friendly presence == 0, zone_unseen_age_ms >= 12000
+            Vec3f a_pt = (b.spawn_zone < Z && graph_->zone(b.spawn_zone))
+                ? Vec3f{graph_->zone(b.spawn_zone)->center[0], graph_->zone(b.spawn_zone)->center[1], 0.0f}
+                : map_center_xy_;
+            Vec3f b_pt = (en_front < Z && graph_->zone(en_front))
+                ? Vec3f{graph_->zone(en_front)->center[0], graph_->zone(en_front)->center[1], 0.0f}
+                : ob_pos;
+            const float cx = b_pt.x - a_pt.x;
+            const float cy = b_pt.y - a_pt.y;
+            const float clen = std::sqrt(cx * cx + cy * cy);
+            float best_sc = -1e9f;
+            for (uint32_t zi = 0u; zi < Z; ++zi) {
+                const uint8_t lz = static_cast<uint8_t>(zi);
+                if (lz == mz || lz == oz || spawn_excl[lz] != 0u || mate_z_occ[lz] != 0u) continue;
+                if (violates_dom_guard(lz) || is_bad_zone(b, lz, in.now_ms)) continue;
+                if (walk_deg_[lz] < 2u) continue;  // bridge/wing connector, never 1-door closet
+                const int32_t unseen_ms = belief_->zone_unseen_age_ms(ctx, lz, in.now_ms);
+                if (unseen_ms < 12000) continue;
+                const uint16_t wd_me = graph_->walk_time_ds(mz, lz);
+                if (wd_me == kWalkUnreachable) continue;
+                const auto* lzd = graph_->zone(lz);
+                if (!lzd) continue;
+                const Vec3f lc{lzd->center[0], lzd->center[1], lzd->center[2]};
+                float lat = 0.0f;
+                if (clen > 1.0f) {
+                    lat = std::fabs((lc.x - a_pt.x) * cy - (lc.y - a_pt.y) * cx) / clen;
+                } else {
+                    lat = std::sqrt(detail::dist2d_sq(lc, ob_pos));
+                }
+                if (lat < 450.0f) continue;
+                const float age_fac = detail::clampf(static_cast<float>(unseen_ms) * (1.0f / 30000.0f), 0.4f, 1.5f);
+                const float lat_fac = detail::clampf(lat * (1.0f / 900.0f), 0.5f, 1.4f);
+                const uint32_t h = (static_cast<uint32_t>(bot_ent) * 2654435761u) ^ (static_cast<uint32_t>(lz) * 40503u);
+                const float sc = (age_fac * 1.4f + lat_fac + 0.5f * belief_->zone_centrality(lz) +
+                                  static_cast<float>((h >> 24) & 31u) * 0.01f) /
+                                 (1.0f + 0.008f * static_cast<float>(wd_me));
+                if (sc <= best_sc) continue;
+                // Friendly presence == 0 (physical within 300 u)
+                if (near_mate_cnt(lc, lz, 300.0f * 300.0f) > 0) continue;
+                Vec3f proj_lc = lc;
+                if (floor_project_ != nullptr && !floor_project_(lc, proj_lc, floor_project_user_)) {
+                    if (!(lzd->cover_count > 0u &&
+                          floor_project_(Vec3f{lzd->cover_pos[0][0], lzd->cover_pos[0][1], lzd->cover_pos[0][2]},
+                                         proj_lc, floor_project_user_))) {
+                        continue;
+                    }
+                }
+                best_sc = sc;
+                out.ok = true;
+                out.is_flank_probe = true;
+                out.zone_id = lz;
+                out.pos = proj_lc;
+                out.score = 77.0f + detail::clampf(sc * 2.5f, 0.0f, 5.0f);
+            }
+            if (out.ok) return out;
+        }
+
+        // Geodesic Frontline Corridor Cutoff (O(1) Brandes centrality + walk_time_ds slack <= 1.25x)
+        if (oz >= Z) return out;
+        const uint16_t base_wd = (en_front < Z && en_front != oz) ? graph_->walk_time_ds(en_front, oz) : kWalkUnreachable;
+        float best_sc = -1e9f;
+        for (uint32_t zi = 0u; zi < Z; ++zi) {
+            const uint8_t cz = static_cast<uint8_t>(zi);
+            if (cz == oz || spawn_excl[cz] != 0u) continue;
+            if (violates_dom_guard(cz) || is_bad_zone(b, cz, in.now_ms)) continue;
+            const uint16_t wd_me = (cz == mz) ? 0u : graph_->walk_time_ds(mz, cz);
+            if (wd_me == kWalkUnreachable) continue;
+            const auto* czd = graph_->zone(cz);
+            if (!czd) continue;
+            const Vec3f cc{czd->center[0], czd->center[1], czd->center[2]};
+            if (detail::dist2d_sq(cc, ob_pos) < 480.0f * 480.0f) continue;
+
+            if (blitz_forward_screen && fdir_ok) {
+                // WS4.1 WaW Blitzkrieg Surge: push +2 Ring-2 screeners 400..800 u forward toward enemy's next flag!
+                const float fwd = (cc.x - ob_pos.x) * fdir.x + (cc.y - ob_pos.y) * fdir.y;
+                if (fwd < 400.0f || fwd > 950.0f) continue;
+                const float peer_pen = static_cast<float>(mate_z_occ[cz]) * 0.65f;
+                const float sc = (1.10f + 0.80f * belief_->zone_centrality(cz) +
+                                  0.40f * belief_->expected_enemies(ctx, cz) - peer_pen) /
+                                 (1.0f + 0.008f * static_cast<float>(wd_me));
+                if (sc <= best_sc) continue;
+                Vec3f proj_cc = cc;
+                if (floor_project_ != nullptr && !floor_project_(cc, proj_cc, floor_project_user_)) {
+                    if (!(czd->cover_count > 0u &&
+                          floor_project_(Vec3f{czd->cover_pos[0][0], czd->cover_pos[0][1], czd->cover_pos[0][2]},
+                                         proj_cc, floor_project_user_))) {
+                        continue;
+                    }
+                }
+                best_sc = sc;
+                out.ok = true;
+                out.is_flank_probe = false;
+                out.zone_id = cz;
+                out.pos = proj_cc;
+                out.score = 81.0f + detail::clampf(sc * 2.5f, 0.0f, 5.0f);
+                continue;
+            }
+
+            if (en_front < Z && base_wd != kWalkUnreachable && base_wd >= 12u) {
+                const uint16_t wd_ef = graph_->walk_time_ds(en_front, cz);
+                const uint16_t wd_co = graph_->walk_time_ds(cz, oz);
+                if (wd_ef == kWalkUnreachable || wd_co == kWalkUnreachable) continue;
+                if (wd_co < 12u || wd_ef < 8u) continue;
+                if (static_cast<float>(wd_ef + wd_co) > 1.25f * static_cast<float>(base_wd)) continue;
+            } else {
+                const uint16_t wd_co = graph_->walk_time_ds(cz, oz);
+                if (wd_co == kWalkUnreachable || wd_co < 15u || wd_co > 95u) continue;
+            }
+
+            const float peer_pen = static_cast<float>(mate_z_occ[cz]) * 0.60f;
+            const uint32_t h = (static_cast<uint32_t>(bot_ent) * 2654435761u) ^ (static_cast<uint32_t>(cz) * 40503u);
+            const float sc = (0.60f + 0.80f * belief_->zone_centrality(cz) +
+                              0.45f * belief_->expected_enemies(ctx, cz) - peer_pen +
+                              static_cast<float>((h >> 24) & 31u) * 0.01f) /
+                             (1.0f + 0.008f * static_cast<float>(wd_me));
+            if (sc <= best_sc) continue;
+            Vec3f proj_cc = cc;
+            if (floor_project_ != nullptr && !floor_project_(cc, proj_cc, floor_project_user_)) {
+                if (!(czd->cover_count > 0u &&
+                      floor_project_(Vec3f{czd->cover_pos[0][0], czd->cover_pos[0][1], czd->cover_pos[0][2]},
+                                     proj_cc, floor_project_user_))) {
+                    continue;
+                }
+            }
+            best_sc = sc;
+            out.ok = true;
+            out.is_flank_probe = false;
+            out.zone_id = cz;
+            out.pos = proj_cc;
+            out.score = 78.0f + detail::clampf(sc * 2.8f, 0.0f, 6.0f);
+        }
+        return out;
+    }
+
+    int count_team_counter_flushers(int team, int8_t slot, int exclude_ent) const noexcept {
+        if (team == kTeamNone || slot < 0) return 0;
+        int cnt = 0;
+        for (int oe = 0; oe < static_cast<int>(kMaxBots); ++oe) {
+            if (oe == exclude_ent) continue;
+            const auto& o = bots_[static_cast<std::size_t>(oe)];
+            if (o.active && o.alive && o.team == team && o.counter_flush_slot == slot) ++cnt;
+        }
+        return cnt;
     }
 
     // Full-3D forward multi-door room eligibility for CQC ambushers (room-mode Camper, Rat, Coward,
@@ -9051,7 +10331,11 @@ private:
 
     static botbuddy::ModeKind parse_buddy_mode(const char* gt) noexcept {
         if (!gt || gt[0] == '\0') return botbuddy::MODE_TDM;
+#ifdef BOTNAV_GAME_T4
+        if (detail::str_ieq(gt, "war") || detail::str_ieq(gt, "tdm")) return botbuddy::MODE_TDM;
+#else
         if (detail::str_ieq(gt, "war"))    return botbuddy::MODE_TDM;
+#endif
         if (detail::str_ieq(gt, "conf"))   return botbuddy::MODE_KC;
         if (detail::str_ieq(gt, "dom"))    return botbuddy::MODE_DOM;
         if (detail::str_ieq(gt, "koth"))   return botbuddy::MODE_HQ;
@@ -9065,6 +10349,9 @@ private:
         if (detail::str_ieq(gt, "gun"))    return botbuddy::MODE_GUNGAME;
         if (detail::str_ieq(gt, "oic"))    return botbuddy::MODE_OIC;
         if (detail::str_ieq(gt, "infect")) return botbuddy::MODE_INFECT;
+#ifdef BOTNAV_GAME_T4
+        if (detail::str_ieq(gt, "twar"))   return botbuddy::MODE_TWAR;
+#endif
         return botbuddy::MODE_TDM;
     }
 
@@ -9189,7 +10476,7 @@ private:
         if (b.active && b.alive && graph_ != nullptr) {
             for (uint32_t j = 0u; j < obj_count_; ++j) {
                 const auto& ob = objectives_[j];
-                if (ob.kind == OBJ_NONE) continue;
+                if (ob.kind == OBJ_NONE || ob.kind == OBJ_FRONTLINE_ANCHOR) continue;
                 bool active_obj = false;
                 if (ob.kind == OBJ_CAPTURE_ZONE) {
                     active_obj = (ob.owner_team != b.team || ob.owner_team == kTeamNone);
@@ -9612,6 +10899,10 @@ private:
     bool                keep_mine_spot_ = false;
     bool                breach_wait_ = false;
     bool                hunt_spread_ = false;
+    int                 route_spread_pct_ = 50;
+#ifdef BOTNAV_GAME_T4
+    int                 play_obj_mode_ = 0;  // 0=Normal, 1=High, 2=Slayer
+#endif
     std::array<uint8_t, 256> dead_end_zone_mask_{};
     float               map_median_z_ = 0.0f;
     uint16_t            map_max_wd_ = 0u;
@@ -9639,6 +10930,33 @@ private:
     bool                play_nade_ = true;
     bool                ambush_prone_ = false;  // bots_ambush_prone (0 by default -> NEVER emits stance_pref=2)
     bool                foresight_on_ = false;  // Stage B: bots_foresight (0 by default -> 100% bit-identical OFF)
+    struct OverwatchThreat {
+        bool     active = false;
+        uint8_t  admitted_shooter_z = kNoZone;
+        uint8_t  pinned_red_z = kNoZone;
+        int32_t  shooter_ent = -1;
+        int32_t  expire_ms = 0;
+        int32_t  last_kill_ms = -100000;
+        uint8_t  kills_from_z = 0u;
+    };
+    static constexpr uint32_t kOverwatchThreatSlots = 6u;
+    std::array<std::array<uint8_t, kMaxObjectives>, 2> committed_cappers_{};
+    std::array<std::array<bool, kMaxObjectives>, 2>    human_on_obj_{};
+    std::array<uint8_t, 2> en_front_zone_{kNoZone, kNoZone};
+    std::array<Vec3f, 2>   frontline_dir_xy_{};
+    std::array<bool, 2>    frontline_dir_valid_{false, false};
+    std::array<std::array<OverwatchThreat, kOverwatchThreatSlots>, 2> overwatch_threats_{};
+    // Per-team cached Green->Red visibility sums (rebuilt on demand when (oz, en_front, now_ms) changes)
+    struct GreenVisCache {
+        uint8_t oz = kNoZone;
+        uint8_t en_front = kNoZone;
+        int32_t built_ms = -100000;
+        std::array<float, 256> sum_vis{};
+        std::array<uint8_t, 256> top_red{};
+    };
+    mutable std::array<GreenVisCache, 2> green_vis_cache_{};
+    mutable bool           battlefront_objs_dirty_ = true;
+    int                 battlefront_v1_mask_ = 0;  // Proposal D+: bots_battlefront_v1 (0=OFF default for .bnir replay!)
     FloorProjectFn      floor_project_ = nullptr;
     void*               floor_project_user_ = nullptr;
     botmode::ModeId     mode_id_ = botmode::MODE_UNKNOWN;
@@ -9682,22 +11000,32 @@ BrainDecisionOut BrainEngine::decide_bot(int bot_ent, const BotBrainIn& in) noex
     }
     auto& b = bots_[static_cast<std::size_t>(bot_ent)];
     const bool was_sky_goal = b.sky_goal_active;
+    const bool was_via_goal = b.via_owned_last_tick;
     if (was_sky_goal && in.corridor_bad_path) {
         if (b.sky_goal_zone < graph_->zone_count()) record_bad_zone(b, b.sky_goal_zone, in.now_ms);
         b.sky_view.valid = false;
     }
+    if (was_via_goal && in.corridor_bad_path) {
+        // Leg-1 BadPath: latch via_passed immediately WITHOUT blacklisting final_target_zone!
+        b.via_passed = true;
+        b.via_zone = kNoZone;
+        b.via_owned_last_tick = false;
+    }
     if (fire_line_ == nullptr) {
         BotBrainIn own = in;
-        if (was_sky_goal) {
+        if (was_sky_goal || was_via_goal) {
             own.corridor_arrived = false;
             own.corridor_bad_path = false;
         }
-        return finish(decide_normal(bot_ent, own));
+        BrainDecisionOut out = decide_normal(bot_ent, own);
+        apply_via_gate_post(bot_ent, b, in, was_via_goal, out);
+        return finish(out);
     }
     const bool was_on = b.fire.active();
     if (!in.alive || in.remote_or_dead) {
         b.fire.stop(in.alive ? botfire::End::kUrgent : botfire::End::kDead, in.now_ms, fire_uses_);
         b.fire.clear();
+        clear_via_gate(b);
         return finish(decide_normal(bot_ent, in));
     }
 
@@ -9720,7 +11048,7 @@ BrainDecisionOut BrainEngine::decide_bot(int bot_ent, const BotBrainIn& in) noex
 
     BotBrainIn own = in;
 #ifndef BRAIN_MUTANT_SPOT_COUNTS_AS_THE_GOAL
-    if (was_on || was_sky_goal) {
+    if (was_on || was_sky_goal || was_via_goal) {
         own.corridor_arrived = false;
         own.corridor_bad_path = false;
     }
@@ -9740,7 +11068,12 @@ BrainDecisionOut BrainEngine::decide_bot(int bot_ent, const BotBrainIn& in) noex
             out.goal_seq = b.goal_seq;
         }
     }
-    if (!b.fire.active() || !out.valid) return finish(out);
+    if (!b.fire.active() || !out.valid) {
+        apply_via_gate_post(bot_ent, b, in, was_via_goal, out);
+        return finish(out);
+    }
+    b.via_owned_last_tick = false;
+    out.in_via_transit = false;
 
     const botfire::V3& s = b.fire.spot();
     out.goal_active = 1u;
@@ -9787,6 +11120,16 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         b.sky_route_threat = botskyshadow::RouteThreat{};
         b.sky_held_hold_idx = 0xFFFFFFFFu;
         b.sky_held_hold_zone = kNoZone;
+        b.wave_stage_until_ms = 0;
+        b.wave_stage_done_until_ms = 0;
+        b.wave_stage_obj_slot = -1;
+        b.perch_zone = kNoZone;
+        b.perch_dwell_since_ms = -1;
+        b.counter_flush_slot = -1;
+        b.counter_flush_seen_slot = -1;
+        b.counter_flush_seen_expire_ms = 0;
+        b.personal_space_yielded = false;
+        b.ear_inv_cleared_cue_ms = -1;
 #ifndef BRAIN_MUTANT_A_DEATH_KEEPS_THE_MINE_SPOT
         if (!in.alive) b.mine_spot = {};
 #endif
@@ -9952,6 +11295,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     (void)newly_arrived;
     const bool urgent_rethink =
         !b.last_decision.valid ||
+        b.route_spread_dirty ||
         in.corridor_arrived ||
         allow_bad_path_rethink ||
         allow_mate_rethink ||
@@ -9964,6 +11308,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         (!b.last_decision.valid || b.last_decision.intent != INTENT_BUDDY_TRADE);
     const bool urgent_rethink =
         !b.last_decision.valid ||
+        b.route_spread_dirty ||
         newly_arrived ||
         allow_bad_path_rethink ||
         allow_mate_rethink ||
@@ -10149,7 +11494,11 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 if (mode_id_ == botmode::MODE_DOM && dom_idx < 3) {
                     if (ob.owner_team == in.team && in.team != kTeamNone) dom_mask |= static_cast<uint8_t>(1u << dom_idx);
                     ++dom_idx;
-                } else if (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND) {
+                } else if (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND
+#ifdef BOTNAV_GAME_T4
+                           || mode_id_ == botmode::MODE_TWAR
+#endif
+                          ) {
                     snap.active_hill_zone = ob.zone_id;
                 }
             } else if (ob.kind == OBJ_ESCORT_CARRIER && ob.carrier_ent == bot_ent) {
@@ -10317,6 +11666,9 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         bool            is_opp_window = false;          // brief 4.5 s opportunistic window peek
         bool            is_mine_walk = false;           // walking to doorway mine placement point
         bool            ear_snap_look = false;          // snapped look_pt onto adjacent heard footsteps
+        bool            in_wave_stage = false;          // Proposal D+ WS2.2: 2.5 s contested wave-sync cover hold
+        bool            is_approach_perch = false;      // Proposal D+ WS3.1: Green->Red approach-denial perch
+        int8_t          counter_flush_slot = -1;        // Proposal D+ WS3.2: active OverwatchThreat slot being flushed
     };
 
     std::array<Cand, kMaxCandidates> cands{};
@@ -10689,7 +12041,11 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     std::array<int32_t, 2> site_obj_slots{-1, -1};
     uint8_t hq_dist_rank = team_rank;
     bool hq_just_unlocked = false;
-    if (mode_id_ == botmode::MODE_KOTH) {
+    if (mode_id_ == botmode::MODE_KOTH
+#ifdef BOTNAV_GAME_T4
+        || mode_id_ == botmode::MODE_TWAR
+#endif
+       ) {
         for (uint32_t j = 0; j < obj_count_; ++j) {
             const auto& ob = objectives_[j];
             if (ob.kind != OBJ_CAPTURE_ZONE) continue;
@@ -10769,15 +12125,24 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             min.is_attacker = saw_atk && !saw_def;
             ms_out = botmode::eval_multisite_split(min);
             b.last_multisite = ms_out;
-        } else if (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND) {
+        } else if (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND
+#ifdef BOTNAV_GAME_T4
+                   || mode_id_ == botmode::MODE_TWAR
+#endif
+                  ) {
             botmode::HillInput hin{};
             hin.enabled = true;
             hin.mode = mode_id_;
             hin.alive_teammates = team_alive_count(bot_ent, in.team, in.alive);
-            hin.team_rank = (mode_id_ == botmode::MODE_KOTH) ? hq_dist_rank : team_rank;
+            hin.team_rank = (mode_id_ == botmode::MODE_KOTH
+#ifdef BOTNAV_GAME_T4
+                             || mode_id_ == botmode::MODE_TWAR
+#endif
+                            ) ? hq_dist_rank : team_rank;
             hin.archetype_id = static_cast<uint8_t>(b.prof.archetype);
             hin.skill = msk;
             hin.human = human_ctx;
+            hin.battlefront_v1 = battlefront_core_on();
             for (uint32_t j = 0; j < obj_count_; ++j) {
                 const auto& ob = objectives_[j];
                 if (ob.kind != OBJ_CAPTURE_ZONE) continue;
@@ -10847,7 +12212,23 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         }
         if (best_ie < 0.35f) infect_hotspot_z = kNoZone;
     }
+#ifdef BOTNAV_GAME_T4
+    auto push_obj_cand = [&](const Cand& oc, bool = false) noexcept {
+        if (play_obj_mode_ == 0 || oc.hard_floor) {
+            push_cand(oc);
+            return;
+        }
+        Cand adj = oc;
+        if (play_obj_mode_ == 1) {
+            adj.score = adj.score * 1.18f + 4.0f;
+        } else if (play_obj_mode_ == 2) {
+            adj.score *= 0.62f;
+        }
+        push_cand(adj);
+    };
+#else
     auto push_obj_cand = [&](const Cand& oc, bool = false) noexcept { push_cand(oc); };
+#endif
     const bool dom_critical_retreat = !is_dry_infected && (in.health <= 40 && b.pressure >= 65.0f);
     const bool dom_heavy_air_outdoors = ((sky_shadow_ ? personal_air_threat : air_threat) >= 2u) && (sky_pen > 0.0f);
     bool dom_home_cap_duty = false;
@@ -10869,9 +12250,28 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         }
     }
 
+    if ((battlefront_core_on() || battlefront_flush_on()) && battlefront_objs_dirty_) {
+        tick_battlefront_state(in.now_ms);
+    }
+    const bool bf_obj_on = battlefront_core_on() && is_respawn_objective_mode() && !is_non_respawn_protected(b, in);
+    const float bf_bot_iq = botmode::curve3(skill_sheet_ ? bsp.game_sense : 60.0f, 0.15f, 0.60f, 0.95f);
+    const bool bf_rookie_slip = (bf_bot_iq < 0.25f) &&
+                                (((static_cast<uint32_t>(bot_ent) * 37u + b.spawn_count * 17u) % 100u) < 35u);
+    int bf_dom_owned_count = 0;
+    uint8_t bf_dom_third_flag_z = kNoZone;
+    if (mode_id_ == botmode::MODE_DOM) {
+        for (uint32_t j = 0u; j < obj_count_; ++j) {
+            const auto& dob = objectives_[j];
+            if (dob.kind != OBJ_CAPTURE_ZONE) continue;
+            if (dob.owner_team == in.team && in.team != kTeamNone) ++bf_dom_owned_count;
+            else if (dob.zone_id < Z) bf_dom_third_flag_z = dob.zone_id;
+        }
+    }
+    bool bf_reserved_any_cap = false;
+
     for (uint32_t j = 0; j < obj_count_; ++j) {
         const auto& ob = objectives_[j];
-        if (ob.kind == OBJ_NONE || ob.kind == OBJ_SURVIVE_HUNT) continue;
+        if (ob.kind == OBJ_NONE || ob.kind == OBJ_SURVIVE_HUNT || ob.kind == OBJ_FRONTLINE_ANCHOR) continue;
         const uint8_t oz = (ob.zone_id < Z) ? ob.zone_id : mz;
         const uint16_t wd = graph_->walk_time_ds(mz, oz);
         if (wd == kWalkUnreachable) continue;
@@ -10892,13 +12292,22 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #ifdef BRAIN_MUTANT_REV22_HQ_PREUNLOCK_FREEZES_CRATE
             const bool hq_pre_unlock = false;
 #else
-            const bool hq_pre_unlock = (mode_id_ == botmode::MODE_KOTH && ob.owner_team == kTeamNone && ob.urgency < 0.75f);
+            const bool hq_pre_unlock = ((mode_id_ == botmode::MODE_KOTH
+#ifdef BOTNAV_GAME_T4
+                                         || mode_id_ == botmode::MODE_TWAR
+#endif
+                                        ) && ob.owner_team == kTeamNone && !contested && ob.urgency < 0.75f);
 #endif
             const bool koth_capper_buddy_exempt =
 #ifdef BRAIN_MUTANT_REV22_HQ_BUDDY_SKIPS_CAPPER
                 false;
 #else
-                (mode_id_ == botmode::MODE_KOTH && !hq_pre_unlock && !ours && hq_dist_rank < 3u);
+                ((mode_id_ == botmode::MODE_KOTH && !hq_pre_unlock && !ours && hq_dist_rank < 3u)
+#ifdef BOTNAV_GAME_T4
+                 || (mode_id_ == botmode::MODE_TWAR && !hq_pre_unlock && !ours &&
+                     hq_dist_rank < ((ob.max_atk > 3u) ? ob.max_atk : static_cast<uint8_t>(3u)))
+#endif
+                );
 #endif
             int dom_fi = -1;
             if (mode_strategy_ && mode_id_ == botmode::MODE_DOM && dom_out.action != botmode::DOM_NONE) {
@@ -10974,8 +12383,17 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 }
             }
 
-            // (Catch 3.1): Pre-unlock HQ countdown staging (urgency < 0.75 while locked).
-            // Stage in spread perimeter cover/windows around incoming HQ (~76 score) instead of freezing on dead crate!
+            // (Catch 3.1): Pre-unlock HQ / locked WaW War countdown staging.
+            // When bf_obj_on is active, skip legacy INTENT_OBJECTIVE perimeter so Ring-2 pick_approach_denial_perch
+            // (HIGHGROUND / HOLDOUT_PRIMARY) & Ring-3 cutoffs stage teammates cleanly!
+#ifdef BOTNAV_GAME_T4
+            const bool twar_locked_stage = (mode_id_ == botmode::MODE_TWAR && !contested && ob.expire_ms > 2800);
+#else
+            const bool twar_locked_stage = false;
+#endif
+            if (bf_obj_on && (hq_pre_unlock || twar_locked_stage)) {
+                continue;
+            }
             if (hq_pre_unlock) {
                 uint8_t gz = oz;
                 Vec3f gpt = ob.pos;
@@ -11048,6 +12466,43 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             }
 
             if (!ours || contested) {
+                // Proposal D+ WS2.1 & WS2.2: Mode-accurate en-route + on-flag capper reservation (human = Slot #1)
+                // and contested-only, human-first 2.5 s cover wave-sync!
+                int bf_cap_limit = 99;
+                int bf_cap_rank = 0;
+                bool bf_human_leads = false;
+                bool bf_human_slot1 = false;
+                bool bf_has_trailing = false;
+                int bf_phys_on = 0;
+                bool bf_reserved_near = false;
+                bool bf_is_reserved_capper = true;
+                if (bf_obj_on) {
+                    bf_cap_limit = mode_eff_cap_limit(ob, static_cast<int>(team_size), is_dom_home_capper,
+                                                      bf_dom_owned_count, contested, hq_pre_unlock);
+                    bf_cap_rank = compute_bot_cap_rank(bot_ent, in, j, ob, oz, wd, bf_cap_limit,
+                                                       bf_human_leads, bf_human_slot1, bf_has_trailing,
+                                                       bf_phys_on, bf_reserved_near);
+                    const int eff_limit_for_bot = (bf_bot_iq < 0.25f) ? (bf_cap_limit + 1) : bf_cap_limit;
+                    // Cap-rank hysteresis for an already-committed active capper inside
+                    // commit_until_ms so rank-edge oscillation never shatters the 4.5 s lock into OBJ<->PERCH ping-pong.
+                    const bool already_committed_capper =
+                        b.last_decision.valid &&
+                        b.last_decision.intent == INTENT_OBJECTIVE &&
+                        b.committed_obj_slot == static_cast<int16_t>(j) &&
+                        in.now_ms < b.commit_until_ms &&
+                        !in.corridor_bad_path;
+                    const int team_cappers_on_slot =
+                        (tctx >= 0 && j < kMaxObjectives)
+                            ? static_cast<int>(committed_cappers_[static_cast<std::size_t>(tctx)][j])
+                            : 0;
+                    const bool keep_committed_capper =
+                        already_committed_capper && (bf_cap_limit > 0) &&
+                        (team_cappers_on_slot <= bf_cap_limit + 1);
+                    bf_is_reserved_capper =
+                        (bf_cap_limit > 0) &&
+                        (bf_cap_rank < eff_limit_for_bot || bf_rookie_slip || keep_committed_capper);
+                    if (bf_is_reserved_capper) bf_reserved_any_cap = true;
+                }
                 // Active take / contest: boosted strongly by TeamHunger (anti-snowball)
                 float obj_dist = dist_fac;
 #ifndef BRAIN_MUTANT_DOM_NO_DIST_FLOOR
@@ -11060,26 +12515,61 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 float base = (contested ? 78.0f : 68.0f) * (0.65f + 0.35f * ob.urgency) * obj_dist;
                 const float team_drive = detail::clampf(1.0f + 0.45f * d_plan + 0.20f * d_fight - 0.15f * d_death, 0.55f, 1.85f);
                 base *= team_drive;
-                const int eff_team_on = is_dom_home_capper
+                const int eff_team_on = (is_dom_home_capper
+#ifdef BOTNAV_GAME_T4
+                                         || mode_id_ == botmode::MODE_TWAR
+#endif
+                                        )
                     ? count_dom_capture_circle(bot_ent, in.team, ob)
                     : team_on;
-                if (eff_team_on >= static_cast<int>(ob.max_atk)) base *= 0.55f;
+                if (eff_team_on >= static_cast<int>(ob.max_atk)) {
+                    float spread = 0.55f;
+                    if constexpr (kMaxBots > 18) {
+                        const int overflow = eff_team_on - static_cast<int>(ob.max_atk);
+                        // Spec 3 Pillar F: progressive decay for large-lobby overflow (6..32 bots on
+                        // single-flag WAR/HQ) so excess teammates spread onto flank/cutoff BTZ zones.
+                        if (overflow > 1) {
+                            spread = 0.55f / (1.0f + 0.35f * static_cast<float>(overflow - 1));
+                        }
+                    }
+                    base *= spread;
+                }
                 const float raw_base = base;
                 bool boyc = false;
                 base += zone_modifiers(oz, !contested, boyc, true);
                 if (boyc) note_boycott(oz, raw_base);
                 // Mode Strategies: Dynamic Nearest-2-Cap Domination & HQ Flood / Drop Zone Outer Slayer
                 if (mode_strategy_ && mode_id_ == botmode::MODE_DOM && dom_out.action != botmode::DOM_NONE) {
-                    apply_dom_capture_score(bot_ent, in.team, ob, dom_fi, dom_out, ours, contested, boyc,
-                                            is_dom_home_capper, tr.is_holdout, dom_critical_retreat,
-                                            dom_heavy_air_outdoors, eff_team_on,
-                                            base, c.radius, dom_home_cap_duty, dom_neutral_target_duty);
-                } else if (mode_strategy_ && (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND)) {
+                    if (!bf_obj_on || bf_is_reserved_capper) {
+                        apply_dom_capture_score(bot_ent, in.team, ob, dom_fi, dom_out, ours, contested, boyc,
+                                                is_dom_home_capper, tr.is_holdout, dom_critical_retreat,
+                                                dom_heavy_air_outdoors, eff_team_on,
+                                                base, c.radius, dom_home_cap_duty, dom_neutral_target_duty);
+                    } else {
+                        // Non-capper in Battlefront Domination: yield flagpole to Ring-2/Ring-3 roles!
+                        base *= 0.45f;
+                    }
+                } else if (mode_strategy_ && (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND
+#ifdef BOTNAV_GAME_T4
+                                              || mode_id_ == botmode::MODE_TWAR
+#endif
+                                             )) {
+#ifdef BOTNAV_GAME_T4
+                    const bool is_koth_or_twar = (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_TWAR);
+                    const bool twar_blitz_team = (mode_id_ == botmode::MODE_TWAR && is_team_twar_blitzkrieg(in.team, ob));
+                    const bool twar_blitz_capper = bf_obj_on
+                        ? (twar_blitz_team && !hq_pre_unlock && bf_is_reserved_capper)
+                        : (mode_id_ == botmode::MODE_TWAR && !hq_pre_unlock && ob.urgency >= 0.95f &&
+                           hq_dist_rank < ((ob.max_atk > 3u) ? ob.max_atk : static_cast<uint8_t>(3u)));
+#else
+                    const bool is_koth_or_twar = (mode_id_ == botmode::MODE_KOTH);
+                    const bool twar_blitz_capper = false;
+#endif
 #ifdef BRAIN_MUTANT_T3_KOTH_ORBITS_EMPTY_HQ
                     const bool koth_empty_step_in = false;
 #elif defined(BRAIN_MUTANT_REV22_HQ_STEPIN_ZONE_ONLY)
                     int team_phys_on = 0;
-                    if (mode_id_ == botmode::MODE_KOTH && !hq_pre_unlock && !ours && wd <= 60u && in.team != kTeamNone) {
+                    if (is_koth_or_twar && !hq_pre_unlock && !ours && wd <= 60u && in.team != kTeamNone) {
                         for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
                             if (ai == bot_ent) continue;
                             const auto& ao = bots_[static_cast<std::size_t>(ai)];
@@ -11089,14 +12579,32 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                         }
                     }
                     const bool koth_empty_step_in =
-                        (mode_id_ == botmode::MODE_KOTH && !hq_pre_unlock && !ours && team_phys_on == 0 && wd <= 60u);
+                        (is_koth_or_twar && !hq_pre_unlock && !ours && team_phys_on == 0 && wd <= 60u);
 #else
                     int team_phys_on = 0;
                     int nearer_slayers = 0;
-                    if (mode_id_ == botmode::MODE_KOTH && !hq_pre_unlock && !ours && wd <= 60u && in.team != kTeamNone) {
+                    if (is_koth_or_twar && !hq_pre_unlock && !ours && wd <= 60u && in.team != kTeamNone) {
                         const float cap_r = std::max(ob.radius, 96.0f);
                         const float cap_r2 = cap_r * cap_r;
                         const float my_ob_d2 = detail::dist2d_sq(in.origin, ob.pos);
+                        // Spec 3 Pillar F: O(N) precomputation of top-3 closest team walk times (replaces O(N^3) inner loop).
+                        struct RankKey { uint16_t wd; int id; };
+                        RankKey top3[3] = {{kWalkUnreachable, 0x7fffffff}, {kWalkUnreachable, 0x7fffffff}, {kWalkUnreachable, 0x7fffffff}};
+                        if (hill_out.action == botmode::HILL_OUTER_SLAYER) {
+                            for (int bi = 0; bi < static_cast<int>(kMaxBots); ++bi) {
+                                const auto& bo = bots_[static_cast<std::size_t>(bi)];
+                                if (!bo.active || !bo.alive || bo.team != in.team) continue;
+                                const uint16_t bwd = (bo.my_zone < Z) ? graph_->walk_time_ds(bo.my_zone, oz) : kWalkUnreachable;
+                                const RankKey rk{bwd, bi};
+                                for (int s = 0; s < 3; ++s) {
+                                    if (rk.wd < top3[s].wd || (rk.wd == top3[s].wd && rk.id < top3[s].id)) {
+                                        for (int t = 2; t > s; --t) top3[t] = top3[t - 1];
+                                        top3[s] = rk;
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                         for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
                             if (ai == bot_ent) continue;
                             const auto& ao = bots_[static_cast<std::size_t>(ai)];
@@ -11109,40 +12617,44 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                                 const uint16_t awd = graph_->walk_time_ds(ao.my_zone, oz);
                                 if (awd <= 60u &&
                                     (ad2 < my_ob_d2 - 1.0f || (std::fabs(ad2 - my_ob_d2) <= 1.0f && ai < bot_ent))) {
-                                    uint8_t adr = 0u;
-                                    for (int bi = 0; bi < static_cast<int>(kMaxBots); ++bi) {
-                                        if (bi == ai) continue;
-                                        const auto& bo = bots_[static_cast<std::size_t>(bi)];
-                                        if (!bo.active || !bo.alive || bo.team != in.team) continue;
-                                        const uint16_t bwd = (bo.my_zone < Z)
-                                            ? graph_->walk_time_ds(bo.my_zone, oz) : kWalkUnreachable;
-                                        if (bwd < awd || (bwd == awd && bi < ai)) ++adr;
+                                    // adr >= 3 iff (awd, ai) is strictly after top3[2]
+                                    const bool in_top3 = (ai == top3[0].id || ai == top3[1].id || ai == top3[2].id);
+                                    if (!in_top3 && (awd > top3[2].wd || (awd == top3[2].wd && ai > top3[2].id))) {
+                                        ++nearer_slayers;
                                     }
-                                    if (adr >= 3u) ++nearer_slayers;
                                 }
                             }
                         }
                     }
                     const bool koth_empty_step_in =
-                        (mode_id_ == botmode::MODE_KOTH && !hq_pre_unlock && !ours &&
-                         team_phys_on == 0 && wd <= 60u && nearer_slayers < 2);
+                        (is_koth_or_twar && !hq_pre_unlock && !ours &&
+                         team_phys_on == 0 && wd <= 60u && nearer_slayers < 2 &&
+                         (!bf_obj_on || !bf_reserved_near));
 #endif
-                    if (hill_out.action == botmode::HILL_FLOOD_BREACH) {
-                        if (mode_id_ == botmode::MODE_KOTH) {
+                    if (bf_obj_on && !bf_is_reserved_capper && !koth_empty_step_in) {
+                        // Battlefront WS2.1: non-cappers skip unconditional flagpole rush floors & let Ring-2/3 win!
+                        base *= 0.45f;
+                    } else if (hill_out.action == botmode::HILL_FLOOD_BREACH) {
+                        if (is_koth_or_twar) {
                             if (base < 68.0f) base = 68.0f;
                             base += 24.0f;
                             c.radius = 56.0f;
                         } else {
                             base += 18.0f;
                         }
-                    } else if (hill_out.action == botmode::HILL_ANCHOR_INSIDE &&
-                               (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND)) {
+                    } else if ((hill_out.action == botmode::HILL_ANCHOR_INSIDE || twar_blitz_capper) &&
+                               (is_koth_or_twar || mode_id_ == botmode::MODE_GRND)) {
 #ifndef BRAIN_MUTANT_T3_KOTH_NO_ANCHOR_CAP_BOOST
-                        // Live HQ cappers decisively beat footsteps/Bloodlust/blind hunt (92 priority) & step inside 56 u!
-                        if (mode_id_ == botmode::MODE_KOTH) {
+                        // Live HQ / War cappers decisively beat footsteps/Bloodlust/blind hunt (92 priority) & step inside 56 u!
+                        if (is_koth_or_twar) {
+                            if (base < 68.0f) base = 68.0f;
+                            base += twar_blitz_capper ? 28.0f : 24.0f;
+                            c.radius = 56.0f;
+                        } else if (bf_obj_on && bf_is_reserved_capper) {
+                            // Give far-spawning Drop Zone (MODE_GRND) reserved scorers the same
+                            // >= 92 floor as KOTH/TWAR so they decisively beat 78-88 approach-denial perches!
                             if (base < 68.0f) base = 68.0f;
                             base += 24.0f;
-                            c.radius = 56.0f;
                         } else {
                             base += 22.0f;
                         }
@@ -11156,50 +12668,103 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                     } else if (hill_out.action == botmode::HILL_OUTER_SLAYER && mode_id_ == botmode::MODE_GRND) {
 #else
                     } else if (hill_out.action == botmode::HILL_OUTER_SLAYER &&
-                               (mode_id_ == botmode::MODE_KOTH || mode_id_ == botmode::MODE_GRND)) {
+                               (is_koth_or_twar || mode_id_ == botmode::MODE_GRND)) {
 #endif
-                        uint8_t gz = oz;
-                        Vec3f gpt = ob.pos;
-                        const bool is_hq = (mode_id_ == botmode::MODE_KOTH);
-                        const bool prefer_hg = is_hq && is_overwatch_archetype(b.prof.archetype);
-                        bool v_ok = false, v_crouch = false;
-                        uint32_t v_idx = 0u;
-                        int32_t v_cap = 0;
-                        if (pick_spread_perimeter_zone(oz, in.team, bot_ent, mz, bot_ent, is_hq, gz, gpt,
-                                                       prefer_hg, ob.pos.z, is_hq, in.now_ms,
-                                                       is_hq ? &v_ok : nullptr,
-                                                       is_hq ? &v_idx : nullptr,
-                                                       is_hq ? &v_cap : nullptr,
-                                                       is_hq ? &v_crouch : nullptr,
-                                                       in.gun_window_range, in.tact_offangle_0_100, in.health, is_hq)) {
-                            c.zone_id = gz;
-                            c.pos = gpt;
-                            c.radius = (is_hq && v_ok) ? kVantageGoalRadiusU : 64.0f;
-                            if (is_hq) {
-                                // Single-HQ cross-map distance shouldn't drop HQ perimeter duty below blind zero-enemy roaming.
-                                if (base < 54.0f) base = 54.0f;
-                                base += 18.0f;
-                                c.has_guard = true;
-                                c.guard_pt = ob.pos;
-                                c.guarded_obj_zone = oz;
-                                if (v_ok) {
-                                    base += 8.0f;  // match HOLDOUT vantage bonus so Snipers/Marksmen take HQ windows!
-                                    c.vantage_assigned = true;
-                                    c.vantage_post_idx = v_idx;
-                                    c.vantage_hold_cap_ms = v_cap;
-                                    c.stance = v_crouch ? 1 : 0;
-                                    c.has_look = true;
-                                    c.look_pt = Vec3f{ob.pos.x, ob.pos.y, ob.pos.z + 40.0f};
+                        if (bf_obj_on) {
+                            // Handled by Green->Red pick_approach_denial_perch & eval_frontline_cutoff_or_flank!
+                            base *= 0.45f;
+                        } else {
+                            uint8_t gz = oz;
+                            Vec3f gpt = ob.pos;
+                            const bool is_hq = is_koth_or_twar;
+                            const bool prefer_hg = is_hq && is_overwatch_archetype(b.prof.archetype);
+                            bool v_ok = false, v_crouch = false;
+                            uint32_t v_idx = 0u;
+                            int32_t v_cap = 0;
+                            if (pick_spread_perimeter_zone(oz, in.team, bot_ent, mz, bot_ent, is_hq, gz, gpt,
+                                                           prefer_hg, ob.pos.z, is_hq, in.now_ms,
+                                                           is_hq ? &v_ok : nullptr,
+                                                           is_hq ? &v_idx : nullptr,
+                                                           is_hq ? &v_cap : nullptr,
+                                                           is_hq ? &v_crouch : nullptr,
+                                                           in.gun_window_range, in.tact_offangle_0_100, in.health, is_hq)) {
+                                c.zone_id = gz;
+                                c.pos = gpt;
+                                c.radius = (is_hq && v_ok) ? kVantageGoalRadiusU : 64.0f;
+                                if (is_hq) {
+                                    // Single-HQ cross-map distance shouldn't drop HQ perimeter duty below blind zero-enemy roaming.
+                                    if (base < 54.0f) base = 54.0f;
+                                    base += 18.0f;
+                                    c.has_guard = true;
+                                    c.guard_pt = ob.pos;
+                                    c.guarded_obj_zone = oz;
+                                    if (v_ok) {
+                                        base += 8.0f;  // match HOLDOUT vantage bonus so Snipers/Marksmen take HQ windows!
+                                        c.vantage_assigned = true;
+                                        c.vantage_post_idx = v_idx;
+                                        c.vantage_hold_cap_ms = v_cap;
+                                        c.stance = v_crouch ? 1 : 0;
+                                        c.has_look = true;
+                                        c.look_pt = Vec3f{ob.pos.x, ob.pos.y, ob.pos.z + 40.0f};
+                                    }
                                 }
                             }
                         }
                     }
+                } else if (bf_obj_on && !bf_is_reserved_capper) {
+                    base *= 0.45f;
                 }
                 c.score = base;
                 c.is_active = true;
                 c.urgent_interrupt = mode_wakeup_urgent || hq_just_unlocked;
                 c.hold_on_arrival = true;  // hold DOM flag through arrival until captured!
                 c.pace = (tm.confidence < -0.25f || b.confidence < b.base_conf - 15.0f) ? 2 : 1;
+
+                // WS2.2: Contested-Only, Human-First 2.5 s Cover Wave-Sync (War / Dom / HQ)!
+                if (bf_obj_on && bf_is_reserved_capper && mode_id_ != botmode::MODE_GRND &&
+                    !is_team_twar_blitzkrieg(in.team, ob)) {
+                    const bool obj_hot_or_contested =
+                        contested ||
+                        (ctx >= 0 && (belief_->expected_enemies(ctx, oz) >= 0.30f ||
+                                      belief_->killbox_at(ctx, oz) >= 0.70f));
+                    const float d2_ob = detail::dist2d_sq(in.origin, ob.pos);
+                    const bool in_stage_band = (d2_ob >= 180.0f * 180.0f && d2_ob <= 380.0f * 380.0f);
+                    if (bf_human_leads || bf_phys_on > 0 || !obj_hot_or_contested || in.has_target) {
+                        if (b.wave_stage_until_ms > in.now_ms && b.wave_stage_obj_slot == static_cast<int16_t>(j)) {
+                            b.wave_stage_until_ms = 0;
+                            b.wave_stage_done_until_ms = in.now_ms + 6000;
+                        }
+                    } else if (bf_cap_rank == 0 && bf_has_trailing && in_stage_band &&
+                               in.now_ms >= b.wave_stage_done_until_ms) {
+                        if (b.wave_stage_obj_slot != static_cast<int16_t>(j) || b.wave_stage_until_ms <= 0) {
+                            b.wave_stage_obj_slot = static_cast<int16_t>(j);
+                            b.wave_stage_until_ms = in.now_ms + 2500;
+                        }
+                        if (in.now_ms < b.wave_stage_until_ms) {
+                            Vec3f stage_pt = in.origin;
+                            const auto* mzd = graph_->zone(mz);
+                            if (mzd && mzd->cover_count > 0u) {
+                                const Vec3f cp{mzd->cover_pos[0][0], mzd->cover_pos[0][1], mzd->cover_pos[0][2]};
+                                const float cd2 = detail::dist2d_sq(cp, ob.pos);
+                                if (cd2 >= 180.0f * 180.0f && cd2 <= 420.0f * 420.0f) {
+                                    stage_pt = cp;
+                                }
+                            }
+                            c.zone_id = mz;
+                            c.pos = stage_pt;
+                            c.radius = 48.0f;
+                            c.stance = 1;
+                            c.pace = 2;
+                            c.in_wave_stage = true;
+                            c.hold_on_arrival = false;
+                            c.has_look = true;
+                            c.look_pt = Vec3f{ob.pos.x, ob.pos.y, ob.pos.z + 40.0f};
+                        } else {
+                            b.wave_stage_until_ms = 0;
+                            b.wave_stage_done_until_ms = in.now_ms + 6000;
+                        }
+                    }
+                }
                 // Pointman / Rusher stun-first tactical entry into contested or hot capture zone (§3.1)
                 if (c.act_kind == ACT_NONE && tr.prefers_tactical_entry && !in.has_target && wd <= 35u &&
                     (contested || (ctx >= 0 && belief_->expected_enemies(ctx, oz) >= 0.30f))) {
@@ -11220,7 +12785,10 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 float base = 52.0f * (0.6f + 0.4f * tr.camp_bias) * dist_fac;
                 base *= detail::clampf(1.0f - 0.45f * tm.hunger + 0.20f * (1.0f - h_norm), 0.40f, 1.55f);
                 if (team_on >= static_cast<int>(ob.min_def) + 1) base *= 0.50f;
-                if (mode_strategy_ && mode_id_ == botmode::MODE_DOM && dom_out.action == botmode::DOM_DEFEND_OWNED_TWO) {
+                if (bf_obj_on && mode_id_ == botmode::MODE_DOM && bf_dom_owned_count >= 2) {
+                    // Proposal D+ WS2.1: 0 flagpole campers when holding >= 2 flags (hold Green->Red perches & cutoffs!)
+                    base *= 0.35f;
+                } else if (mode_strategy_ && mode_id_ == botmode::MODE_DOM && dom_out.action == botmode::DOM_DEFEND_OWNED_TWO) {
                     int fi = -1;
                     for (int k = 0; k < dom_flag_count; ++k) {
                         if (dom_flag_slots[static_cast<std::size_t>(k)] == static_cast<int32_t>(j)) fi = k;
@@ -11852,6 +13420,19 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                             base_sc -= 8.0f;
                         }
                     }
+                    if (bf_obj_on && is_dd_mode) {
+                        const int dd_cap = mode_eff_cap_limit(ob, static_cast<int>(team_size), false, 0, false, false);
+                        bool hl = false, hs1 = false, htr = false, rnear = false;
+                        int p_on = 0;
+                        const int dd_rank = compute_bot_cap_rank(bot_ent, in, j, ob, oz, wd, dd_cap,
+                                                                 hl, hs1, htr, p_on, rnear);
+                        const int dd_lim = (bf_bot_iq < 0.25f) ? (dd_cap + 1) : dd_cap;
+                        if (dd_rank < dd_lim || bf_rookie_slip) {
+                            bf_reserved_any_cap = true;
+                        } else {
+                            base_sc *= 0.45f;
+                        }
+                    }
                     c.score = base_sc;
                     // Bug #5 (ALWAYS-ON): strip Demolition (dd) hard_floor / is_site_lock paralysis off general attackers!
 #ifdef BRAIN_MUTANT_WAVE0_DEMO_SITE_LOCK
@@ -11984,11 +13565,23 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             if (is_mode_pickup) {
                 const float obj_dist = 0.72f + 0.28f * dist_fac;
                 base = (deny ? 94.0f : 88.0f) * (0.7f + 0.3f * ob.urgency) * obj_dist;
-                if (is_ctf_mode && !deny) {
+                if ((is_ctf_mode || is_sab_mode) && !deny) {
                     if (b.prof.role_override == 1u || tr.camp_bias >= 0.55f) {
                         base -= 10.0f;  // natural defenders lean home unless home defense is already saturated
                     }
-                    if (ob.max_atk > 0u && in.team != kTeamNone) {
+                    if (bf_obj_on) {
+                        const int pull_cap = mode_eff_cap_limit(ob, static_cast<int>(team_size), false, 0, false, false);
+                        bool hl = false, hs1 = false, htr = false, rnear = false;
+                        int p_on = 0;
+                        const int pull_rank = compute_bot_cap_rank(bot_ent, in, j, ob, oz, wd, pull_cap,
+                                                                   hl, hs1, htr, p_on, rnear);
+                        const int pull_lim = (bf_bot_iq < 0.25f) ? (pull_cap + 1) : pull_cap;
+                        if (pull_rank < pull_lim || bf_rookie_slip) {
+                            bf_reserved_any_cap = true;
+                        } else {
+                            base *= 0.45f;  // Proposal D+ WS2.1: cap Sab/CTF pullers to 2 (1 carrier + 1 close escort)
+                        }
+                    } else if (ob.max_atk > 0u && in.team != kTeamNone) {
                         int ctf_atk_on = 0;
                         for (int ai = 0; ai < static_cast<int>(kMaxBots); ++ai) {
                             if (ai == bot_ent) continue;
@@ -12204,23 +13797,41 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     if (mode_strategy_) {
         const botmode::SkillProfile msk = to_mode_skill(bsp);
         // Primitive 3: Honest 5 s stale-ping cut-off intercept (CTF/Sab/TDef; zero wallhack!)
+        // WS2.3 bugfix: scan ALL zi < Z (never stop at zi == 8!) and keep the best 8 chokes between ping & dest.
         if (tctx >= 0 && (is_ctf_mode || is_sab_mode || is_hold_carrier_mode) &&
             carrier_pings_[static_cast<std::size_t>(tctx)].has_ping) {
             const auto& ping = carrier_pings_[static_cast<std::size_t>(tctx)];
             std::array<botmode::ChokeCandidate, 8> chokes{};
+            std::array<float, 8> choke_scores{};
             size_t n_chokes = 0u;
             const Vec3f pp{ping.ping_pos.x, ping.ping_pos.y, ping.ping_pos.z};
             const Vec3f dp{ping.enemy_dest_pos.x, ping.enemy_dest_pos.y, ping.enemy_dest_pos.z};
-            for (uint32_t zi = 0u; zi < Z && n_chokes < chokes.size(); ++zi) {
-                const auto* zd = graph_->zone(static_cast<uint8_t>(zi));
-                if (graph_->walk_time_ds(mz, static_cast<uint8_t>(zi)) == kWalkUnreachable) continue;
+            const float ping_to_dest = std::sqrt(detail::dist2d_sq(pp, dp));
+            for (uint32_t zi = 0u; zi < Z; ++zi) {
+                const uint8_t zu = static_cast<uint8_t>(zi);
+                const auto* zd = graph_->zone(zu);
+                if (!zd || graph_->walk_time_ds(mz, zu) == kWalkUnreachable) continue;
                 const Vec3f zp{zd->center[0], zd->center[1], zd->center[2]};
-                chokes[n_chokes++] = botmode::ChokeCandidate{
-                    static_cast<uint8_t>(zi),
-                    botmode::Vec3f{zp.x, zp.y, zp.z},
-                    std::sqrt(detail::dist2d_sq(zp, dp)),
-                    std::sqrt(detail::dist2d_sq(zp, pp)),
-                };
+                const float d_dest = std::sqrt(detail::dist2d_sq(zp, dp));
+                const float d_ping = std::sqrt(detail::dist2d_sq(zp, pp));
+                if (d_dest >= ping_to_dest && n_chokes >= chokes.size()) continue;
+                const float d_bot = std::sqrt(detail::dist2d_sq(in.origin, zp));
+                const float csc = (d_dest < ping_to_dest ? 1000.0f : 0.0f) + (d_ping - d_bot) - 0.25f * d_dest;
+                const botmode::ChokeCandidate cand{zu, botmode::Vec3f{zp.x, zp.y, zp.z}, d_dest, d_ping};
+                if (n_chokes < chokes.size()) {
+                    chokes[n_chokes] = cand;
+                    choke_scores[n_chokes] = csc;
+                    ++n_chokes;
+                } else {
+                    size_t worst_i = 0u;
+                    for (size_t k = 1u; k < chokes.size(); ++k) {
+                        if (choke_scores[k] < choke_scores[worst_i]) worst_i = k;
+                    }
+                    if (csc > choke_scores[worst_i]) {
+                        chokes[worst_i] = cand;
+                        choke_scores[worst_i] = csc;
+                    }
+                }
             }
             botmode::InterceptInput iin{};
             iin.enabled = true;
@@ -12403,6 +14014,335 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     std::array<uint8_t, 256> tdm_spawn_excl{};
     if (respawn_combat) {
         build_tdm_spawn_excl_mask(b, tdm_spawn_excl);
+    } else if (bf_obj_on) {
+        // Proposal D+ WS2.3: Rear-site-safe objective spawn exclusion (bans ONLY rear spawn closet behind defended sites!)
+        build_obj_spawn_excl_mask(b, in.team, tdm_spawn_excl);
+    }
+
+    // ---- B5. Proposal D+ Battlefront Roles: Green->Red Approach-Denial Overwatch (WS3.1),
+    //          Geodesic Frontline Cutoffs + Outer-Wing Flank Probers (WS2.3/WS4.1),
+    //          and Fair Admitted-Intel Counter-Perch Flush (WS3.2) ----
+    if (bf_obj_on && ctx >= 0 && !is_bot_carrier && !suppress_solo_rush_mode) {
+        // Pick primary frontline objective for Ring-2 Green->Red Overwatch & Ring-3 Cutoffs
+        int prim_slot = -1;
+        bool prim_team_active = false;
+        bool prim_twar_blitz = false;
+        for (uint32_t j = 0u; j < obj_count_; ++j) {
+            const auto& ob = objectives_[j];
+            if (ob.kind == OBJ_NONE || ob.kind == OBJ_SURVIVE_HUNT || ob.kind == OBJ_FRONTLINE_ANCHOR) continue;
+            if (ob.kind == OBJ_CAPTURE_ZONE) {
+                const bool ours = (ob.owner_team == in.team && in.team != kTeamNone);
+                const bool cont = (ob.obj_flags & kObjFlagContested) != 0u;
+                if (mode_id_ == botmode::MODE_DOM && dom_out.action == botmode::DOM_DEFEND_OWNED_TWO) {
+                    int fi = -1;
+                    for (int k = 0; k < dom_flag_count; ++k) {
+                        if (dom_flag_slots[static_cast<std::size_t>(k)] == static_cast<int32_t>(j)) fi = k;
+                    }
+                    if (fi == dom_out.target_flag_idx) {
+                        prim_slot = static_cast<int>(j);
+                        prim_team_active = ours;
+                        break;
+                    }
+                }
+                if (prim_slot < 0 || cont || !ours) {
+                    prim_slot = static_cast<int>(j);
+                    prim_team_active = ours || cont ||
+                        (tctx >= 0 && committed_cappers_[static_cast<std::size_t>(tctx)][j] > 0u);
+                    if (is_team_twar_blitzkrieg(in.team, ob)) prim_twar_blitz = true;
+                    if (cont) break;
+                }
+            } else if (ob.kind == OBJ_ESCORT_CARRIER && is_hold_carrier_mode && ob.owner_team == in.team) {
+                prim_slot = static_cast<int>(j);
+                prim_team_active = true;
+                break;
+            } else if (prim_slot < 0 && (ob.kind == OBJ_INTERACT_POINT || ob.kind == OBJ_COLLECT_ITEM)) {
+                prim_slot = static_cast<int>(j);
+                prim_team_active = (ob.owner_team == in.team);
+            }
+        }
+        if (prim_slot >= 0) {
+            const auto& pob = objectives_[static_cast<std::size_t>(prim_slot)];
+            const uint8_t poz = (pob.zone_id < Z) ? pob.zone_id : mz;
+            const uint8_t en_front = (tctx >= 0) ? en_front_zone_[static_cast<std::size_t>(tctx)] : kNoZone;
+            const Vec3f fdir = (tctx >= 0) ? frontline_dir_xy_[static_cast<std::size_t>(tctx)] : Vec3f{};
+            const bool fdir_ok = (tctx >= 0) ? frontline_dir_valid_[static_cast<std::size_t>(tctx)] : false;
+
+            // Quiet-perch dwell rotation (28-30 s while team owns/caps Violet, 16-18 s otherwise!)
+            const bool on_perch_now =
+                b.perch_zone < Z && mz == b.perch_zone && b.last_decision.valid &&
+                (b.last_decision.intent == INTENT_HIGHGROUND || b.last_decision.intent == INTENT_HOLDOUT_PRIMARY);
+            if (on_perch_now) {
+                if (b.perch_dwell_since_ms < 0) b.perch_dwell_since_ms = in.now_ms;
+                const int32_t quiet_since = (b.last_personal_combat_ms > b.perch_dwell_since_ms)
+                    ? b.last_personal_combat_ms : b.perch_dwell_since_ms;
+                const int32_t perch_cap_ms = prim_team_active ? 29000 : 17000;
+                if (!in.has_target && (in.now_ms - quiet_since) >= perch_cap_ms) {
+                    record_bored_holdout_zone(b, b.perch_zone, in.now_ms);
+                    b.perch_zone = kNoZone;
+                    b.perch_dwell_since_ms = -1;
+                }
+            } else if (!b.last_decision.valid ||
+                       (b.last_decision.intent != INTENT_HIGHGROUND &&
+                        b.last_decision.intent != INTENT_HOLDOUT_PRIMARY)) {
+                b.perch_dwell_since_ms = -1;
+            }
+
+            if (!bf_reserved_any_cap) {
+                // Scale Ring-3 cutoff/flank share with bots_route_spread (20% at 10% -> 38% at 50% -> 55% at 100%;
+                // 60%+ in 18v18-32v32 WaW lobbies).
+                float ring3_share = 0.38f;
+                if (route_spread_pct_ <= 10) {
+                    ring3_share = 0.20f;
+                } else if (route_spread_pct_ <= 50) {
+                    ring3_share = 0.20f + 0.18f * (static_cast<float>(route_spread_pct_ - 10) / 40.0f);
+                } else {
+                    ring3_share = 0.38f + 0.17f * (static_cast<float>(route_spread_pct_ - 50) / 50.0f);
+                }
+                if (team_size >= 14u && ring3_share < 0.60f) ring3_share = 0.60f;
+                const int ring3_slots = std::max(1, static_cast<int>(std::lround(static_cast<float>(team_size) * ring3_share)));
+                const bool is_aggr_flank = (b.prof.archetype == ARCH_RUSHER || b.prof.archetype == ARCH_LURKER ||
+                                            b.prof.archetype == ARCH_SWEAT || b.prof.archetype == ARCH_POINTMAN);
+                const bool is_perch_arch = tr.is_holdout || is_overwatch_archetype(b.prof.archetype);
+                const bool dom_flip_guard = (mode_id_ == botmode::MODE_DOM && bf_dom_owned_count >= 2 &&
+                                             dom_out.third_cap_penalty < -0.5f);
+                // WaW Blitzkrieg Surge (WS4.1): +2 Ring-2 screeners surge 400..800 u forward toward enemy's next flag!
+                const bool blitz_fwd_screener = prim_twar_blitz && (team_rank >= 3u && team_rank < 5u);
+                const bool assigned_ring3 = blitz_fwd_screener ||
+                    (!is_perch_arch && (is_aggr_flank || static_cast<int>(team_rank) >= static_cast<int>(team_size) - ring3_slots));
+                const bool want_flank_probe = !blitz_fwd_screener &&
+                    ((b.prof.archetype == ARCH_LURKER || b.prof.archetype == ARCH_SWEAT) || ((team_rank & 1u) == 1u));
+
+                bool emitted_bf_role = false;
+                if (!assigned_ring3) {
+                    const auto perch = pick_approach_denial_perch(
+                        bot_ent, b, in, mz, ctx, poz, pob.pos, en_front, tdm_spawn_excl, prim_team_active);
+                    if (perch.ok && perch.green_zone < Z) {
+                        Cand pc{};
+                        // Emit INTENT_HOLDOUT_PRIMARY / INTENT_HIGHGROUND (NEVER INTENT_OBJECTIVE -> WaW FightLegs free!)
+                        pc.intent = is_perch_arch ? INTENT_HOLDOUT_PRIMARY : INTENT_HIGHGROUND;
+                        pc.zone_id = perch.green_zone;
+                        pc.pos = perch.pos;
+                        pc.radius = perch.radius;
+                        pc.stance = perch.stance;
+                        pc.pace = (mz != perch.green_zone && detail::dist2d_sq(in.origin, perch.pos) > 450.0f * 450.0f) ? 1 : 2;
+                        pc.score = perch.score;
+                        pc.is_active = false;
+                        pc.has_look = true;
+                        pc.look_pt = perch.look_pt;
+                        pc.vantage_assigned = perch.vantage_assigned;
+                        pc.vantage_post_idx = perch.vantage_post_idx;
+                        pc.vantage_hold_cap_ms = perch.hold_cap_ms;
+                        pc.is_approach_perch = true;
+                        push_cand(pc);
+                        emitted_bf_role = true;
+                    }
+                }
+                if (!emitted_bf_role) {
+                    const auto cut = eval_frontline_cutoff_or_flank(
+                        bot_ent, b, in, mz, ctx, poz, pob.pos, en_front, fdir, fdir_ok,
+                        tdm_spawn_excl, bf_dom_third_flag_z, dom_flip_guard,
+                        want_flank_probe, blitz_fwd_screener);
+                    if (cut.ok && cut.zone_id < Z) {
+                        Cand cc{};
+                        // Emitted as INTENT_BELIEF_HUNT so WaW FightLegs combat strafing stays 100% free!
+                        cc.intent = INTENT_BELIEF_HUNT;
+                        cc.zone_id = cut.zone_id;
+                        cc.pos = cut.pos;
+                        cc.radius = 56.0f;
+                        cc.stance = 0;
+                        cc.pace = 1;
+                        cc.score = cut.score;
+                        cc.is_active = true;
+                        push_cand(cc);
+                        emitted_bf_role = true;
+                    }
+                }
+                if (!emitted_bf_role && assigned_ring3) {
+                    // Fallback to Green->Red perch if no cutoff/flank zone matched
+                    const auto perch = pick_approach_denial_perch(
+                        bot_ent, b, in, mz, ctx, poz, pob.pos, en_front, tdm_spawn_excl, prim_team_active);
+                    if (perch.ok && perch.green_zone < Z) {
+                        Cand pc{};
+                        pc.intent = INTENT_HIGHGROUND;
+                        pc.zone_id = perch.green_zone;
+                        pc.pos = perch.pos;
+                        pc.radius = perch.radius;
+                        pc.stance = perch.stance;
+                        pc.pace = (mz != perch.green_zone && detail::dist2d_sq(in.origin, perch.pos) > 450.0f * 450.0f) ? 1 : 2;
+                        pc.score = perch.score - 2.0f;
+                        pc.is_active = false;
+                        pc.has_look = true;
+                        pc.look_pt = perch.look_pt;
+                        pc.vantage_assigned = perch.vantage_assigned;
+                        pc.vantage_post_idx = perch.vantage_post_idx;
+                        pc.vantage_hold_cap_ms = perch.hold_cap_ms;
+                        pc.is_approach_perch = true;
+                        push_cand(pc);
+                    }
+                }
+            }
+
+            // Preserve committed Proposal D+ dynamic perch (INTENT_HOLDOUT_PRIMARY /
+            // INTENT_HIGHGROUND) while in-transit inside commit_until_ms OR while arrived and holding the perch
+            // (until the 29 s / 17 s dwell timer marks it bored or the objective moves), AND preserve committed
+            // Ring-3 INTENT_BELIEF_HUNT flank/cutoff zones inside commit_until_ms so cur_idx matches cleanly!
+            if (b.last_decision.valid && !in.corridor_bad_path && b.last_decision.target_zone < Z) {
+                const uint8_t prev_z = b.last_decision.target_zone;
+                const IntentKind prev_it = b.last_decision.intent;
+                const bool prev_is_perch = (prev_it == INTENT_HOLDOUT_PRIMARY || prev_it == INTENT_HIGHGROUND);
+                const bool in_commit_win = (in.now_ms < b.commit_until_ms);
+                const bool hold_arrived_perch =
+                    prev_is_perch && on_perch_now && (b.perch_zone == prev_z) &&
+                    !is_bored_holdout_zone(b, prev_z, in.now_ms);
+                if (prev_is_perch && ((in_commit_win && !in.corridor_arrived) || hold_arrived_perch) &&
+                    !is_bad_zone(b, prev_z, in.now_ms) && !is_bored_holdout_zone(b, prev_z, in.now_ms) &&
+                    graph_->walk_time_ds(mz, prev_z) != kWalkUnreachable) {
+                    // If holding an arrived perch past commit_until_ms, verify it still overlooks the active battlefront
+                    // (e.g. drop immediately if HQ rotated or War flag moved away).
+                    bool perch_still_relevant = true;
+                    if (!in_commit_win && hold_arrived_perch) {
+                        const int g_tctx = (in.team == kTeamAxis) ? 0 : ((in.team == kTeamAllies) ? 1 : -1);
+                        if (g_tctx >= 0) {
+                            const auto& gvc = green_vis_cache_[static_cast<std::size_t>(g_tctx)];
+                            if (gvc.oz == poz && gvc.sum_vis[prev_z] < 0.10f) {
+                                perch_still_relevant = false;
+                            }
+                        }
+                    }
+                    bool dup = false;
+                    for (uint32_t ck = 0u; ck < n_cands; ++ck) {
+                        if (cands[ck].intent == prev_it && cands[ck].zone_id == prev_z) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (perch_still_relevant && !dup) {
+                        Cand pc{};
+                        pc.intent = prev_it;
+                        pc.zone_id = prev_z;
+                        pc.pos = b.last_decision.goal_pos;
+                        pc.radius = (b.last_decision.goal_radius >= 16.0f) ? b.last_decision.goal_radius : 48.0f;
+                        pc.stance = b.last_decision.stance_pref;
+                        pc.pace = (mz != prev_z && detail::dist2d_sq(in.origin, pc.pos) > 450.0f * 450.0f) ? 1 : 2;
+                        pc.score = 78.0f;
+                        pc.is_active = false;
+                        pc.has_look = b.last_decision.has_look_pt;
+                        pc.look_pt = b.last_decision.look_pt;
+                        pc.vantage_assigned = b.last_decision.vantage_assigned;
+                        pc.vantage_post_idx = b.last_decision.vantage_post_idx;
+                        pc.vantage_hold_cap_ms = b.last_decision.vantage_hold_cap_ms;
+                        pc.is_approach_perch = true;
+                        push_cand(pc);
+                    }
+                } else if (prev_it == INTENT_BELIEF_HUNT && !b.ear_inv_committed &&
+                           in_commit_win && !in.corridor_arrived && prev_z != mz &&
+                           !is_bad_zone(b, prev_z, in.now_ms) &&
+                           graph_->walk_time_ds(mz, prev_z) != kWalkUnreachable) {
+                    bool dup = false;
+                    for (uint32_t ck = 0u; ck < n_cands; ++ck) {
+                        if (cands[ck].intent == INTENT_BELIEF_HUNT && cands[ck].zone_id == prev_z) {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if (!dup) {
+                        Cand cc{};
+                        cc.intent = INTENT_BELIEF_HUNT;
+                        cc.zone_id = prev_z;
+                        cc.pos = b.last_decision.goal_pos;
+                        cc.radius = 56.0f;
+                        cc.stance = 0;
+                        cc.pace = 1;
+                        cc.score = 72.0f;
+                        cc.is_active = true;
+                        push_cand(cc);
+                    }
+                }
+            }
+        }
+    } else if (battlefront_core_on() && respawn_combat && ctx >= 0 && !is_infected_hunter) {
+        // Mild Outer-Wing Dead-Zone Curiosity in TDM / KC / FFA (breaks zero-belief dead wings without hijacking fights!)
+        const bool is_probe_arch = (b.prof.archetype == ARCH_LURKER || b.prof.archetype == ARCH_RUSHER ||
+                                    b.prof.archetype == ARCH_SWEAT || b.prof.archetype == ARCH_POINTMAN);
+        if (is_probe_arch && (team_rank % 4u == 0u)) {
+            const uint8_t en_front = (tctx >= 0) ? en_front_zone_[static_cast<std::size_t>(tctx)] : kNoZone;
+            const auto probe = eval_frontline_cutoff_or_flank(
+                bot_ent, b, in, mz, ctx, kNoZone, map_center_xy_, en_front, Vec3f{}, false,
+                tdm_spawn_excl, kNoZone, false, /*want_flank_probe=*/true, false);
+            if (probe.ok && probe.zone_id < Z) {
+                Cand pc{};
+                pc.intent = INTENT_BELIEF_HUNT;
+                pc.zone_id = probe.zone_id;
+                pc.pos = probe.pos;
+                pc.radius = 56.0f;
+                pc.stance = 0;
+                pc.pace = 1;
+                pc.score = 66.0f;
+                pc.is_active = true;
+                push_cand(pc);
+            }
+        }
+    }
+
+    // WS3.2: Fair Admitted-Intel Counter-Perch Flush (shared across Objective modes AND TDM / KC / FFA!)
+    if (battlefront_flush_on() && tctx >= 0 && ctx >= 0 && !is_non_respawn_protected(b, in) &&
+        !is_bot_carrier && !suppress_solo_rush_mode &&
+        (b.prof.archetype == ARCH_RUSHER || b.prof.archetype == ARCH_LURKER ||
+         b.prof.archetype == ARCH_SWEAT || b.prof.archetype == ARCH_POINTMAN)) {
+        const auto& slots = overwatch_threats_[static_cast<std::size_t>(tctx)];
+        // WS5.3 Bug 2A: Reset seen-slot latch cleanly once that threat slot expires or is reused.
+        if (b.counter_flush_seen_slot >= 0) {
+            const uint32_t ss = static_cast<uint32_t>(b.counter_flush_seen_slot);
+            if (ss >= kOverwatchThreatSlots || !slots[ss].active || in.now_ms >= slots[ss].expire_ms ||
+                slots[ss].expire_ms != b.counter_flush_seen_expire_ms) {
+                b.counter_flush_seen_slot = -1;
+                b.counter_flush_seen_expire_ms = 0;
+            }
+        }
+        int8_t best_slot = -1;
+        uint8_t best_sz = kNoZone;
+        float best_sc = 0.0f;
+        for (uint32_t s = 0u; s < kOverwatchThreatSlots; ++s) {
+            const auto& th = slots[s];
+            if (!th.active || in.now_ms >= th.expire_ms || th.admitted_shooter_z >= Z) continue;
+            if (th.admitted_shooter_z == mz || is_bad_zone(b, th.admitted_shooter_z, in.now_ms)) continue;
+            const uint16_t wd_s = graph_->walk_time_ds(mz, th.admitted_shooter_z);
+            if (wd_s == kWalkUnreachable) continue;
+            if (count_team_counter_flushers(in.team, static_cast<int8_t>(s), bot_ent) >= 2) continue;
+            const float sc = (88.0f + (th.kills_from_z >= 2u ? 4.0f : 0.0f)) -
+                             detail::clampf(static_cast<float>(wd_s) * 0.02f, 0.0f, 2.0f);
+            if (sc > best_sc) {
+                best_sc = sc;
+                best_slot = static_cast<int8_t>(s);
+                best_sz = th.admitted_shooter_z;
+            }
+        }
+        if (best_slot >= 0 && best_sz < Z) {
+            const auto* szd = graph_->zone(best_sz);
+            if (szd) {
+                const int32_t slot_exp = slots[static_cast<std::size_t>(best_slot)].expire_ms;
+                const bool fresh_flush_slot =
+                    (b.counter_flush_slot != best_slot) &&
+                    (b.counter_flush_seen_slot != best_slot || b.counter_flush_seen_expire_ms != slot_exp);
+                Cand fc{};
+                fc.intent = INTENT_BELIEF_HUNT;
+                fc.zone_id = best_sz;
+                fc.pos = Vec3f{szd->center[0], szd->center[1], szd->center[2]};
+                fc.radius = 56.0f;
+                fc.stance = 0;
+                fc.pace = 1;
+                fc.score = detail::clampf(best_sc, 86.0f, 92.0f);
+                // WS5.3 Bug 2A: Fire urgent_interrupt at most once per threat slot and NEVER against active ear_inv!
+                fc.urgent_interrupt = fresh_flush_slot && !b.ear_inv_committed;
+                if (fc.urgent_interrupt) {
+                    b.counter_flush_seen_slot = best_slot;
+                    b.counter_flush_seen_expire_ms = slot_exp;
+                }
+                fc.is_active = true;
+                fc.counter_flush_slot = best_slot;
+                push_cand(fc);
+            }
+        }
     }
     std::array<uint8_t, 256> tdm_ally_cluster{};
     const uint8_t* ally_cluster_ptr = nullptr;
@@ -12412,8 +14352,8 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         ally_cluster_ptr = tdm_ally_cluster.data();
         ally_cluster_len = Z;
     }
-    const uint8_t* hunt_sp_excl = respawn_combat ? tdm_spawn_excl.data() : nullptr;
-    const std::size_t hunt_sp_len = respawn_combat ? static_cast<std::size_t>(Z) : 0u;
+    const uint8_t* hunt_sp_excl = (respawn_combat || bf_obj_on) ? tdm_spawn_excl.data() : nullptr;
+    const std::size_t hunt_sp_len = (respawn_combat || bf_obj_on) ? static_cast<std::size_t>(Z) : 0u;
     const uint64_t hunt_seed_w21 = (hunt_spread_ || is_infected_hunter)
         ? ((match_seed_ ^ (static_cast<uint64_t>(bot_ent + 1) * 0x9E3779B97F4A7C15ull) ^
             (static_cast<uint64_t>(b.spawn_count) * 0xBF58476D1CE4E5B9ull) ^
@@ -12494,12 +14434,15 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         (b.prof.archetype == ARCH_LURKER ||
          ((b.prof.archetype == ARCH_DEMOLITIONIST || b.prof.archetype == ARCH_GREMLIN) && has_mine_gear));
     const int holdout_team_cap = (respawn_combat && is_teambased && in.team != kTeamNone)
-        ? team_stationary_holdout_cap(in.team) : 99;
+        ? team_stationary_holdout_cap(in.team)
+        : ((bf_obj_on && is_teambased && in.team != kTeamNone)
+               ? std::clamp(team_stationary_holdout_cap(in.team), 2, 3)
+               : 99);
 #ifdef BRAIN_MUTANT_W3_NO_HOLDOUT_TEAM_CAP
     const bool holdout_cap_hit = false;
     (void)holdout_team_cap;
 #else
-    const bool holdout_cap_hit = (respawn_combat && is_teambased && in.team != kTeamNone) &&
+    const bool holdout_cap_hit = ((respawn_combat || bf_obj_on) && is_teambased && in.team != kTeamNone) &&
         (count_team_stationary_holdouts(in.team, bot_ent) >= holdout_team_cap);
 #endif
 
@@ -12593,7 +14536,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #else
     (void)is_dedicated_holdout_arch;
 #endif
-    const bool allow_holdout_mode = !is_infected_hunter && (defer_ladder_holdout_evict || (!respawn_combat
+    const bool allow_holdout_mode = !is_infected_hunter && (defer_ladder_holdout_evict || (!(respawn_combat || bf_obj_on)
         ? tr.is_holdout
         : ((!holdout_cap_hit || already_holding_dedicated) &&
            ((tr.is_holdout && b.prof.archetype != ARCH_TEAMPLAYER &&
@@ -12638,8 +14581,8 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     };
 
     if (allow_holdout_mode && ctx >= 0) {
-        // Respawn-combat quiet holdout timeout + Kill #1 15 s revenge-catch / Kill #2 rotate-out!
-        if (respawn_combat) {
+        // Respawn-combat & Battlefront-objective quiet holdout timeout + Kill #1 15 s revenge-catch / Kill #2 rotate-out!
+        if (respawn_combat || bf_obj_on) {
             const bool was_holdout_intent =
                 b.last_decision.valid &&
                 (b.last_decision.intent == INTENT_HOLDOUT_PRIMARY ||
@@ -12715,7 +14658,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         const uint8_t* hold_skip_ptr = nullptr;
         std::size_t hold_skip_len = 0u;
         uint16_t hold_search_wd = 90u;
-        if (respawn_combat) {
+        if (respawn_combat || bf_obj_on) {
             build_tdm_holdout_skip_mask(b, ctx, in.now_ms, bot_cqc_ambush, tdm_spawn_excl, tdm_holdout_skip);
             hold_skip_ptr = tdm_holdout_skip.data();
             hold_skip_len = Z;
@@ -12731,7 +14674,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         if (vantages_on && !bot_cqc_ambush) {
             hold_vp = pick_holdout_zone_vantage(bot_ent, b, in, mz, ctx, eff_h, false,
                                                 hold_skip_ptr, hold_skip_len,
-                                                respawn_combat ? hold_search_wd : 0u);
+                                                (respawn_combat || bf_obj_on) ? hold_search_wd : 0u);
             if (hold_vp.ok && hold_vp.zone_id < Z) {
                 if (defer_ladder_holdout_evict && b.holdout_zone < Z) {
                     if (hold_vp.zone_id != b.holdout_zone) {
@@ -13244,7 +15187,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         }  // if (b.holdout_zone < Z)
         }
     end_holdout_section:;
-    } else if (!is_infected_hunter && is_opening_spread_mode() && vantages_on && ctx >= 0 && !holdout_cap_hit &&
+    } else if (!is_infected_hunter && (is_opening_spread_mode() || bf_obj_on) && vantages_on && ctx >= 0 && !holdout_cap_hit &&
                b.last_gun_oic.posture == botmode::POSTURE_NONE) {
         // .4: Brief 4.5 s opportunistic window peeks for Rifleman / Team Player / Sweat / Pointman
         // (Quickscoper stays mobile!). Uses the exact same personal-combat quiet timeout into bored_holdout_zones (28 s),
@@ -13756,6 +15699,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 
     // ---- G. General Belief Hunt, Noise v2 Local-Investigate, Highground & Cover Retreat ----
     bool has_ear_inv_cand = false;
+    bool ear_inv_at_feet = false;
 #ifdef BRAIN_MUTANT_EAR_INV_SWITCH_IGNORED
     const bool ear_inv_enabled = true;
 #else
@@ -13763,32 +15707,43 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #endif
     if (ear_inv_enabled) {
         // Expire or clear latched local-investigate goal on target, arrival, or 4.0 s timeout.
+        const bool ear_arrived_clear =
+            b.ear_inv_active && in.corridor_arrived &&
+            detail::dist2d_sq(in.origin, b.ear_inv_pos) <= 80.0f * 80.0f;
         if (in.has_target || in.visible_enemies > 0 ||
             (b.ear_inv_active && in.now_ms >= b.ear_inv_until_ms) ||
-            (b.ear_inv_active && in.corridor_arrived &&
-             detail::dist2d_sq(in.origin, b.ear_inv_pos) <= 80.0f * 80.0f)) {
+            ear_arrived_clear) {
+            if (ear_arrived_clear && b.ear_inv_cue_ms >= 0) {
+                b.ear_inv_cleared_cue_ms = b.ear_inv_cue_ms;
+            }
             clear_ear_inv(b);
         }
-        // Refresh / latch fresh heard cue (valid 4.0 s; ignore shifts <= 120 u to prevent corridor replan spam).
+        // Refresh / latch fresh heard cue (valid 4.0 s; ignore shifts <= 120 u and hold committed ear_inv
+        // through a 1.5 s footstep-drift debounce to prevent 500 ms corridor replan spam).
         if (!in.has_target && in.visible_enemies == 0 && in.has_ear_cue &&
+            in.ear_cue_ms != b.ear_inv_cleared_cue_ms &&
             in.now_ms >= in.ear_cue_ms && (in.now_ms - in.ear_cue_ms) <= 4000) {
             const uint8_t cue_z = (in.ear_cue_zone < Z) ? in.ear_cue_zone : mz;
 #ifndef BRAIN_MUTANT_EAR_INV_IGNORES_120U_LATCH
             const bool within_latch = b.ear_inv_active &&
-                detail::dist2d_sq(in.ear_cue_pos, b.ear_inv_pos) <= 120.0f * 120.0f;
+                (detail::dist2d_sq(in.ear_cue_pos, b.ear_inv_pos) <= 120.0f * 120.0f ||
+                 (b.ear_inv_committed && (in.now_ms - b.ear_inv_committed_ms) < 1500));
 #else
             const bool within_latch = false;
 #endif
             if (within_latch) {
                 b.ear_inv_until_ms = in.ear_cue_ms + 4000;
+                b.ear_inv_cue_ms = in.ear_cue_ms;
                 if (in.ear_cue_rel > b.ear_inv_rel) b.ear_inv_rel = in.ear_cue_rel;
             } else {
                 b.ear_inv_active = true;
                 b.ear_inv_pos = in.ear_cue_pos;
                 b.ear_inv_zone = cue_z;
                 b.ear_inv_until_ms = in.ear_cue_ms + 4000;
+                b.ear_inv_cue_ms = in.ear_cue_ms;
                 b.ear_inv_rel = in.ear_cue_rel;
                 b.ear_inv_committed = false;
+                b.ear_inv_committed_ms = -10000;
             }
         }
     }
@@ -13937,6 +15892,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                     c.is_ear_investigate = true;
                     push_cand(c);
                     has_ear_inv_cand = true;
+                    ear_inv_at_feet = (dest_z == mz && detail::dist2d_sq(in.origin, dest_pos) <= 128.0f * 128.0f);
                 }
             }
         }
@@ -14065,7 +16021,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             const uint8_t cz = b.last_decision.target_zone;
             const bool dup_hq = hq.ok && !suppress_cold_hq_for_opening && hq.zone_id == cz;
             const bool dup_og = !b.opening_goal_done && b.opening_goal_zone == cz && !holdout_emitted;
-            const bool sp_ok = !respawn_combat || tdm_spawn_excl[cz] == 0u;
+            const bool sp_ok = !(respawn_combat || bf_obj_on) || tdm_spawn_excl[cz] == 0u;
             if (!dup_hq && !dup_og && sp_ok && !is_bad_zone(b, cz, in.now_ms) &&
                 graph_->walk_time_ds(mz, cz) != kWalkUnreachable) {
                 const float cz_e = belief_->expected_enemies(ctx, cz);
@@ -14820,6 +16776,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #ifdef BRAIN_MUTANT_EAR_INV_NO_HYSTERESIS_BYPASS
         const bool ear_breaks_idle = false;
         (void)ear_close_urgent;
+        (void)ear_inv_at_feet;
 #else
         const bool ear_breaks_close_nemesis =
             ear_close_urgent &&
@@ -14838,6 +16795,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             (b.last_decision.intent == INTENT_HOLDOUT_PRIMARY || b.last_decision.intent == INTENT_HOLDOUT_ROTATE);
         const bool ear_breaks_idle =
             ear_inv_enabled && has_ear_inv_cand && !b.ear_inv_committed &&
+            b.counter_flush_slot < 0 && !ear_inv_at_feet &&
             (!b.last_decision.valid ||
              b.last_decision.intent == INTENT_IDLE ||
              b.last_decision.intent == INTENT_BELIEF_HUNT ||
@@ -14899,6 +16857,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     (void)breach_fresh;
     (void)ear_inv_allowed_in_flank;
     (void)ear_close_urgent;
+    (void)ear_inv_at_feet;
 #endif
 
     float best_score = -1e9f;
@@ -15145,6 +17104,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     // Never interrupt an active 4 s trade swing or killbox breach push with peaceful bubble-yield!
     // Validate/project yield_pos onto standable floor (falling back cleanly to valid out.goal_pos if off-mesh
     // so buddy yielding NEVER emits a wall-goal or triggers record_bad_zone() cascades!).
+    bool personal_space_yielded = false;
     if (buddy_active_flag() && !is_infected_hunter && !win.hard_floor && !bomb_peeking &&
         win.intent != INTENT_BUDDY_TRADE && win.intent != INTENT_BREACH_PUSH
 #ifndef BRAIN_MUTANT_DOM_HOME_CAP_HIJACKED
@@ -15152,7 +17112,11 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 #endif
     ) {
         const auto ps = buddy_personal_space(bot_ent);
-        if (ps.must_yield) {
+        const bool in_open_via_transit =
+            battlefront_core_on() && !b.via_passed && b.via_zone < Z &&
+            b.via_final_zone == out.target_zone && !out.in_wave_stage &&
+            out.intent != INTENT_COVER_RETREAT && out.intent != INTENT_STREAK_SHELTER;
+        if (ps.must_yield && (!in_open_via_transit || ps.doorway_yield)) {
             const Vec3f raw_y{ps.yield_pos.x, ps.yield_pos.y, ps.yield_pos.z};
             Vec3f valid_y = raw_y;
             bool yield_ok = true;
@@ -15165,13 +17129,26 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
                 out.goal_pos = valid_y;
                 out.goal_radius = 24.0f;
                 out.pace_pref = 0;
+                personal_space_yielded = true;
             }
         }
     }
+    b.personal_space_yielded = personal_space_yielded;
     out.is_active_play = win.is_active;
+    out.in_wave_stage = win.in_wave_stage;
     out.vantage_assigned = win.vantage_assigned;
     out.vantage_post_idx = win.vantage_post_idx;
     out.vantage_hold_cap_ms = win.vantage_hold_cap_ms;
+    b.counter_flush_slot = win.counter_flush_slot;
+    if (win.is_approach_perch) {
+        if (b.perch_zone != win.zone_id) {
+            b.perch_zone = win.zone_id;
+            b.perch_dwell_since_ms = -1;
+        }
+    } else if (b.perch_zone != win.zone_id) {
+        b.perch_zone = kNoZone;
+        b.perch_dwell_since_ms = -1;
+    }
     if (win.vantage_assigned) {
         b.last_vantage_idx = win.vantage_post_idx;
         b.last_vantage_pos = win.pos;
@@ -15180,14 +17157,15 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
     }
 
     b.goal_urgent = win.urgent_interrupt || win.hard_floor || bomb_peeking;
-    // Component 1: decouple commit-breaking urgent_interrupt from true hard-clock urgency!
-    // Fix S&D unplanted & dropped-bomb expire_ms == 0 suicide-lane bug: check match_.time_left_ms == 0 || > 25000!
+    // Component 1 + Proposal D+ WS2.3: decouple commit-breaking urgent_interrupt from true hard-clock urgency!
+    // Fix S&D unplanted, DefensePost opening rollout, & dropped-bomb expire_ms == 0 suicide-lane bug!
     bool is_bomb_with_plenty_time = false;
+    bool bf_relax_respawn_clock = false;
     if (win.intent == INTENT_OBJECTIVE && win.obj_slot >= 0 && static_cast<uint32_t>(win.obj_slot) < obj_count_) {
         const auto& wob = objectives_[static_cast<std::size_t>(win.obj_slot)];
         const bool round_clock_plenty = (match_.time_left_ms == 0 || match_.time_left_ms > 25000);
         if (wob.kind == OBJ_INTERACT_POINT &&
-            ((wob.obj_flags & (kObjFlagIsDefuse | kObjFlagRequiresCarrier)) != 0u)) {
+            ((wob.obj_flags & (kObjFlagIsDefuse | kObjFlagRequiresCarrier | kObjFlagDefensePost)) != 0u)) {
             if (wob.expire_ms > 20000) {
                 is_bomb_with_plenty_time = true;
             }
@@ -15205,21 +17183,56 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
             is_bomb_with_plenty_time = true;
         }
 #endif
+        // WS2.3: stop forcing urgency = 1.0 on respawn CTF escorts/chasers and KOTH holders unless
+        // time_left < 25 s or enemy capture progress >= 0.80f with 0 defenders near point!
+        if (battlefront_core_on() && round_clock_plenty && !is_bot_carrier) {
+            if (mode_id_ == botmode::MODE_CTF && wob.kind == OBJ_ESCORT_CARRIER) {
+                bf_relax_respawn_clock = true;
+            } else if (mode_id_ == botmode::MODE_KOTH && wob.kind == OBJ_CAPTURE_ZONE) {
+                bool def_phys_near = false;
+                const int koth_tctx = detail::team_to_ctx(in.team);
+                if (koth_tctx >= 0 && static_cast<uint32_t>(win.obj_slot) < kMaxObjectives &&
+                    human_on_obj_[static_cast<std::size_t>(koth_tctx)][static_cast<std::size_t>(win.obj_slot)]) {
+                    def_phys_near = true;
+                }
+                if (!def_phys_near && in.team != kTeamNone) {
+                    for (uint32_t ti = 0u; ti < kMaxBots; ++ti) {
+                        const auto& o = bots_[ti];
+                        if (!o.active || !o.alive || o.team != in.team) continue;
+                        if (detail::dist2d_sq(o.origin, wob.pos) <= 320.0f * 320.0f &&
+                            std::fabs(o.origin.z - wob.pos.z) <= 96.0f) {
+                            def_phys_near = true;
+                            break;
+                        }
+                    }
+                }
+                const bool crit_cap = ((wob.obj_flags & kObjFlagContested) != 0u) && (wob.progress_01 >= 0.80f) &&
+                                      !def_phys_near;
+                if (!crit_cap) bf_relax_respawn_clock = true;
+            }
+        }
     }
 #ifdef BRAIN_MUTANT_T3_URGENT_COUPLES_ROUTE_CLOCK
     b.route_clock_urgent = b.goal_urgent;
     (void)is_bomb_with_plenty_time;
+    (void)bf_relax_respawn_clock;
 #else
     b.route_clock_urgent =
         bomb_peeking ||
-        win.route_clock_urgent ||
-        (win.hard_floor && !is_bomb_with_plenty_time);
+        (win.route_clock_urgent && !bf_relax_respawn_clock) ||
+        (win.hard_floor && !is_bomb_with_plenty_time && !bf_relax_respawn_clock);
 #endif
     b.opp_window_active = win.is_opp_window;
     b.mine_walk_active = win.is_mine_walk;
     b.holdout_ear_snap_active = win.ear_snap_look;
     if (ear_inv_enabled) {
+        const bool was_ear = b.ear_inv_committed;
         b.ear_inv_committed = win.is_ear_investigate;
+        if (win.is_ear_investigate) {
+            if (!was_ear || b.ear_inv_committed_ms < 0) b.ear_inv_committed_ms = in.now_ms;
+        } else {
+            b.ear_inv_committed_ms = -10000;
+        }
     }
     if (sky_shadow_) {
         if (win.intent == INTENT_STREAK_SHELTER && win.sky_hold_idx != 0xFFFFFFFFu) {
@@ -15255,10 +17268,18 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         (out.intent == INTENT_BUDDY_TRADE) ||
         (in.now_ms < b.choke_wrap_until_ms);
 #endif
+    // Compute same_goal BEFORE update_route() so Leg-1 Via-Gate is ONLY armed
+    // when minting a NEW goal (never re-armed mid-stride on an on_lane(mz) replan of an already-running goal!).
+    const bool same_goal = b.last_decision.valid &&
+                           !b.route_spread_dirty &&
+                           b.last_decision.intent == out.intent &&
+                           b.last_decision.target_zone == out.target_zone &&
+                           detail::dist3d_sq(b.last_decision.goal_pos, out.goal_pos) <= 24.0f * 24.0f;
+    const bool allow_via_arm = !(same_goal && !in.corridor_bad_path);
     const bool is_escaping_carrier = (is_ctf_mode || is_sab_mode) && is_bot_carrier &&
                                      (!mode_strategy_ || car_out.covered_route_bias >= 0.40f);
     update_route(bot_ent, b, in, out, mz, ctx, b.route_clock_urgent, force_flank_route,
-                 is_escaping_carrier);
+                 is_escaping_carrier, allow_via_arm);
     DoorState door{};
 
 #ifndef BRAIN_MUTANT_SPRINT_INTO_HOT_CORNER
@@ -15340,17 +17361,15 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
         out.has_look_pt = true;
     }
 
-    // Mint monotonic high-bit goal_seq only when goal (intent/zone/pos) actually changes!
-    const bool same_goal = b.last_decision.valid &&
-                           b.last_decision.intent == out.intent &&
-                           b.last_decision.target_zone == out.target_zone &&
-                           detail::dist3d_sq(b.last_decision.goal_pos, out.goal_pos) <= 24.0f * 24.0f;
+    // Mint monotonic high-bit goal_seq only when goal (intent/zone/pos) actually changes
+    // or when a mid-match bots_route_spread change invalidated the cached corridor!
     if (same_goal && !in.corridor_bad_path) {
         out.goal_seq = b.last_decision.goal_seq;
         b.committed_hold_on_arrival = win.hold_on_arrival;
         b.committed_hunt_ent =
             (out.intent == INTENT_NEMESIS_HUNT || out.intent == INTENT_STREAKER_HUNT) ? win.hunt_ent : -1;
     } else {
+        b.route_spread_dirty = false;
         ++b.goal_seq;
         if (b.goal_seq < 0x40000001u) b.goal_seq = 0x40000001u;
         out.goal_seq = b.goal_seq;
@@ -15676,7 +17695,7 @@ BrainDecisionOut BrainEngine::decide_normal(int bot_ent, const BotBrainIn& in) n
 inline
 #endif
 void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, const BrainDecisionOut& out, uint8_t mz, int ctx,
-                  bool urgent, bool force_flank, bool is_escaping_carrier) noexcept {
+                  bool urgent, bool force_flank, bool is_escaping_carrier, bool allow_via_arm) noexcept {
     const uint32_t Z = graph_->zone_count();
     // Component 1: route ALL traveling bots (including Snipers/Holdouts/S&D Defenders/
     // Dom Guards/Infected Survivors), while keeping emergency survival scrambles (INTENT_COVER_RETREAT &
@@ -15728,6 +17747,7 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
 #endif
     if (in.corridor_bad_path) {
         b.route.steer = false;  // the way did not work: the shortest one until the next goal
+        clear_via_gate(b);
     } else if (plan_now) {
         if (is_lane_wingman && lane_leader_ent >= 0) {
             const auto& lb = bots_[static_cast<std::size_t>(lane_leader_ent)];
@@ -15738,17 +17758,22 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
                 b.route_avoided_fall_dmg = lb.route_avoided_fall_dmg;
                 b.role = lb.role;
                 r.role = b.role;
+                if (allow_via_arm) {
+                    init_via_gate_from_route(b, out.target_zone);
+                }
                 splitter_.claim(r, b.route);
                 return;
             }
         }
         const auto lobby = route_lobby(in.team);
-        if (force_flank && !urgent) {
+        const auto sc = botroute::spread_config(route_spread_pct_);
+        if (force_flank && !urgent && sc.enabled) {
             b.role = botroute::Role::kFlank;
         } else {
             b.role = botroute::choose_role(r.kind, splitter_.fight(*graph_, r),
                                            detail::cohesion_of(b.prof.archetype) * r.coord,
-                                           at.flank * botroute::flank_bias(lobby));
+                                           at.flank * botroute::flank_bias(lobby),
+                                           route_spread_pct_, r.urgency);
         }
         switch (b.role) {
             case botroute::Role::kPress: ++stats_.role_press; break;
@@ -15758,7 +17783,7 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
         }
         r.role = b.role;
         // Component 1: deterministic K=4 corridor variety temperature
-        // (0.0 urgent/paired-wingman, 0.45 TDM/KC/FFA/Infect roam, 0.30 non-urgent objectives/S&D >25 s).
+        // (0.0 urgent/paired-wingman/0%-off, 0.45 TDM/KC/FFA/Infect roam, 0.30 non-urgent objectives/S&D >25 s).
         const bool is_roam_mode =
             (mode_id_ == botmode::MODE_WAR || mode_id_ == botmode::MODE_CONF || mode_id_ == botmode::MODE_DM ||
              mode_id_ == botmode::MODE_GUN || mode_id_ == botmode::MODE_OIC || mode_id_ == botmode::MODE_JUGG ||
@@ -15766,10 +17791,15 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
         const bool pause_split_now =
             (r.cohesion == 0.0f) && buddy_active_flag() &&
             buddy_.should_pause_route_split(bot_ent, buddy_now_u(in.now_ms));
-        if (urgent || is_lane_wingman || pause_split_now) {
+        r.anti_dhl = battlefront_core_on() && sc.enabled && (r.urgency < 0.85f) &&
+                     !is_lane_wingman && !pause_split_now && !is_non_respawn_protected(b, in);
+        if (!sc.enabled || urgent || is_lane_wingman || pause_split_now) {
             r.variety_temp = 0.0f;
         } else {
-            r.variety_temp = is_roam_mode ? 0.45f : 0.30f;
+            const float base_temp = is_roam_mode ? 0.45f : 0.30f;
+            r.variety_temp = (route_spread_pct_ == 50)
+                ? base_temp
+                : detail::clampf(base_temp * sc.variety_scale + sc.variety_bonus, 0.0f, 0.90f);
         }
         // Rule 3 + Component 2: feed raw zone killbox heat, Game-Sense zone_death_weight,
         // 25 s corridor attrition memory, and 4 Hz cached belief watch_exposure across ALL modes!
@@ -15802,8 +17832,10 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
             r.exit_death_weight = exit_w;
         }
         // Pure 3D indoor-tunnel routing discount (-0.15f on enclosed multi-door corridors) for escaping carriers
-        // and non-urgent Role::kFlank wraps > 25 ds (ZERO 2D |rn| coordinate bans!).
+        // and non-urgent Role::kFlank wraps > 25 ds (ZERO 2D |rn| coordinate bans!),
+        // PLUS WS3.2 Fair Counter-Perch pinned-entrance reroute (+2.8f on pinned_red_z, +1.4f on 1-hop neighbors!).
         std::array<float, botroute::kMaxZones> extra_z{};
+        bool any_extra_z = false;
         const uint16_t wd_to_goal = graph_->walk_time_ds(mz, out.target_zone);
         const bool indoor_discount_ok =
             is_escaping_carrier ||
@@ -15819,12 +17851,40 @@ void BrainEngine::update_route(int bot_ent, BotState& b, const BotBrainIn& in, c
                 const uint8_t zu = static_cast<uint8_t>(z);
                 if (sp_excl[z] == 0u && is_enclosed_multi_door(zu)) {
                     extra_z[z] = -0.15f;
+                    any_extra_z = true;
                 }
             }
+        }
+        if (battlefront_flush_on() && in.team != kTeamNone) {
+            const int ow_tctx = detail::team_to_ctx(in.team);
+            if (ow_tctx >= 0) {
+                const auto& slots = overwatch_threats_[static_cast<std::size_t>(ow_tctx)];
+                for (const auto& th : slots) {
+                    if (!th.active || in.now_ms >= th.expire_ms || th.pinned_red_z >= Z) continue;
+                    const uint8_t prz = th.pinned_red_z;
+                    if (prz != mz && prz != out.target_zone) {
+                        extra_z[prz] += 2.8f;
+                        any_extra_z = true;
+                    }
+                    const auto exs = graph_->exit_slice(prz);
+                    for (std::size_t ei = 0u; ei < exs.second; ++ei) {
+                        const uint8_t nb = exs.first[ei].to_zone;
+                        if (nb < Z && nb != mz && nb != out.target_zone && nb != prz) {
+                            extra_z[nb] += 1.4f;
+                            any_extra_z = true;
+                        }
+                    }
+                }
+            }
+        }
+        if (any_extra_z) {
             r.extra_zone_cost = extra_z.data();
         }
         b.route = splitter_.plan(*graph_, r);
         b.route_avoided_fall_dmg = r.avoid_fall_dmg;
+        if (allow_via_arm) {
+            init_via_gate_from_route(b, out.target_zone);
+        }
         r.death_heat = nullptr;
         r.watch_exposure = nullptr;
         r.zone_death_weight = 0.0f;

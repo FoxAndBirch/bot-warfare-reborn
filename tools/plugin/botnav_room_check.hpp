@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // A bot on the move glances through a doorway it passes, but only if an enemy might be in that room.
 //
 // Pure engine-free logic. The only output is a point to look at:
@@ -38,7 +39,7 @@
 namespace botroom {
 
 // The same size as botbody::kBotBodyMaxSlots; the glue asserts it.
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::uint8_t kNoZone = 0xFFu;        // botnav::belief::kNoZone
 constexpr std::uint16_t kUnreachable = 0xFFFFu;  // botnav::btz::kWalkUnreachable
 

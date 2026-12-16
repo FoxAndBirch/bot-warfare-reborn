@@ -115,7 +115,7 @@ bool api_valid_safe(const fastmove::FastMoveApiV2* p) {
 }
 
 fastmove::FastMoveApiV2* resolve_uncached() {
-    const HMODULE mod = GetModuleHandleA("bottickfix.dll");
+    const HMODULE mod = GetModuleHandleA(botnav::hal::GameTraits::kTickfixDllName);
     if (!mod) {
         g_api = nullptr;
         g_mod = nullptr;

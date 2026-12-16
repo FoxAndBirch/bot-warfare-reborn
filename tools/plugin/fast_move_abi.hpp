@@ -18,13 +18,12 @@
 namespace fastmove {
 
 constexpr uint32_t kFastMoveAbiVersion = 2u;
-constexpr uint32_t kFastMoveMaxSlots = 18u;
+constexpr uint32_t kFastMoveMaxSlots = static_cast<uint32_t>(botnav::hal::GameTraits::kMaxClients);
 constexpr uint32_t kFastMoveMaxTail = 512u;
 
-// Movement-only button ownership mask:
-// Executor owns ONLY SPRINT (0x2), PRONE (0x100), CROUCH (0x200), JUMP (0x400).
-// Incoming attack (0x1), ads (0x800), reload, use, melee, frag, smoke survive every piece untouched.
-constexpr uint32_t kMoveBtnMask = 0x2u | 0x100u | 0x200u | 0x400u;
+// Movement-only button ownership mask (sourced from GameTraits::Buttons::kInfantryMoveMask):
+// Executor owns ONLY SPRINT, PRONE, CROUCH, JUMP; attack/ads/reload/use/melee/frag/smoke pass untouched.
+constexpr uint32_t kMoveBtnMask = botnav::hal::GameTraits::Buttons::kInfantryMoveMask;
 
 inline uint32_t merge_move_buttons(uint32_t incoming_buttons, uint32_t exec_buttons) noexcept {
     return (incoming_buttons & ~kMoveBtnMask) | (exec_buttons & kMoveBtnMask);

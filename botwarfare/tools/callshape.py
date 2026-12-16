@@ -77,7 +77,7 @@ PENDING_OPCODES: dict[int, str] = {
 def load_opcodes(header: Path = OPCODES_HDR) -> dict[int, str]:
     """Parse tools/plugin/botnav_opcodes.hpp -> {int_id: op_name} (single source of truth for int opcodes)."""
     if not header.is_file():
-        return dict(PENDING_OPCODES)
+        raise FileNotFoundError(f"required opcode header missing: {header}")
     t = strip_comments(header.read_text(encoding="utf-8", errors="replace"))
     enum_m = re.search(r"enum\s+class\s+BotOp\s*:\s*int\s*\{(.*?)\}\s*;", t, re.S)
     if not enum_m:

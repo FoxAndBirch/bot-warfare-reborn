@@ -394,6 +394,8 @@ addOptions()
 
 	self menu_count( "man_living", 12, "Bots that join the hunt: ", ::bot_persona, "huntbots", getdvarint( "bots_social_hunt_bots" ) );
 
+	self menu_count( "man_living", 13, "Route & flank spread %: ", ::bot_persona, "routespread", getdvarint( "bots_route_spread" ) );
+
 	//
 
 	self menu_page( "man_senses", 6, "Senses" );
@@ -813,6 +815,18 @@ bot_persona( a, b )
 
 			setdvar( "bots_social_hunt_bots", b );
 			self iprintln( "Bots that join the hunt: " + b );
+			break;
+
+		case "routespread":
+			b += 10;
+
+			if ( b > 100 )
+			{
+				b = 0;
+			}
+
+			setdvar( "bots_route_spread", b );
+			self iprintln( "Route & flank spread %: " + b );
 			break;
 
 		case "classchange":
@@ -2391,6 +2405,14 @@ menu_step_back( fn, a, b )
             if ( b < 1 ) b = 3;
             setdvar( "bots_social_hunt_bots", b );
             self iprintln( "Bots that join the hunt: " + b );
+            return;
+        }
+        if ( a == "routespread" )
+        {
+            b -= 10;
+            if ( b < 0 ) b = 100;
+            setdvar( "bots_route_spread", b );
+            self iprintln( "Route & flank spread %: " + b );
             return;
         }
         if ( a == "counterdeaths" )

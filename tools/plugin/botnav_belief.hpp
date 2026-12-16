@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_belief.hpp -- Per-Slot Factored Native Enemy-Belief & Tactical Memory Engine.
 //
 // Tactical zone belief model (factored enemy-belief engine).
@@ -44,8 +45,8 @@
 
 namespace botnav::belief {
 
-constexpr int kMaxEnts = 18;
-constexpr int kMaxContexts = 18;          // Team mode uses [0..1]; FFA uses [0..17]
+constexpr int kMaxEnts = botnav::hal::GameTraits::kMaxClients;
+constexpr int kMaxContexts = botnav::hal::GameTraits::kMaxClients;          // Team mode uses [0..1]; FFA uses [0..17]
 constexpr std::uint32_t kMaxZones = botnav::btz::kMaxZones;  // 255 (0..254)
 constexpr std::uint8_t kNoZone = botnav::btz::kNoZone;       // 0xFF
 constexpr std::uint16_t kNoExit = 0xFFFFu;                   // sentinel for invalid/untracked BTZ exit
@@ -527,13 +528,11 @@ public:
         if (motion_on_ == on) return;
         motion_on_ = on;
         if (!loaded()) return;
-        for (auto& per_ctx : meta_) {
-            for (auto& m : per_ctx) {
-                m.origin_zone = kNoZone;
-                m.origin_ms = -100000;
-                m.from_zone = kNoZone;
-                m.from_ms = -100000;
-            }
+        for (auto& m : meta_) {
+            m.origin_zone = kNoZone;
+            m.origin_ms = -100000;
+            m.from_zone = kNoZone;
+            m.from_ms = -100000;
         }
         rebuild_static_flow();
     }
@@ -548,14 +547,15 @@ public:
         clear_entry_killboxes(-1);
         clear_recent_deaths(-1);
         std::fill(e_vis_.begin(), e_vis_.end(), 0.0f);
+        std::fill(last_cleared_ms_.begin(), last_cleared_ms_.end(), -100000);
+        std::fill(last_heard_shot_.begin(), last_heard_shot_.end(), LastHeardShot{});
+        for (auto& ring : recent_heard_shots_) ring.fill(HeardShotEntry{});
+        recent_heard_head_.fill(0u);
         e_vis_gen_.fill(0u);
         e_vis_ms_.fill(-100000);
-        ++e_vis_epoch_;
-        for (int c = 0; c < num_ctx_; ++c) {
-            for (int e = 0; e < kMaxEnts; ++e) {
-                meta_[static_cast<std::size_t>(c)][static_cast<std::size_t>(e)] = EnemyTrackMeta{};
-            }
-        }
+        bump_all_e_vis_epochs();
+        std::fill(meta_.begin(), meta_.end(), EnemyTrackMeta{});
+        std::fill(personal_know_ms_.begin(), personal_know_ms_.end(), -100000);
         for (int e = 0; e < kMaxEnts; ++e) {
             roster_[static_cast<std::size_t>(e)].alive = false;
             observers_[static_cast<std::size_t>(e)] = ObserverPose{};
@@ -566,6 +566,7 @@ public:
         threat_ring_.clear_all();
 #endif
         last_step_ms_ = -1;
+        ctx_last_step_ms_.fill(-1);
         round_spawn_origin_ = {kNoZone, kNoZone};
         round_spawn_ms_ = {-100000, -100000};
         // preserve corridor_attrition_ & prev_spawn_centroid_ across round restart;
@@ -597,10 +598,16 @@ public:
         centrality_.clear();
         area_weight_.clear();
         area_prior_.clear();
+        meta_.clear();
+        personal_know_ms_.clear();
         e_vis_.clear();
+        last_cleared_ms_.clear();
+        last_heard_shot_.clear();
+        for (auto& ring : recent_heard_shots_) ring.fill(HeardShotEntry{});
+        recent_heard_head_.fill(0u);
         e_vis_gen_.fill(0u);
         e_vis_ms_.fill(-100000);
-        e_vis_epoch_ = 1u;
+        ctx_e_vis_epoch_.fill(1u);
         scratch_next_.clear();
         scratch_surv_.clear();
         scratch_keep_.clear();
@@ -613,6 +620,7 @@ public:
         last_damage_ms_.fill(-100000);
         threat_ring_.clear_all();
         last_step_ms_ = -1;
+        ctx_last_step_ms_.fill(-1);
         round_spawn_origin_ = {kNoZone, kNoZone};
         round_spawn_ms_ = {-100000, -100000};
         stats_ = BeliefStats{};
@@ -623,6 +631,7 @@ public:
         roster_[static_cast<std::size_t>(ent)] = SlotRoster{};
         observers_[static_cast<std::size_t>(ent)] = ObserverPose{};
         last_damage_ms_[static_cast<std::size_t>(ent)] = -100000;
+        clear_heard_shot_all(ent);
         clear_killbox_killer_all(ent);
         zero_enemy_all_contexts(ent);
         if (!teambased_) {
@@ -630,7 +639,6 @@ public:
             clear_context_all(ctx);
         }
         clear_killboxes_if_no_living_enemies();
-        recompute_all_expected();
     }
 
     bool loaded() const noexcept { return graph_ != nullptr && Z_ > 0u; }
@@ -646,7 +654,7 @@ public:
     void set_tact_vantages(bool v) noexcept {
         if (tact_vantages_ == v) return;
         tact_vantages_ = v;
-        ++e_vis_epoch_;
+        bump_all_e_vis_epochs();
     }
     bool tact_vantages() const noexcept { return tact_vantages_; }
     bool vantages_active() const noexcept {
@@ -763,7 +771,6 @@ public:
             if (was_alive || old_team != r.team) {
                 zero_enemy_all_contexts(ent);
                 clear_killboxes_if_no_living_enemies();
-                recompute_all_expected();
             }
             return;
         }
@@ -775,13 +782,13 @@ public:
         if (!was_alive || old_team != r.team) {
             last_damage_ms_[static_cast<std::size_t>(ent)] = -100000;
             init_respawn_priors_for_slot(ent, now_ms);
-            recompute_all_expected();
         }
     }
 
     // Friendly/self observer pose ONLY (updates sight-clearing only for observer's own context).
     void set_observer(int ent, std::uint8_t zone, float yaw_deg, float fov_cos,
-                      bool in_smoke, bool alive, bool flashed = false, bool thermal_ok = false) {
+                      bool in_smoke, bool alive, bool flashed = false, bool thermal_ok = false,
+                      std::int32_t now_ms = -1) {
         if (!loaded() || ent < 0 || ent >= kMaxEnts) return;
         auto& o = observers_[static_cast<std::size_t>(ent)];
         const bool was_alive = o.alive;
@@ -808,7 +815,7 @@ public:
                 o.last_entry_exit_id = ex_id;
                 o.last_entry_to_zone = o.zone;
                 o.last_entry_pos = ex_pos;
-                o.last_entry_ms = (last_step_ms_ >= 0) ? last_step_ms_ : 0;
+                o.last_entry_ms = (now_ms >= 0) ? now_ms : ((last_step_ms_ >= 0) ? last_step_ms_ : 0);
             }
         }
     }
@@ -946,9 +953,8 @@ public:
 
         for (int e = 0; e < kMaxEnts; ++e) {
             if (!is_tracked_living_enemy(team_ctx, e)) continue;
-            float* pe = slot_prob_mut(team_ctx, e);
-            for (std::uint32_t z = 0; z < Z_; ++z) pe[z] = scratch_kernel_[z];
-            auto& m = meta_[static_cast<std::size_t>(team_ctx)][static_cast<std::size_t>(e)];
+            write_prob_slot(team_ctx, e, scratch_kernel_.data());
+            auto& m = meta_at(team_ctx, e);
             m.last_pin_ms = -100000;
             m.last_pin_zone = kNoZone;
             m.origin_zone = first_z;
@@ -996,18 +1002,21 @@ public:
         if (ctx < 0 || !is_tracked_living_enemy(ctx, enemy_ent)) return false;
 
         float* pe = slot_prob_mut(ctx, enemy_ent);
-        std::fill(pe, pe + Z_, 0.0f);
-        pe[observed_zone] = 1.0f;
+        float* exp_out = &expected_[static_cast<std::size_t>(ctx) * Z_];
+        for (std::uint32_t z = 0u; z < Z_; ++z) {
+            const float nv = (z == observed_zone) ? 1.0f : 0.0f;
+            const float ev = exp_out[z] - pe[z] + nv;
+            exp_out[z] = (ev > 0.0f) ? ev : 0.0f;
+            pe[z] = nv;
+        }
 
-        auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(enemy_ent)];
+        auto& m = meta_at(ctx, enemy_ent);
         const std::uint8_t before_zone = m.last_pin_zone;
         const std::int32_t before_ms = m.last_pin_ms;
         m.last_pin_ms = now_ms;
         m.last_pin_zone = observed_zone;
         m.observer_ent = observer_ent;
-        if (observer_ent >= 0 && observer_ent < kMaxEnts) {
-            m.personal_know_ms[static_cast<std::size_t>(observer_ent)] = now_ms;
-        }
+        personal_know_set(ctx, enemy_ent, observer_ent, now_ms);
         m.has_pin_feet = seen_feet && std::isfinite(seen_feet->x) && std::isfinite(seen_feet->y) &&
                          std::isfinite(seen_feet->z);
         if (m.has_pin_feet) m.pin_feet = *seen_feet;
@@ -1041,7 +1050,11 @@ public:
 #endif
 
         ++stats_.pins;
+#ifdef BELIEF_MUTANT_SIGHT_ERASES_FLANKER
         recompute_expected(ctx);
+#else
+        bump_e_vis_epoch(ctx);
+#endif
         return true;
     }
 
@@ -1114,13 +1127,13 @@ public:
         observers_[static_cast<std::size_t>(victim_ent)].last_entry_to_zone = kNoZone;
         observers_[static_cast<std::size_t>(victim_ent)].last_entry_ms = -100000;
         last_damage_ms_[static_cast<std::size_t>(victim_ent)] = -100000;
+        clear_heard_shot_all(victim_ent);
         zero_enemy_all_contexts(victim_ent);
 #ifndef BELIEF_MUTANT_KILLBOX_NO_KILLER_CLEAR
         clear_killbox_killer_all(victim_ent);
 #endif
         clear_killboxes_if_no_living_enemies();
         ++stats_.deaths;
-        recompute_all_expected();
     }
 
     // Honest self-damage notification: taking fire inside an Active Killbox resets survived-dwell clear.
@@ -1194,23 +1207,45 @@ public:
         if (!r.active || r.team == kTeamSpectator) return;
         r.alive = true;
         last_damage_ms_[static_cast<std::size_t>(ent)] = -100000;
+        clear_heard_shot_all(ent);
         init_respawn_priors_for_slot(ent, now_ms);
         ++stats_.respawns;
-        recompute_all_expected();
     }
 
     // Deprecated compatibility no-op so old BNIR BeliefFight records parse and ignore cleanly.
     void on_fight(int /*ctx*/, std::uint8_t /*zone*/, float /*weight*/) noexcept {}
 
-    // --------------------------------------------------------- 4 Hz Update Step
+    // --------------------------------------------------------- 4 Hz Update Step & 5-Tick Staggered Slice (Spec 3)
     void step(std::int32_t now_ms, SmokeBlockedFn smoke_cb = nullptr, void* smoke_user = nullptr);
+    void step_slice(std::int32_t now_ms, int phase_idx, int num_phases,
+                    SmokeBlockedFn smoke_cb = nullptr, void* smoke_user = nullptr);
+
+    // Subtract-before-add single-slot prob_ writer (prevents O(N*Z) spikes and respawn double-counting).
+    void write_prob_slot(int ctx, int ent, const float* new_dist) noexcept {
+        if (!loaded() || ctx < 0 || ctx >= num_ctx_ || ent < 0 || ent >= kMaxEnts || !new_dist) return;
+        float* pe = slot_prob_mut(ctx, ent);
+        float* exp_out = &expected_[static_cast<std::size_t>(ctx) * Z_];
+        const bool counted = is_tracked_living_enemy(ctx, ent);
+        for (std::uint32_t z = 0u; z < Z_; ++z) {
+            const float nv = counted ? new_dist[z] : 0.0f;
+            const float ev = exp_out[z] - pe[z] + nv;
+            exp_out[z] = (ev > 0.0f) ? ev : 0.0f;
+            pe[z] = nv;
+        }
+        bump_e_vis_epoch(ctx);
+    }
+
+    std::uint64_t context_e_vis_epoch(int ctx) const noexcept {
+        return (ctx >= 0 && ctx < kMaxContexts) ? ctx_e_vis_epoch_[static_cast<std::size_t>(ctx)] : 0u;
+    }
+    std::size_t personal_know_bytes() const noexcept { return personal_know_ms_.size() * sizeof(std::int32_t); }
 
     // Heatmap Redesign: O(1) cached clutch-scaled per-zone belief exposure E_vis[ctx][Z] in [0, 1].
     // Uses strictly honest expected_enemies (>= clutch-scaled floor) and fresh admitted sightings (<= 5 s).
     const float* exposure_array(int ctx, std::int32_t now_ms) const noexcept {
         if (!loaded() || ctx < 0 || ctx >= num_ctx_) return nullptr;
         const std::size_t ci = static_cast<std::size_t>(ctx);
-        if (e_vis_gen_[ci] != e_vis_epoch_ ||
+        if (e_vis_gen_[ci] != ctx_e_vis_epoch_[ci] ||
             (!teambased_ && (e_vis_ms_[ci] < 0 || now_ms < e_vis_ms_[ci] || (now_ms - e_vis_ms_[ci]) >= 250))) {
             recompute_exposure_ctx(ctx, now_ms);
         }
@@ -1221,6 +1256,88 @@ public:
         if (z >= Z_) return 0.0f;
         const float* arr = exposure_array(ctx, now_ms);
         return arr ? arr[z] : 0.0f;
+    }
+
+    // Proposal D+ WS2.3: Milliseconds since zone z was last actively cleared by a friendly sightline
+    // (scratch_keep_[z] < 0.25f). Used for Outer-Wing Dead-Zone Curiosity probing (>= 12000 ms).
+    std::int32_t zone_unseen_age_ms(int ctx, std::uint8_t z, std::int32_t now_ms) const noexcept {
+        if (!loaded() || ctx < 0 || ctx >= num_ctx_ || z >= Z_) return 0;
+        const std::size_t off = static_cast<std::size_t>(ctx) * Z_ + z;
+        if (off >= last_cleared_ms_.size()) return 0;
+        const std::int32_t lc = last_cleared_ms_[off];
+        if (lc < 0) return (now_ms >= 0) ? now_ms : 60000;
+        return (now_ms >= lc) ? (now_ms - lc) : 0;
+    }
+
+    // Proposal D+ WS3.2: Strictly fair admitted unsuppressed HeardShot cache (<= 2.0 s) for Counter-Perch Flush.
+    struct LastHeardShot {
+        std::uint8_t zone = kNoZone;
+        std::int32_t ms   = -100000;
+    };
+    struct HeardShotEntry {
+        std::uint8_t zone    = kNoZone;
+        std::int32_t ms      = -100000;
+        std::int16_t subject = -1;
+    };
+    static constexpr std::size_t kHeardShotRingCap = 8u;
+
+    LastHeardShot last_heard_shot(int ctx, int enemy_ent) const noexcept {
+        if (!loaded() || ctx < 0 || ctx >= num_ctx_ || enemy_ent < 0 || enemy_ent >= kMaxEnts) {
+            return LastHeardShot{};
+        }
+        const std::size_t idx = static_cast<std::size_t>(ctx) * static_cast<std::size_t>(kMaxEnts) +
+                                static_cast<std::size_t>(enemy_ent);
+        return (idx < last_heard_shot_.size()) ? last_heard_shot_[idx] : LastHeardShot{};
+    }
+
+    bool find_recent_heard_shot(int ctx, std::int32_t now_ms, std::int32_t max_age_ms,
+                                int subject_or_neg1, std::uint8_t& out_zone,
+                                const Vec3f& victim_origin = Vec3f{},
+                                const Vec3f& vdir_attacker_to_victim = Vec3f{}) const noexcept {
+        out_zone = kNoZone;
+        if (!loaded() || ctx < 0 || ctx >= num_ctx_) return false;
+        // 1) Exact subject match from a loud (unsuppressed) shot explicitly attributed to subject_or_neg1
+        if (subject_or_neg1 >= 0 && subject_or_neg1 < kMaxEnts) {
+            const auto ls = last_heard_shot(ctx, subject_or_neg1);
+            if (ls.zone < Z_ && ls.ms >= 0 && now_ms >= ls.ms && (now_ms - ls.ms) <= max_age_ms) {
+                out_zone = ls.zone;
+                return true;
+            }
+        }
+        // 2) Anonymous heard shots (subject < 0): REQUIRE non-zero incoming damage direction vDir AND
+        //    dot(norm2d(shot_zone - victim_origin), norm2d(-vDir)) >= 0.50 so unrelated gunfire across
+        //    the map can NEVER falsely attribute a hit or leak an unseen shooter!
+        const float vx = -vdir_attacker_to_victim.x;
+        const float vy = -vdir_attacker_to_victim.y;
+        const float vlen2 = vx * vx + vy * vy;
+        const bool have_dir = (vlen2 > 1e-4f);
+        const float inv_vlen = have_dir ? (1.0f / std::sqrt(vlen2)) : 0.0f;
+        const float ux = vx * inv_vlen;
+        const float uy = vy * inv_vlen;
+
+        const auto& ring = recent_heard_shots_[static_cast<std::size_t>(ctx)];
+        std::int32_t best_ms = -1;
+        for (const auto& e : ring) {
+            if (e.zone >= Z_ || e.ms < 0 || now_ms < e.ms || (now_ms - e.ms) > max_age_ms) continue;
+            if (e.subject >= 0) {
+                if (subject_or_neg1 < 0 || e.subject != subject_or_neg1) continue;
+            } else {
+                if (!have_dir || !graph_) continue;
+                const auto* ezd = graph_->zone(e.zone);
+                if (!ezd) continue;
+                const float dx = ezd->center[0] - victim_origin.x;
+                const float dy = ezd->center[1] - victim_origin.y;
+                const float d2 = dx * dx + dy * dy;
+                if (d2 <= 1.0f) continue;
+                const float dot = (dx * ux + dy * uy) / std::sqrt(d2);
+                if (dot < 0.50f) continue;
+            }
+            if (e.ms > best_ms) {
+                best_ms = e.ms;
+                out_zone = e.zone;
+            }
+        }
+        return out_zone < Z_;
     }
 
     int living_enemies_for_context(int ctx) const noexcept {
@@ -1276,7 +1393,7 @@ public:
                                 const TeammateCalloutFilter* filter = nullptr) const noexcept {
         SightingQuery out{};
         if (!loaded() || ctx < 0 || ctx >= num_ctx_ || !is_tracked_living_enemy(ctx, enemy_ent)) return out;
-        const auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(enemy_ent)];
+        const auto& m = meta_at(ctx, enemy_ent);
         if (m.last_pin_ms < 0 || m.last_pin_zone >= Z_) return out;
         const auto* zd = graph_->zone(m.last_pin_zone);
 #ifdef BELIEF_MUTANT_SIGHTING_IS_THE_ZONE_CENTRE
@@ -1386,8 +1503,7 @@ public:
         if (observer_ent >= 0 && observer_ent < kMaxEnts &&
             subject_ent >= 0 && subject_ent < kMaxEnts &&
             is_tracked_living_enemy(ctx, subject_ent)) {
-            meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(subject_ent)]
-                .personal_know_ms[static_cast<std::size_t>(observer_ent)] = now_ms;
+            personal_know_set(ctx, subject_ent, observer_ent, now_ms);
         }
 #endif
         return threat_ring_.record(ctx, kind, botedge::V3{true_pos.x, true_pos.y, true_pos.z},
@@ -1414,7 +1530,7 @@ public:
         std::size_t n = 0u;
         for (int e = 0; e < kMaxEnts && n < cap; ++e) {
             if (!is_tracked_living_enemy(ctx, e)) continue;
-            const auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(e)];
+            const auto& m = meta_at(ctx, e);
             if (m.last_pin_ms < 0 || m.last_pin_zone >= Z_) continue;
             botpush::SightingCue sc{};
             sc.enemy_ent = e;
@@ -1467,7 +1583,7 @@ public:
         if (!motion_on_ || !loaded() || ctx < 0 || ctx >= num_ctx_ || !is_tracked_living_enemy(ctx, enemy_ent)) {
             return kNoZone;
         }
-        const auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(enemy_ent)];
+        const auto& m = meta_at(ctx, enemy_ent);
         if (m.from_zone >= Z_ || m.origin_zone != m.from_zone || now_ms < m.origin_ms ||
             (now_ms - m.origin_ms) > kMomentumWindowMs) {
             return kNoZone;
@@ -2147,12 +2263,6 @@ private:
         int team = kTeamNone;
     };
 
-    static constexpr std::array<std::int32_t, kMaxEnts> make_empty_personal_know() noexcept {
-        std::array<std::int32_t, kMaxEnts> a{};
-        a.fill(-100000);
-        return a;
-    }
-
     struct EnemyTrackMeta {
         std::int32_t last_pin_ms = -100000;
         std::uint8_t last_pin_zone = kNoZone;
@@ -2167,8 +2277,61 @@ private:
         Vec3f pin_vel{};
         std::uint8_t from_zone = kNoZone;      // motion: the zone he was seen to move out of
         std::int32_t from_ms = -100000;        // motion: when he was first seen in the next one
-        std::array<std::int32_t, kMaxEnts> personal_know_ms = make_empty_personal_know();
     };
+
+    EnemyTrackMeta& meta_at(int ctx, int ent) noexcept {
+        return meta_[static_cast<std::size_t>(ctx) * static_cast<std::size_t>(kMaxEnts) +
+                     static_cast<std::size_t>(ent)];
+    }
+
+    const EnemyTrackMeta& meta_at(int ctx, int ent) const noexcept {
+        return meta_[static_cast<std::size_t>(ctx) * static_cast<std::size_t>(kMaxEnts) +
+                     static_cast<std::size_t>(ent)];
+    }
+
+    void reset_meta_slot(int ctx, int ent) noexcept {
+        if (ctx < 0 || ctx >= num_ctx_ || ent < 0 || ent >= kMaxEnts) return;
+        meta_at(ctx, ent) = EnemyTrackMeta{};
+        if (teambased_ && !personal_know_ms_.empty()) {
+            const std::size_t base =
+                (static_cast<std::size_t>(ctx) * static_cast<std::size_t>(kMaxEnts) +
+                 static_cast<std::size_t>(ent)) * static_cast<std::size_t>(kMaxEnts);
+            std::fill_n(&personal_know_ms_[base], static_cast<std::size_t>(kMaxEnts), -100000);
+        }
+    }
+
+    void personal_know_set(int ctx, int enemy_ent, int observer_ent, std::int32_t now_ms) noexcept {
+        if (!teambased_ || personal_know_ms_.empty()) return;
+        if (ctx < 0 || ctx >= num_ctx_ || enemy_ent < 0 || enemy_ent >= kMaxEnts ||
+            observer_ent < 0 || observer_ent >= kMaxEnts) return;
+        const std::size_t idx =
+            (static_cast<std::size_t>(ctx) * static_cast<std::size_t>(kMaxEnts) +
+             static_cast<std::size_t>(enemy_ent)) * static_cast<std::size_t>(kMaxEnts) +
+            static_cast<std::size_t>(observer_ent);
+        personal_know_ms_[idx] = now_ms;
+    }
+
+    std::int32_t personal_know_get(int ctx, int enemy_ent, int observer_ent) const noexcept {
+        if (ctx < 0 || ctx >= num_ctx_ || enemy_ent < 0 || enemy_ent >= kMaxEnts ||
+            observer_ent < 0 || observer_ent >= kMaxEnts) return -100000;
+        if (!teambased_ || personal_know_ms_.empty()) {
+            const auto& m = meta_at(ctx, enemy_ent);
+            return (m.observer_ent == observer_ent) ? m.last_pin_ms : -100000;
+        }
+        const std::size_t idx =
+            (static_cast<std::size_t>(ctx) * static_cast<std::size_t>(kMaxEnts) +
+             static_cast<std::size_t>(enemy_ent)) * static_cast<std::size_t>(kMaxEnts) +
+            static_cast<std::size_t>(observer_ent);
+        return personal_know_ms_[idx];
+    }
+
+    void bump_e_vis_epoch(int ctx) noexcept {
+        if (ctx >= 0 && ctx < kMaxContexts) ++ctx_e_vis_epoch_[static_cast<std::size_t>(ctx)];
+    }
+
+    void bump_all_e_vis_epochs() noexcept {
+        for (int c = 0; c < kMaxContexts; ++c) ++ctx_e_vis_epoch_[static_cast<std::size_t>(c)];
+    }
 
     float* slot_prob_mut(int ctx, int ent) noexcept {
         return &prob_[(static_cast<std::size_t>(ctx) * kMaxEnts + static_cast<std::size_t>(ent)) * Z_];
@@ -2203,8 +2366,14 @@ private:
     void zero_enemy_all_contexts(int ent) noexcept {
         for (int c = 0; c < num_ctx_; ++c) {
             float* pe = slot_prob_mut(c, ent);
-            std::fill(pe, pe + Z_, 0.0f);
-            meta_[static_cast<std::size_t>(c)][static_cast<std::size_t>(ent)] = EnemyTrackMeta{};
+            float* exp_out = &expected_[static_cast<std::size_t>(c) * Z_];
+            for (std::uint32_t z = 0u; z < Z_; ++z) {
+                const float ev = exp_out[z] - pe[z];
+                exp_out[z] = (ev > 0.0f) ? ev : 0.0f;
+                pe[z] = 0.0f;
+            }
+            reset_meta_slot(c, ent);
+            bump_e_vis_epoch(c);
         }
     }
 
@@ -2228,8 +2397,9 @@ private:
         clear_recent_deaths(ctx);
         threat_ring_.clear_context(ctx);
         for (int e = 0; e < kMaxEnts; ++e) {
-            meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(e)] = EnemyTrackMeta{};
+            reset_meta_slot(ctx, e);
         }
+        bump_e_vis_epoch(ctx);
     }
 
     void normalize_slot(int ctx, int ent) noexcept {
@@ -2256,7 +2426,7 @@ private:
             const float* pe = slot_prob(ctx, e);
             for (std::uint32_t z = 0; z < Z_; ++z) exp_out[z] += pe[z];
         }
-        ++e_vis_epoch_;
+        bump_e_vis_epoch(ctx);
     }
 
     void recompute_exposure_ctx(int ctx, std::int32_t now_ms) const noexcept {
@@ -2269,7 +2439,7 @@ private:
         int fresh_n = 0;
         for (int e = 0; e < kMaxEnts; ++e) {
             if (!is_tracked_living_enemy(ctx, e)) continue;
-            const auto& m = meta_[ci][static_cast<std::size_t>(e)];
+            const auto& m = meta_at(ctx, e);
             if (m.last_pin_ms < 0 || m.last_pin_zone >= Z_) continue;
             if (now_ms < m.last_pin_ms || (now_ms - m.last_pin_ms) > kExposureFreshSightMs) continue;
             bool dup = false;
@@ -2308,7 +2478,7 @@ private:
             fresh_z,
             fresh_n,
             out);
-        e_vis_gen_[ci] = e_vis_epoch_;
+        e_vis_gen_[ci] = ctx_e_vis_epoch_[ci];
         e_vis_ms_[ci] = now_ms;
     }
 
@@ -2662,8 +2832,7 @@ private:
     // Honest respawn prior: spreads probability over far-side zones distant from living observers
     // of ctx (uses ONLY friendly/self observer zones + static BTZ graph — never engine spawn picks).
     void init_honest_prior(int ctx, int ent) noexcept {
-        float* pe = slot_prob_mut(ctx, ent);
-        meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(ent)] = EnemyTrackMeta{};
+        reset_meta_slot(ctx, ent);
 
         std::array<std::uint8_t, kMaxEnts> obs_zones{};
         int obs_n = 0;
@@ -2675,7 +2844,7 @@ private:
         }
 
         if (obs_n == 0) {
-            for (std::uint32_t z = 0; z < Z_; ++z) pe[z] = area_prior_[z];
+            write_prob_slot(ctx, ent, area_prior_.data());
             return;
         }
 
@@ -2700,11 +2869,12 @@ private:
             }
             const float vis_w = 1.0f - 0.85f * max_vis;
             const float w = std::max(0.01f, dist_w * vis_w * area_weight_[z]);
-            pe[z] = w;
+            scratch_next_[z] = w;
             sum += w;
         }
         const float inv = (sum > 1e-12f) ? (1.0f / sum) : (1.0f / static_cast<float>(Z_));
-        for (std::uint32_t z = 0; z < Z_; ++z) pe[z] *= inv;
+        for (std::uint32_t z = 0; z < Z_; ++z) scratch_next_[z] *= inv;
+        write_prob_slot(ctx, ent, scratch_next_.data());
     }
 
     void init_respawn_priors_for_slot(int ent, std::int32_t now_ms) noexcept {
@@ -2714,10 +2884,9 @@ private:
                     round_spawn_origin_[static_cast<std::size_t>(c)] < Z_ &&
                     now_ms >= round_spawn_ms_[static_cast<std::size_t>(c)] &&
                     (now_ms - round_spawn_ms_[static_cast<std::size_t>(c)]) <= 8000) {
-                    float* pe = slot_prob_mut(c, ent);
                     const auto& ker = round_spawn_prior_[static_cast<std::size_t>(c)];
-                    for (std::uint32_t z = 0; z < Z_; ++z) pe[z] = ker[z];
-                    auto& m = meta_[static_cast<std::size_t>(c)][static_cast<std::size_t>(ent)];
+                    write_prob_slot(c, ent, ker.data());
+                    auto& m = meta_at(c, ent);
                     m.last_pin_ms = -100000;
                     m.last_pin_zone = kNoZone;
                     m.origin_zone = round_spawn_origin_[static_cast<std::size_t>(c)];
@@ -2762,18 +2931,19 @@ private:
             const float p_bayes = (inv_bsum > 0.0f) ? (scratch_next_[z] * inv_bsum) : (1.0f / static_cast<float>(Z_));
             const float p_cue = scratch_kernel_[z] * inv_ksum;
             const float v = (1.0f - rejuv) * p_bayes + rejuv * p_cue;
-            pe[z] = v;
+            scratch_next_[z] = v;
             sum += v;
         }
         if (sum > 1e-12f) {
             const float inv = 1.0f / sum;
-            for (std::uint32_t z = 0; z < Z_; ++z) pe[z] *= inv;
+            for (std::uint32_t z = 0; z < Z_; ++z) scratch_next_[z] *= inv;
         }
+        write_prob_slot(ctx, ent, scratch_next_.data());
         // Motion: a sound says where somebody is, not which way he came, so it leaves the origin alone.
 #ifndef BELIEF_MUTANT_MOTION_SOUND_PUSHES
         if (motion_on_) return;
 #endif
-        auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(ent)];
+        auto& m = meta_at(ctx, ent);
         m.origin_zone = cue_zone;
         m.origin_ms = now_ms;
     }
@@ -2985,12 +3155,12 @@ private:
         constexpr std::int32_t kRecentTeammatePinWindowMs = 10000;
         for (int e = 0; e < kMaxEnts; ++e) {
             if (!is_tracked_living_enemy(ctx, e)) continue;
-            const auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(e)];
+            const auto& m = meta_at(ctx, e);
             if (m.last_pin_ms < 0 || m.last_pin_zone >= Z_ || m.observer_ent == filter.bot_ent) continue;
             if ((filter.now_ms - m.last_pin_ms) > kRecentTeammatePinWindowMs) continue;
 #ifndef BELIEF_MUTANT_PERSONAL_KNOW_OVERWRITTEN
             if (filter.bot_ent >= 0 && filter.bot_ent < kMaxEnts) {
-                const std::int32_t pk = m.personal_know_ms[static_cast<std::size_t>(filter.bot_ent)];
+                const std::int32_t pk = personal_know_get(ctx, e, filter.bot_ent);
                 if (pk >= 0 && filter.now_ms >= pk && (filter.now_ms - pk) <= kRecentTeammatePinWindowMs) {
                     continue;
                 }
@@ -3085,6 +3255,7 @@ private:
     int num_ctx_ = 0;
     bool teambased_ = true;
     std::int32_t last_step_ms_ = -1;
+    std::array<std::int32_t, kMaxContexts> ctx_last_step_ms_{};
     BeliefStats stats_{};
 
     std::array<SlotRoster, kMaxEnts> roster_{};
@@ -3092,7 +3263,8 @@ private:
     std::array<SmokePlume, kMaxSmokes> smokes_{};
     std::array<std::array<std::uint8_t, kMaxObjectives>, kMaxContexts> obj_zones_{};
     std::array<std::size_t, kMaxContexts> obj_counts_{};
-    std::array<std::array<EnemyTrackMeta, kMaxEnts>, kMaxContexts> meta_{};
+    std::vector<EnemyTrackMeta> meta_;
+    std::vector<std::int32_t> personal_know_ms_;
     botpush::ThreatCueRing threat_ring_{};
 
     // Contiguous flat arrays (cache-friendly, zero map/unordered_map COFF bloat)
@@ -3116,9 +3288,21 @@ private:
     std::vector<float> area_prior_;     // [Z_] W5 normalized area-weighted baseline distribution
     std::array<std::int32_t, kMaxEnts> last_damage_ms_{};
     mutable std::vector<float> e_vis_;  // [num_ctx_ * Z_] cached unified clutch-scaled E_vis in [0, 1]
+    std::vector<std::int32_t> last_cleared_ms_;       // [num_ctx_ * Z_] last ms when scratch_keep_[z] < 0.25f
+    std::vector<LastHeardShot> last_heard_shot_;      // [num_ctx_ * kMaxEnts] admitted unsuppressed HeardShot per enemy
+    std::array<std::array<HeardShotEntry, kHeardShotRingCap>, kMaxContexts> recent_heard_shots_{};
+    std::array<std::size_t, kMaxContexts> recent_heard_head_{};
+    void clear_heard_shot_all(int ent) noexcept {
+        if (ent < 0 || ent >= kMaxEnts || last_heard_shot_.empty()) return;
+        for (int c = 0; c < num_ctx_; ++c) {
+            const std::size_t idx = static_cast<std::size_t>(c) * static_cast<std::size_t>(kMaxEnts) +
+                                    static_cast<std::size_t>(ent);
+            if (idx < last_heard_shot_.size()) last_heard_shot_[idx] = LastHeardShot{};
+        }
+    }
     mutable std::array<std::uint64_t, kMaxContexts> e_vis_gen_{};
     mutable std::array<std::int32_t, kMaxContexts> e_vis_ms_{};
-    std::uint64_t e_vis_epoch_ = 1u;
+    std::array<std::uint64_t, kMaxContexts> ctx_e_vis_epoch_{};
 
     // Precomputed static flow per context
     std::vector<float> exit_base_w_;    // [num_ctx_ * E]
@@ -3200,10 +3384,22 @@ bool BeliefEngine::on_map_init(const botnav::btz::BtzGraph* graph, bool teambase
     exit_killbox_total_.assign(static_cast<std::size_t>(num_ctx_) * E_, 0.0f);
     clear_entry_killboxes(-1);
     clear_recent_deaths(-1);
+    meta_.assign(static_cast<std::size_t>(num_ctx_) * static_cast<std::size_t>(kMaxEnts), EnemyTrackMeta{});
+    if (teambased_) {
+        personal_know_ms_.assign(
+            static_cast<std::size_t>(num_ctx_) * static_cast<std::size_t>(kMaxEnts) * static_cast<std::size_t>(kMaxEnts),
+            -100000);
+    } else {
+        personal_know_ms_.clear();
+    }
     e_vis_.assign(ctx_z_n, 0.0f);
+    last_cleared_ms_.assign(ctx_z_n, -100000);
+    last_heard_shot_.assign(static_cast<std::size_t>(num_ctx_) * static_cast<std::size_t>(kMaxEnts), LastHeardShot{});
+    for (auto& ring : recent_heard_shots_) ring.fill(HeardShotEntry{});
+    recent_heard_head_.fill(0u);
     e_vis_gen_.fill(0u);
     e_vis_ms_.fill(-100000);
-    e_vis_epoch_ = 1u;
+    ctx_e_vis_epoch_.fill(1u);
     scratch_next_.assign(Z_, 0.0f);
     scratch_surv_.assign(Z_, 1.0f);
     scratch_keep_.assign(Z_, 1.0f);
@@ -3220,9 +3416,6 @@ bool BeliefEngine::on_map_init(const botnav::btz::BtzGraph* graph, bool teambase
 
     for (int c = 0; c < kMaxContexts; ++c) {
         obj_counts_[static_cast<std::size_t>(c)] = 0;
-        for (int e = 0; e < kMaxEnts; ++e) {
-            meta_[static_cast<std::size_t>(c)][static_cast<std::size_t>(e)] = EnemyTrackMeta{};
-        }
     }
     for (int e = 0; e < kMaxEnts; ++e) {
         roster_[static_cast<std::size_t>(e)] = SlotRoster{};
@@ -3232,6 +3425,7 @@ bool BeliefEngine::on_map_init(const botnav::btz::BtzGraph* graph, bool teambase
     clear_smokes();
     threat_ring_.clear_all();
     last_step_ms_ = -1;
+    ctx_last_step_ms_.fill(-1);
     round_spawn_origin_ = {kNoZone, kNoZone};
     round_spawn_ms_ = {-100000, -100000};
 
@@ -3285,18 +3479,28 @@ bool BeliefEngine::on_cue(int observer_ent, CueKind kind, std::uint8_t cue_zone,
     const float inv_ksum = (k_sum > 1e-6f) ? (1.0f / k_sum) : 1.0f;
 
     // Case 1: Attributed cue (identifies a specific living enemy slot)
+    if (kind == CueKind::HeardShot && ctx >= 0 && ctx < num_ctx_) {
+        auto& head = recent_heard_head_[static_cast<std::size_t>(ctx)];
+        recent_heard_shots_[static_cast<std::size_t>(ctx)][head % kHeardShotRingCap] =
+            HeardShotEntry{cue_zone, now_ms, static_cast<std::int16_t>(subject_ent_or_neg1)};
+        head = (head + 1u) % kHeardShotRingCap;
+        if (subject_ent_or_neg1 >= 0 && subject_ent_or_neg1 < kMaxEnts &&
+            is_tracked_living_enemy(ctx, subject_ent_or_neg1)) {
+            const std::size_t idx = static_cast<std::size_t>(ctx) * static_cast<std::size_t>(kMaxEnts) +
+                                    static_cast<std::size_t>(subject_ent_or_neg1);
+            if (idx < last_heard_shot_.size()) {
+                last_heard_shot_[idx] = LastHeardShot{cue_zone, now_ms};
+            }
+        }
+    }
     if (subject_ent_or_neg1 >= 0 && subject_ent_or_neg1 < kMaxEnts) {
         if (!is_tracked_living_enemy(ctx, subject_ent_or_neg1)) {
             ++stats_.cues;
             return false;
         }
         apply_cue_kernel_to_slot(ctx, subject_ent_or_neg1, cue_zone, alpha, beta, inv_ksum, now_ms);
-        if (observer_ent >= 0 && observer_ent < kMaxEnts) {
-            meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(subject_ent_or_neg1)]
-                .personal_know_ms[static_cast<std::size_t>(observer_ent)] = now_ms;
-        }
+        personal_know_set(ctx, subject_ent_or_neg1, observer_ent, now_ms);
         ++stats_.cues;
-        recompute_expected(ctx);
         return true;
     }
 
@@ -3306,7 +3510,7 @@ bool BeliefEngine::on_cue(int observer_ent, CueKind kind, std::uint8_t cue_zone,
     int cand_count = 0;
     for (int e = 0; e < kMaxEnts; ++e) {
         if (!is_tracked_living_enemy(ctx, e)) continue;
-        const auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(e)];
+        const auto& m = meta_at(ctx, e);
         // Skip enemies freshly pinned right now in a far zone (we literally see them elsewhere!)
         if (m.last_pin_ms >= 0 && (now_ms - m.last_pin_ms) <= 350 &&
             m.last_pin_zone < Z_ && scratch_kernel_[m.last_pin_zone] < 0.05f) {
@@ -3333,7 +3537,6 @@ bool BeliefEngine::on_cue(int observer_ent, CueKind kind, std::uint8_t cue_zone,
     }
 
     ++stats_.cues;
-    recompute_expected(ctx);
     return true;
 }
 
@@ -3341,34 +3544,63 @@ bool BeliefEngine::on_cue(int observer_ent, CueKind kind, std::uint8_t cue_zone,
 inline
 #endif
 void BeliefEngine::step(std::int32_t now_ms, SmokeBlockedFn smoke_cb, void* smoke_user) {
+    step_slice(now_ms, 0, 1, smoke_cb, smoke_user);
+}
+
+#if !defined(BOTNAV_USE_SPLIT_TU)
+inline
+#endif
+void BeliefEngine::step_slice(std::int32_t now_ms, int phase_idx, int num_phases,
+                              SmokeBlockedFn smoke_cb, void* smoke_user) {
     if (!loaded()) return;
-    float dt_sec = static_cast<float>(kDefaultStepMs) * 0.001f;
-    if (last_step_ms_ >= 0 && now_ms > last_step_ms_) {
-        dt_sec = detail::clampf(static_cast<float>(now_ms - last_step_ms_) * 0.001f, 0.05f, 1.0f);
-    }
+    const int eff_phases = (num_phases > 1) ? num_phases : 1;
+    const int eff_phase = ((phase_idx % eff_phases) + eff_phases) % eff_phases;
     last_step_ms_ = now_ms;
     expire_smokes(now_ms);
 
-    const float dt_ratio = dt_sec / 0.25f;
 #ifdef BELIEF_MUTANT_KILLBOX_FFA_FAST_DECAY
     const float kb_hl = kKillboxHalfLifeTeamSec;
 #else
     const float kb_hl = teambased_ ? kKillboxHalfLifeTeamSec : kKillboxHalfLifeFfaSec;
 #endif
-    const float kb_decay = std::pow(0.5f, dt_sec / kb_hl);
 
     for (int ctx = 0; ctx < num_ctx_; ++ctx) {
-        // Skip inactive FFA contexts to keep 18-slot CPU well under budget
+        if (eff_phases > 1) {
+            if (teambased_) {
+                const int target_phase = (ctx == 0) ? 0 : (eff_phases / 2);
+                if (eff_phase != target_phase) continue;
+            } else {
+                if ((ctx % eff_phases) != eff_phase) continue;
+            }
+        }
+        // Skip inactive FFA contexts to keep 64-slot CPU well under budget
         if (!teambased_ && (!roster_[static_cast<std::size_t>(ctx)].active ||
                             !roster_[static_cast<std::size_t>(ctx)].alive)) {
             continue;
         }
+
+        const std::int32_t prev_ms = ctx_last_step_ms_[static_cast<std::size_t>(ctx)];
+        float dt_sec = static_cast<float>(kDefaultStepMs) * 0.001f;
+        if (prev_ms >= 0 && now_ms > prev_ms) {
+            dt_sec = detail::clampf(static_cast<float>(now_ms - prev_ms) * 0.001f, 0.05f, 1.0f);
+        }
+        ctx_last_step_ms_[static_cast<std::size_t>(ctx)] = now_ms;
+        const float dt_ratio = dt_sec / 0.25f;
+        const float kb_decay = std::pow(0.5f, dt_sec / kb_hl);
 
         // 1. Update Active Killboxes: 0-enemy instant clear, survived-dwell clear, mode-scaled decay
         step_killboxes_ctx(ctx, dt_sec, kb_decay, now_ms);
 
         // 2. Precompute combined single-pass crouch-safe clearing keep[B] ONCE for ctx
         const bool any_clear = build_context_keep_mask(ctx, dt_sec, now_ms, smoke_cb, smoke_user);
+        if (any_clear && !last_cleared_ms_.empty()) {
+            std::int32_t* lc_row = &last_cleared_ms_[static_cast<std::size_t>(ctx) * Z_];
+            for (std::uint32_t z = 0u; z < Z_; ++z) {
+                if (scratch_keep_[z] < 0.25f) {
+                    lc_row[z] = now_ms;
+                }
+            }
+        }
 
         // 3. Advance each living enemy e in ctx: Exit Flow -> Single-Pass Bayes Clear
         float* exp_out = &expected_[static_cast<std::size_t>(ctx) * Z_];
@@ -3376,7 +3608,7 @@ void BeliefEngine::step(std::int32_t now_ms, SmokeBlockedFn smoke_cb, void* smok
 
         for (int e = 0; e < kMaxEnts; ++e) {
             if (!is_tracked_living_enemy(ctx, e)) continue;
-            auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(e)];
+            auto& m = meta_at(ctx, e);
             float* pe = slot_prob_mut(ctx, e);
 
             const bool fresh_pin = (m.last_pin_ms >= 0) && ((now_ms - m.last_pin_ms) < kPinHoldMs);
@@ -3400,12 +3632,8 @@ void BeliefEngine::step(std::int32_t now_ms, SmokeBlockedFn smoke_cb, void* smok
                 exp_out[z] += pe[z];
             }
         }
-    }
-    ++e_vis_epoch_;
-    // Team modes (<= 2 contexts): refresh cached E_vis[ctx][Z] at end of 4 Hz step;
-    // 18-context FFA: leave lazy on-demand per querying bot via exposure_array().
-    if (teambased_) {
-        for (int ctx = 0; ctx < num_ctx_; ++ctx) {
+        bump_e_vis_epoch(ctx);
+        if (teambased_) {
             recompute_exposure_ctx(ctx, now_ms);
         }
     }
@@ -3944,7 +4172,7 @@ float BeliefEngine::projected_moving_arrival(int ctx, std::uint8_t target_zone,
 
     for (int e = 0; e < kMaxEnts; ++e) {
         if (!is_tracked_living_enemy(ctx, e)) continue;
-        const auto& m = meta_[static_cast<std::size_t>(ctx)][static_cast<std::size_t>(e)];
+        const auto& m = meta_at(ctx, e);
         if (m.last_pin_zone >= Z_ || m.last_pin_ms < 0 || now_ms < m.last_pin_ms) continue;
         const std::uint8_t cur_z = m.last_pin_zone;
         if (cur_z == target_zone) continue;
@@ -3971,7 +4199,7 @@ float BeliefEngine::projected_moving_arrival(int ctx, std::uint8_t target_zone,
         if (filter != nullptr && filter->enabled && m.observer_ent != filter->bot_ent) {
             bool allowed = false;
             if (filter->bot_ent >= 0 && filter->bot_ent < kMaxEnts) {
-                const std::int32_t pk = m.personal_know_ms[static_cast<std::size_t>(filter->bot_ent)];
+                const std::int32_t pk = personal_know_get(ctx, e, filter->bot_ent);
                 if (pk >= 0 && now_ms >= pk && (now_ms - pk) <= kMotionHoldMs) {
                     allowed = true;
                 }

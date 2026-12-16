@@ -31,7 +31,7 @@ int level_time() { return *reinterpret_cast<const volatile int*>(0x01C6D980); }
 namespace polyg {
 
 #ifndef BOTNAV_PLUGIN_API_INCLUDED
-constexpr int kSlots = 18;           // client entity numbers (IW5 has at most 18 clients); a bot is a client
+constexpr int kSlots = botnav::hal::GameTraits::kMaxClients;           // client entity numbers (IW5 has at most 18 clients); a bot is a client
 #endif
 constexpr int kLogCalls = 32;        // the first calls of each level each write a line
 
@@ -51,6 +51,11 @@ Slot pg_slot[kSlots];
 long pg_calls = 0, pg_refused = 0, pg_routes = 0, pg_routes_found = 0;
 bool pg_debug = false;          // bots_nav_poly_debug at the level's start: print every Q3 move-on
 botnav::poly::PlanBudget pg_budget;
+bool pg_budget_user_override = false;
+void pg_set_scale_lod_budget(bool lod_active) {
+    if (pg_budget_user_override) return;
+    pg_budget.budget_us = lod_active ? 3000 : 10000;
+}
 long long pg_route_us = 0, pg_route_worst = 0;
 long pg_shapes = 0, pg_shapes_found = 0;   // Q13 searches made (after the arguments held) and routes found
 long long pg_shape_us = 0, pg_shape_worst = 0;
@@ -170,6 +175,10 @@ void botnav_poly_level_start() {
     ++pg_level;
     pg_calls = pg_refused = pg_routes = pg_routes_found = 0;
     pg_budget = botnav::poly::PlanBudget{};
+    pg_budget_user_override = false;
+    if constexpr (botnav::hal::GameTraits::kMaxClients > 18) {
+        pg_budget.budget_us = 3000;
+    }
     pg_route_us = pg_route_worst = 0;
     pg_shapes = pg_shapes_found = 0;
     pg_shape_us = pg_shape_worst = 0;
@@ -184,7 +193,10 @@ void botnav_poly_level_start() {
         // 100..100000 us: 10 ms budget ceiling.
         const char* bu = Dvar_GetString("bots_nav_poly_budget_us", "");
         const long v = bu && bu[0] ? std::strtol(bu, nullptr, 10) : 0;
-        if (v >= 100 && v <= 100000) pg_budget.budget_us = v;
+        if (v >= 100 && v <= 100000) {
+            pg_budget.budget_us = v;
+            pg_budget_user_override = true;
+        }
         const char* fm_d = Dvar_GetString("bots_fast_move", "0");
         const bool want_ls = (fm_d && std::strcmp(fm_d, "1") == 0);
         pg_poly.set_line_start_enabled(want_ls);

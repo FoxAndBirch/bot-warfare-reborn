@@ -37,6 +37,7 @@ enum class Subsystem : int {
     kBtc1,
     kBsk1,
     kRng,
+    kPersona,
 };
 
 enum class BotOp : int {
@@ -212,6 +213,11 @@ enum class BotOp : int {
 
     // 695: Lab-only RNG twin
     kRngV1                    = 695,
+
+    // 700..709: Unified C++ Difficulty + Personality + Name-Lean + Mood engine (Spec 2 Stage 2)
+    kPersonaAssignV1          = 700,
+    kPersonaMoodEventV1       = 701,
+    kPersonaResetMatchV1      = 702,
 };
 
 struct OpEntry {
@@ -389,12 +395,17 @@ inline constexpr auto kOpTable = std::to_array<OpEntry>({
 
     // 695: Lab-only RNG twin
     {BotOp::kRngV1,                    Subsystem::kRng,        "rng_v1"},
+
+    // 700..702: Unified C++ Persona + Difficulty
+    {BotOp::kPersonaAssignV1,          Subsystem::kPersona,    "persona_assign_v1"},
+    {BotOp::kPersonaMoodEventV1,       Subsystem::kPersona,    "persona_mood_event_v1"},
+    {BotOp::kPersonaResetMatchV1,      Subsystem::kPersona,    "persona_reset_match_v1"},
 });
 
 namespace detail {
 
 constexpr int kMinOpId = 100;
-constexpr int kMaxOpId = 699;
+constexpr int kMaxOpId = 709;
 constexpr std::size_t kLutSize = static_cast<std::size_t>(kMaxOpId - kMinOpId + 1);
 
 struct LutSlot {

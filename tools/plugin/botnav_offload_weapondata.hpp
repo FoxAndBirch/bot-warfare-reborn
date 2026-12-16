@@ -31,6 +31,8 @@
 // marker, refuses the whole table with its reason.
 #pragma once
 
+#include "hal/game_traits.hpp"
+
 #include <cerrno>
 #include <cmath>
 #include <cstdlib>
@@ -38,6 +40,7 @@
 #include <map>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -214,8 +217,126 @@ inline std::vector<std::string> tokens(const std::string& raw) {
     return out;
 }
 
+// Normalize a live WaW (T4) weapon asset name to its calibration row key (matches _bot_weapondata_t4.gsc):
+//   - gl_<base>_mp / gl_<base> -> <base> (all 6 rifle-grenade assets)
+//   - <base>_bipod_{stand,crouch,prone}_mp -> <base> (with type99_lmg -> type99lmg; all 18 deployed bipods)
+//   - preserves the 5 *_scoped bolt-action/Garand rows verbatim
+//   - strips single trailing WaW attachment suffix (_silenced, _aperture, _bigammo, _flash, _bayonet,
+//     _telescopic, _bipod, _grip, _sawoff, _gl)
+//   - zero "iw5_" prefix assumption.
+inline std::string normalize_t4_weapon_key(std::string_view raw) {
+    if (raw.empty()) return {};
+    std::string s;
+    s.reserve(raw.size());
+    for (const char c : raw) {
+        s.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+
+    auto ends_with = [](const std::string& str, std::string_view suf) -> bool {
+        return str.size() > suf.size() &&
+               str.compare(str.size() - suf.size(), suf.size(), suf.data(), suf.size()) == 0;
+    };
+
+    if (ends_with(s, "_mp")) {
+        s.resize(s.size() - 3u);
+    }
+
+    if (s.size() > 3u && s.compare(0u, 3u, "gl_") == 0) {
+        s.erase(0u, 3u);
+        return s;
+    }
+
+    static constexpr std::string_view kBipodSufs[3] = {
+        "_bipod_stand", "_bipod_crouch", "_bipod_prone",
+    };
+    for (const std::string_view bs : kBipodSufs) {
+        if (ends_with(s, bs)) {
+            s.resize(s.size() - bs.size());
+            if (s == "type99_lmg") return "type99lmg";
+            return s;
+        }
+    }
+
+    if (s == "kar98k_scoped" || s == "mosinrifle_scoped" || s == "type99rifle_scoped" ||
+        s == "springfield_scoped" || s == "m1garand_scoped") {
+        return s;
+    }
+
+    static constexpr std::string_view kAttSufs[10] = {
+        "_silenced", "_aperture", "_bigammo", "_flash", "_bayonet",
+        "_telescopic", "_bipod", "_grip", "_sawoff", "_gl",
+    };
+    for (const std::string_view suf : kAttSufs) {
+        if (ends_with(s, suf)) {
+            s.resize(s.size() - suf.size());
+            return s;
+        }
+    }
+
+    return s;
+}
+
+inline const Row* find_row(const Table& t, const std::string& raw) {
+#ifdef BOTNAV_GAME_T4
+    if (raw.empty()) return nullptr;
+    // Carbon Catch #7: check exact lowercased <stem_with_att> (incl. gl_* / *_bipod_* / *_silenced / *_flash /
+    // *_sawoff / *_bigammo / *_telescopic / *_grip / *_scoped) in t.rows FIRST before falling back to stripped base key.
+    std::string stem;
+    stem.reserve(raw.size());
+    for (const char c : raw) {
+        stem.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    if (stem.size() > 3u && stem.compare(stem.size() - 3u, 3u, "_mp", 3u) == 0) {
+        stem.resize(stem.size() - 3u);
+    }
+    if (!stem.empty()) {
+        for (const Row& r : t.rows) {
+            if (r.name == stem) return &r;
+        }
+    }
+    const std::string key = normalize_t4_weapon_key(raw);
+    if (key.empty() || key == stem) return nullptr;
+    for (const Row& r : t.rows) {
+        if (r.name == key) return &r;
+    }
+    return nullptr;
+#else
+    for (const Row& r : t.rows) {
+        if (r.name == raw) return &r;
+    }
+    const std::vector<std::string> tk = tokens(raw);
+    if (tk.size() >= 2 && tk[0] == "iw5") {
+        for (const Row& r : t.rows) {
+            if (r.name == tk[1]) return &r;
+        }
+    }
+    return nullptr;
+#endif
+}
+
 inline const std::vector<Num>* lookup(const std::map<std::string, Gun>& guns, const std::map<std::string, int>& bits,
                                       const std::string& raw) {
+#ifdef BOTNAV_GAME_T4
+    const std::string gun = normalize_t4_weapon_key(raw);
+    if (gun.empty()) return nullptr;
+    std::string lower_raw;
+    lower_raw.reserve(raw.size());
+    for (const char c : raw) {
+        lower_raw.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : c);
+    }
+    const std::vector<std::string> tk = tokens(lower_raw);
+    int m = 0;
+    for (const std::string& tok : tk) {
+        const auto b = bits.find(tok);
+        if (b != bits.end()) m |= b->second;
+    }
+    const auto g = guns.find(gun);
+    if (g == guns.end()) return nullptr;
+    for (const Pick& p : g->second.picks) {
+        if ((m & g->second.mask) == p.want) return &p.v;
+    }
+    return nullptr;
+#else
     const std::vector<std::string> tk = tokens(raw);
     if (tk.size() < 2 || tk[0] != "iw5") return nullptr;
     int m = 0;
@@ -229,6 +350,7 @@ inline const std::vector<Num>* lookup(const std::map<std::string, Gun>& guns, co
         if ((m & g->second.mask) == p.want) return &p.v;
     }
     return nullptr;
+#endif
 }
 
 inline const std::vector<Num>* kick(const Table& t, const std::string& raw) { return lookup(t.kick, t.kick_bits, raw); }
@@ -268,24 +390,32 @@ inline std::vector<std::string> mod_botcal_candidates(const std::string& fs_game
                                                       const std::string& dll_dir) {
     std::vector<std::string> out;
     std::string slug;
-    if (!is_safe_mod_fs_game(fs_game, &slug)) return out;
+    const bool has_mod = !fs_game.empty();
+    if (has_mod) {
+        if (!is_safe_mod_fs_game(fs_game, &slug)) return out;
+    }
+#ifndef BOTNAV_GAME_T4
+    else {
+        return out;
+    }
+#endif
 
     auto trim_slash = [](std::string s) {
         while (!s.empty() && (s.back() == '\\' || s.back() == '/')) s.pop_back();
         return s;
     };
-    auto add_unique = [&](const std::string& root) {
+    std::vector<std::string> roots;
+    auto add_root = [&](const std::string& root) {
         const std::string base = trim_slash(root);
         if (base.empty()) return;
-        const std::string p = base + "\\mods\\" + slug + "\\botcal.dat";
-        for (const std::string& existing : out) {
-            if (existing == p) return;
+        for (const std::string& existing : roots) {
+            if (existing == base) return;
         }
-        out.push_back(p);
+        roots.push_back(base);
     };
 
-    if (!fs_homepath.empty()) add_unique(fs_homepath);
-    if (!fs_basepath.empty()) add_unique(fs_basepath);
+    if (!fs_homepath.empty()) add_root(fs_homepath);
+    if (!fs_basepath.empty()) add_root(fs_basepath);
     if (!dll_dir.empty()) {
         std::string d = trim_slash(dll_dir);
         const std::size_t sep = d.find_last_of("\\/");
@@ -296,11 +426,29 @@ inline std::vector<std::string> mod_botcal_candidates(const std::string& fs_game
             }
             if (tail == "plugins") {
                 const std::string parent = d.substr(0u, sep);
-                add_unique(parent + "\\storage\\iw5");
-                add_unique(parent);
+                add_root(parent + "\\storage\\" + std::string(botnav::hal::GameTraits::kGameTag));
+                add_root(parent);
             }
         }
     }
+
+    auto add_path = [&](const std::string& p) {
+        for (const std::string& existing : out) {
+            if (existing == p) return;
+        }
+        out.push_back(p);
+    };
+
+    if (has_mod) {
+        for (const std::string& base : roots) {
+            add_path(base + "\\mods\\" + slug + "\\botcal.dat");
+        }
+    }
+#ifdef BOTNAV_GAME_T4
+    for (const std::string& base : roots) {
+        add_path(base + "\\raw\\botcal.dat");
+    }
+#endif
     return out;
 }
 
@@ -323,9 +471,11 @@ inline ModLoadStatus load_mod_botcal_dat(const std::string& fs_game,
     out_path.clear();
     out_why.clear();
     if (out_bytes) *out_bytes = -1;
+#ifndef BOTNAV_GAME_T4
     if (fs_game.empty()) return ModLoadStatus::kNotApplicable;
+#endif
     std::string slug;
-    if (!is_safe_mod_fs_game(fs_game, &slug)) {
+    if (!fs_game.empty() && !is_safe_mod_fs_game(fs_game, &slug)) {
         out_why = "unsafe fs_game";
         return ModLoadStatus::kUnsafeFsGame;
     }

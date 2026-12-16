@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_ear.hpp -- Noise v2 pure engine-free C+20 native ear core.
 //
 // Zero Windows, IW5 engine, or BeliefEngine headers/dependencies so ear_selftest.py can compile and
@@ -18,8 +19,12 @@
 
 namespace botear {
 
-constexpr int kMaxEnts = 18;
+constexpr int kMaxEnts = botnav::hal::GameTraits::kMaxClients;
+#ifdef BOTNAV_GAME_T4
+constexpr std::size_t kMaskRingCap = 64u;
+#else
 constexpr std::size_t kMaskRingCap = 16u;
+#endif
 
 // Verified IW5 engine playerState_t pm_flags (disassembly verified).
 // Note: IW5 itself clears kPmFlagAdsWalk (0x40u) when specialty_stalker is active, so testing
@@ -28,13 +33,13 @@ constexpr std::uint32_t kPmFlagProne     = 0x1u;
 constexpr std::uint32_t kPmFlagCrouch    = 0x2u;
 constexpr std::uint32_t kPmFlagMantle    = 0x4u;
 constexpr std::uint32_t kPmFlagLadder    = 0x8u;
-constexpr std::uint32_t kPmFlagAdsWalk   = 0x40u;
+constexpr std::uint32_t kPmFlagAdsWalk   = botnav::hal::GameTraits::PmFlags::kAdsWalk;
 constexpr std::uint32_t kPmFlagQuietMask = kPmFlagCrouch | kPmFlagAdsWalk;  // 0x42u
-constexpr std::uint32_t kPmFlagSprint    = 0x4000u;
+constexpr std::uint32_t kPmFlagSprint    = botnav::hal::GameTraits::PmFlags::kSprinting;
 
-// Verified IW5 perk bits read into PlayerSnap every frame (noise-v2.md Sec 3.1).
-constexpr std::uint32_t kPerk0DeadSilence = 0x20000000u;  // specialty_quieter
-constexpr std::uint32_t kPerk1SitrepPro   = 0x80u;        // specialty_selectivehearing
+// Verified per-game perk bits read into PlayerSnap every frame (noise-v2.md Sec 3.1).
+constexpr std::uint32_t kPerk0DeadSilence = botnav::hal::GameTraits::EarPerks::kDeadSilence;  // specialty_quieter
+constexpr std::uint32_t kPerk1SitrepPro   = botnav::hal::GameTraits::EarPerks::kSitrepPro;    // specialty_selectivehearing
 
 // 20 Hz vertical-drop / hop landing latch parameters (noise-v2.md Sec 3.1).
 constexpr float kLandDropMinU        = 24.0f;

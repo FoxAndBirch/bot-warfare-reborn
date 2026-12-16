@@ -27,6 +27,7 @@
 namespace beliefg {
 
 constexpr std::int32_t kStepCadenceMs = 250;         // 4 Hz update cadence
+constexpr int          kStaggerPhases = 5;           // 5-tick staggered slice at 20 Hz for >18p lobbies
 constexpr std::int32_t kObsEyesFreshMs = 150;        // observer must have ticked eyes_tick_v2 within 150 ms
 constexpr std::size_t  kMaxReplayFrames = 2400u;     // 10 min @ 4 Hz (keeps JSON well under 32 MB cap)
 constexpr std::size_t  kMaxPendingEvents = 32u;
@@ -38,6 +39,8 @@ bool g_round_restart_pending = false;  // Preserves S&D corridor_attrition_ acro
 bool g_log_post_prior_att = false;     // Emits 1-line post-prior carryover status once in Round 2+
 std::uint32_t g_sync_flags = 0u;
 std::int32_t g_last_step_ms = -1;
+std::int32_t g_last_slice_ms = -1;
+int g_step_phase = 0;
 std::uint32_t g_replay_seq = 0u;
 
 std::array<std::int32_t, botnav::belief::kMaxEnts> g_last_eyes_tick_ms{};
@@ -172,6 +175,8 @@ void reset_all_slot_caches() {
     for (int i = 0; i < botnav::belief::kMaxEnts; ++i) reset_slot_cache(i);
     for (auto& s : g_smokes) s = LocalSmoke{};
     g_last_step_ms = -1;
+    g_last_slice_ms = -1;
+    g_step_phase = 0;
     g_pending_pins.clear();
     g_pending_cues.clear();
 }
@@ -856,8 +861,54 @@ void trace_belief_on_frame_sync(std::int32_t now_ms, std::uint32_t sync_flags) {
         g_log_post_prior_att = false;
         emit_attrition_carryover_log("active", g_map);
     }
-    if (prematch_done && !game_ended &&
-        (g_last_step_ms < 0 || now_ms < g_last_step_ms || (now_ms - g_last_step_ms) >= kStepCadenceMs)) {
+    if constexpr (botnav::hal::GameTraits::kMaxClients > 18) {
+        if (prematch_done && !game_ended && (g_last_slice_ms < 0 || now_ms != g_last_slice_ms)) {
+            if (g_last_slice_ms < 0 || now_ms < g_last_slice_ms) g_step_phase = 0;
+            const int phase = g_step_phase;
+            g_step_phase = (g_step_phase + 1) % kStaggerPhases;
+            g_last_slice_ms = now_ms;
+
+            // Phase-filtered observer projection (Spec 3 Pillar A.2):
+            // Team mode projects only the active team on its phase (0=Axis, 2=Allies);
+            // FFA projects only the ~12-13 contexts matching (i % 5 == phase).
+            const bool active_phase = !teambased || (phase == 0) || (phase == (kStaggerPhases / 2));
+            if (active_phase) {
+                const int target_ctx = teambased ? ((phase == 0) ? 0 : 1) : -1;
+                for (int i = 0; i < botnav::belief::kMaxEnts; ++i) {
+                    if (teambased) {
+                        if (g_belief.context_for_ent(i) != target_ctx) continue;
+                    } else {
+                        if ((i % kStaggerPhases) != phase) continue;
+                    }
+                    const auto& snap = eyesg::g_eyes.snap(i);
+                    const auto idx = static_cast<std::size_t>(i);
+                    const bool fresh_bot = snap.active && snap.alive &&
+                                           (g_last_eyes_tick_ms[idx] >= 0) &&
+                                           (now_ms >= g_last_eyes_tick_ms[idx]) &&
+                                           ((now_ms - g_last_eyes_tick_ms[idx]) <= kObsEyesFreshMs);
+                    if (fresh_bot) {
+                        const std::uint8_t oz = observer_zone_of_ent(i);
+                        if (oz < g_belief.zone_count()) {
+                            const bool in_smk = point_in_local_smoke(snap.eye.x, snap.eye.y, snap.eye.z, now_ms);
+                            g_belief.set_observer(i, oz, snap.viewangles.y, g_bot_fov_cos[idx],
+                                                  in_smk, true, g_bot_flashed[idx], g_bot_thermal[idx]);
+                            continue;
+                        }
+                    }
+                    g_belief.set_observer(i, botnav::belief::kNoZone, 0.0f, 0.35f, false, false, false, false);
+                }
+                g_belief.step_slice(now_ms, phase, kStaggerPhases, nullptr, nullptr);
+            }
+            if (phase == 0) {
+                run_human_center_cone_callouts(now_ms);
+                g_last_step_ms = now_ms;
+                if (poll_replay_dvar()) {
+                    capture_replay_frame(now_ms);
+                }
+            }
+        }
+    } else if (prematch_done && !game_ended &&
+               (g_last_step_ms < 0 || now_ms < g_last_step_ms || (now_ms - g_last_step_ms) >= kStepCadenceMs)) {
         // Feed ONLY living observers that actively ticked eyes_tick_v2 recently:
         // non-pinning humans & remote-seat bots are set alive=false so they never act as anti-radar.
         for (int i = 0; i < botnav::belief::kMaxEnts; ++i) {

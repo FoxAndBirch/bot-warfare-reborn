@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_quiet_approach.hpp -- Pure engine-free C++20 Quiet Corner Approaches
 // (gated behind bots_quiet_approach).
 //
@@ -26,7 +27,7 @@
 
 namespace botquiet {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 
 // Doorway distance bands along corridor path (u).
 constexpr float kDoorOuterU = 420.0f;

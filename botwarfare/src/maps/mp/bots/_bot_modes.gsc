@@ -1059,13 +1059,16 @@ modes_push_objectives( gt, planted, bleft, push_belief )
         }
         own_s = ro.ownerteam;
         own = modes_team_id( own_s );
+        prog = 0.0;
+        if ( isdefined( ro.curprogress ) && isdefined( ro.usetime ) && ro.usetime > 0 )
+            prog = ro.curprogress / ro.usetime;
         oflags = 0;
         if ( own != 0 )
         {
             oflags += 8;
             if ( obj_flashing( ro, own_s ) == 1 ) oflags += 1;
         }
-        [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, rp, 112, own, 0, oflags, 0.95, -1, 0, 0, 2, 4 );
+        [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, rp, 112, own, prog, oflags, 0.95, -1, 0, 0, 2, 4 );
         return;
     }
 

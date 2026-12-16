@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_eyes.hpp -- Native Senses & Eyes engine-free core.
 // Pure C++20 header (zero Windows or IW5 engine headers) so botnav_eyes_host.exe can
 // compile and verify 100% of sensing, smoke/foliage/BVO1-OBB occlusion, notice timing,
@@ -28,7 +29,7 @@
 
 namespace botnav::eyes {
 
-constexpr int kMaxEnts = 18;
+constexpr int kMaxEnts = botnav::hal::GameTraits::kMaxClients;
 constexpr int kMaxSmokes = 32;
 constexpr int kMaxObbs = 1536;
 constexpr int kNumCoreBones = 3;
@@ -304,6 +305,7 @@ struct PlayerSnap {
     std::uint8_t ads_overlay_reticle = 0u; // != 0 -> black-mask scope overlay (disables near_dot when ads_frac >= 0.85)
     float ads_lens_half_deg = 0.0f;        // optional black-mask lens half-angle deg (0 -> ads_zoom_fov_deg*0.5 or 7.5)
     bool is_silenced = false;              // Wasteland: silenced shots NEVER break visual concealment
+    bool is_human = false;                 // Spec 3 Eyes LOD: human enemies <=1500 u stay Tier A 20 Hz
     float view_height = 60.0f;
     Vec3f origin{};
     Vec3f velocity{};
@@ -381,6 +383,8 @@ struct BotEyesState {
     std::int32_t kill_lo_ms = 220;
     std::int32_t kill_hi_ms = 320;
     bool killtail_enabled = true;
+    std::uint8_t scan_cursor = 0u;
+    std::uint32_t lod_tick_seq = 0u;
     KillTailState kill_tail{};
     std::array<ContactState, kMaxEnts> contacts{};
 
@@ -395,6 +399,8 @@ struct BotEyesState {
         recent_dmg_angle_deg = 0.0f;
         recent_dmg_dir_yaw = 0.0f;
         recent_dmg_ambush_unconsumed = false;
+        scan_cursor = 0u;
+        lod_tick_seq = 0u;
         kill_tail = KillTailState{};
         for (auto& c : contacts) c = ContactState{};
     }
@@ -464,6 +470,8 @@ struct TickParams {
     float v2_ads_idle_edge_tax = 0.48f;
     Vec3f cue_pts[4]{};
     int cue_count = 0;
+    // Spec 3 Pillar B.2: 3-tier Eyes LOD (0=OFF bit-identical IW5 default, 1=auto >24p, 2=force ON).
+    int scale_lod = 0;
 };
 
 struct ContactOut {
@@ -486,6 +494,7 @@ struct TickResult {
     bool kill_tail_active = false;
     Vec3f kill_tail_pt{};
     int count = 0;
+    int rays_used = 0;
     std::array<ContactOut, kMaxEnts> contacts{};
 };
 
@@ -1342,7 +1351,18 @@ public:
 
     TickResult tick_bot(const TickParams& p, const TraceCallbacks& cb) {
         TickResult out{};
-        if (p.bot_ent < 0 || p.bot_ent >= kMaxEnts) return out;
+        tick_bot_into(p, cb, out);
+        return out;
+    }
+
+    void tick_bot_into(const TickParams& p, const TraceCallbacks& cb, TickResult& out) {
+        out.ok = false;
+        out.best_ent = -1;
+        out.kill_tail_active = false;
+        out.kill_tail_pt = Vec3f{};
+        out.count = 0;
+        out.rays_used = 0;
+        if (p.bot_ent < 0 || p.bot_ent >= kMaxEnts) return;
         ++stats_.ticks;
 
         const std::int32_t now = (p.now_ms > 0) ? p.now_ms : last_sync_time_;
@@ -1376,7 +1396,7 @@ public:
             bs.kill_tail.active = false;
         }
 
-        // Per-target pass (0..17): hoist bot's unit forward vector & magnified-scope state once outside loop.
+        // Per-target pass: hoist bot's unit forward vector & magnified-scope state once outside loop.
         const Vec3f me_fwd = angles_to_forward(me.viewangles);
         const bool bot_mag_scope =
             (me.ads_frac >= 0.80f) &&
@@ -1389,9 +1409,72 @@ public:
         const bool busy_in_duel =
             v2_on && (prev_incumbent >= 0 && prev_incumbent < kMaxEnts) &&
             bs.contacts[prev_incumbent].admitted && (bs.contacts[prev_incumbent].no_trace_time == 0);
+
+        constexpr int kLodMaxRaysPerBotTick = 20;
+        constexpr float kLodTierADistSq = 900.0f * 900.0f;
+        constexpr float kLodTierBDistSq = 2200.0f * 2200.0f;
+        constexpr float kLodHumanDistSq = 1500.0f * 1500.0f;
+        bool lod_active = false;
+        if (p.scale_lod >= 2) {
+            lod_active = true;
+        } else if (p.scale_lod == 1) {
+            int active_n = 0;
+            for (int a = 0; a < kMaxEnts; ++a) {
+                if (snaps_[a].active) ++active_n;
+            }
+            lod_active = (active_n > 24);
+        }
+        std::array<int, kMaxEnts> scan_order{};
+        if (!lod_active) {
+            for (int i = 0; i < kMaxEnts; ++i) scan_order[i] = i;
+        } else {
+            ++bs.lod_tick_seq;
+            const std::int32_t loud_win_pre =
+                v2_on ? 550 : (p.long_range_vision_on ? kLoudRevealWindowMs : kMuzzleFlashWindowMs);
+            int hi_n = 0;
+            int lo_n = 0;
+            std::array<int, kMaxEnts> lo_slots{};
+            const int cur = static_cast<int>(bs.scan_cursor) % kMaxEnts;
+            for (int k = 0; k < kMaxEnts; ++k) {
+                const int idx = (cur + k) % kMaxEnts;
+                const auto& cs = bs.contacts[idx];
+                const PlayerSnap& ts = snaps_[idx];
+                bool prio = cs.pending || (!cs.admitted && cs.partial_seen_ms > 0) ||
+                            (cs.admitted && cs.no_trace_time <= 400) ||
+                            (idx == bs.best_ent) ||
+                            (idx == bs.recent_attacker_ent && now >= bs.recent_dmg_ms &&
+                             (now - bs.recent_dmg_ms) <= kDamageFastTrackMs) ||
+                            (last_loud_shot_ms_[idx] > 0 && now >= last_loud_shot_ms_[idx] &&
+                             (now - last_loud_shot_ms_[idx]) <= loud_win_pre);
+                if (!prio && !blind && ts.active && ts.alive && ts.session_state == 0) {
+                    const float dsq = v3_dist_sq(me.origin, ts.origin);
+                    if (dsq <= kLodTierADistSq || (ts.is_human && dsq <= kLodHumanDistSq)) {
+                        prio = true;
+                    } else if (me.ads_frac >= 0.50f &&
+                               cone_dot_fwd(Vec3f{ts.origin.x, ts.origin.y, ts.origin.z + 42.0f}, me.eye, me_fwd) >= 0.965f) {
+                        prio = true;
+                    }
+                }
+                if (prio) {
+                    scan_order[hi_n++] = idx;
+                } else {
+                    lo_slots[lo_n++] = idx;
+                }
+            }
+            for (int k = 0; k < lo_n; ++k) scan_order[hi_n + k] = lo_slots[k];
+        }
+
+        int bot_rays_used = 0;
+        int first_capped_slot = -1;
+        auto run_ray = [&](const Vec3f& eye, const Vec3f& pt, int ignore_ent, int target_ent) -> RayQuality {
+            ++bot_rays_used;
+            return eval_ray(eye, pt, ignore_ent, target_ent, now, veg_gate, thermal_ok, false, cb);
+        };
+
         std::array<std::uint32_t, kMaxEnts> tick_vis_flags{};
         std::array<int, kMaxEnts> tick_rank{};
-        for (int j = 0; j < kMaxEnts; ++j) {
+        for (int oi = 0; oi < kMaxEnts; ++oi) {
+            const int j = scan_order[oi];
             auto& c = bs.contacts[j];
             const PlayerSnap& tgt = snaps_[j];
 
@@ -1409,6 +1492,7 @@ public:
             bool head_only_far = false;
             bool head_only_peek = false;
             bool lower_body_clear = false;
+            bool lod_skipped = false;
             int vis_bone = kBoneSpineUpper;
             Vec3f vis_point{};
             float dist_sq = 0.0f;
@@ -1431,7 +1515,7 @@ public:
 #ifdef EYES_MUTANT_WALK_COUNTS_AS_SPRINT
             const bool tgt_sprinting = (tgt_spd_sq > 160.0f * 160.0f);
 #else
-            const bool tgt_sprinting = ((tgt.pm_flags & 0x4000u) != 0u) || (tgt_spd_sq > 215.0f * 215.0f);
+            const bool tgt_sprinting = ((tgt.pm_flags & botnav::hal::GameTraits::PmFlags::kSprinting) != 0u) || (tgt_spd_sq > 215.0f * 215.0f);
 #endif
             const bool tgt_prone = (tgt.pm_flags & 0x1u) != 0u;
             const bool tgt_crouch = (tgt.pm_flags & 0x2u) != 0u;
@@ -1458,152 +1542,177 @@ public:
                 dot = std::max(dot_orig, dot_head);
 
                 if (dot >= eff_fov) {
-                    ensure_bones(j, now, cb);
-                    const auto& bones = snaps_[j].bone_pos;
-                    int degraded_rays = 0;
-                    int first_deg_bone = -1;
-                    bool spine_checked = false;
-                    RayQuality spine_q = RayQuality::Blocked;
-
-                    int bone_ord[kNumCoreBones] = {kBoneSpineUpper, kBoneHead, kBoneMainRoot};
-                    if (p.use_sheet && (p.head_aim_pct > 0 || p.lower_aim_pct > 0)) {
-                        const std::uint32_t bhash =
-                            (static_cast<std::uint32_t>(p.bot_ent) * 2654435761u) ^
-                            (static_cast<std::uint32_t>(j) * 2246822519u) ^
-                            (static_cast<std::uint32_t>(spawn_seq_[j]) * 3266489917u);
-                        botskill::aim_bone_order(p.head_aim_pct, p.lower_aim_pct, bhash, bone_ord);
-                    }
-                    for (int k = 0; k < kNumCoreBones; ++k) {
-                        const int bi = bone_ord[k];
-                        const RayQuality rq = eval_ray(
-                            me.eye, bones[bi], p.bot_ent, j, now,
-                            veg_gate, thermal_ok, false, cb);
-                        if (bi == kBoneSpineUpper) {
-                            spine_checked = true;
-                            spine_q = rq;
+                    int lod_tier = 0;
+                    if (lod_active) {
+                        const bool tier_a =
+                            (dist_sq <= kLodTierADistSq) ||
+                            c.pending || (!c.admitted && c.partial_seen_ms > 0) ||
+                            (c.admitted && c.no_trace_time <= 400) ||
+                            (j == bs.best_ent) || tgt_damaged_me || tgt_loud ||
+                            (me.ads_frac >= 0.50f && dot >= 0.965f) ||
+                            (tgt.is_human && dist_sq <= kLodHumanDistSq);
+                        lod_tier = tier_a ? 0 : ((dist_sq <= kLodTierBDistSq) ? 1 : 2);
+                        if (lod_tier == 1 && (((bs.lod_tick_seq + static_cast<std::uint32_t>(j)) & 1u) != 0u)) {
+                            lod_skipped = true;
+                        } else if (lod_tier == 2 && (((bs.lod_tick_seq + static_cast<std::uint32_t>(j)) & 3u) != 0u)) {
+                            lod_skipped = true;
                         }
-                        if (rq == RayQuality::Clear) {
-                            visible_now = true;
-                            degraded_now = false;
-                            vis_bone = bi;
-                            vis_point = bones[bi];
-                            break;
-                        }
-                        if (rq == RayQuality::Degraded) {
-                            if (first_deg_bone < 0) first_deg_bone = bi;
-                            ++degraded_rays;
+                        if (!lod_skipped && bot_rays_used >= kLodMaxRaysPerBotTick) {
+                            lod_skipped = true;
+                            if (first_capped_slot < 0) first_capped_slot = j;
                         }
                     }
 
-                    // Wasteland: close "1 lucky pelvis sliver = 0 bush penalty" loophole
-                    // past 400 u ONLY when vis_bone == kBoneMainRoot (never penalize a clear exposed head above a bush!).
-                    if (visible_now && !degraded_now && !p.unfair_override && !thermal_ok &&
-                        dist_sq > kPelvisLoopholeMinDistSq && vis_bone == kBoneMainRoot) {
-                        if (!spine_checked) {
-                            spine_q = eval_ray(
-                                me.eye, bones[kBoneSpineUpper], p.bot_ent, j, now,
-                                veg_gate, thermal_ok, false, cb);
-                            spine_checked = true;
-                        }
-                        if (spine_q == RayQuality::Degraded) {
-                            degraded_now = true;
-                        }
-                    }
+                    if (!lod_skipped) {
+                        ensure_bones(j, now, cb);
+                        const auto& bones = snaps_[j].bone_pos;
+                        int degraded_rays = 0;
+                        int first_deg_bone = -1;
+                        bool spine_checked = false;
+                        RayQuality spine_q = RayQuality::Blocked;
 
-                    // separate shin-height grass from real head-high bushes via ONE honest
-                    // upper-crown trace (me.eye -> j_head + 12 u). Prone targets (!tgt_prone == false) and real
-                    // tall bushes (crown_q != Clear) keep 100% concealment.
+                        int bone_ord[kNumCoreBones] = {kBoneSpineUpper, kBoneHead, kBoneMainRoot};
+                        if (lod_tier == 0 && p.use_sheet && (p.head_aim_pct > 0 || p.lower_aim_pct > 0)) {
+                            const std::uint32_t bhash =
+                                (static_cast<std::uint32_t>(p.bot_ent) * 2654435761u) ^
+                                (static_cast<std::uint32_t>(j) * 2246822519u) ^
+                                (static_cast<std::uint32_t>(spawn_seq_[j]) * 3266489917u);
+                            botskill::aim_bone_order(p.head_aim_pct, p.lower_aim_pct, bhash, bone_ord);
+                        }
+                        const int max_bones = (lod_active && lod_tier > 0) ? 1 : kNumCoreBones;
+                        for (int k = 0; k < max_bones; ++k) {
+                            if (lod_active && bot_rays_used >= kLodMaxRaysPerBotTick) {
+                                if (first_capped_slot < 0) first_capped_slot = j;
+                                lod_skipped = true;
+                                break;
+                            }
+                            const int bi = bone_ord[k];
+                            const RayQuality rq = run_ray(me.eye, bones[bi], p.bot_ent, j);
+                            if (bi == kBoneSpineUpper) {
+                                spine_checked = true;
+                                spine_q = rq;
+                            }
+                            if (rq == RayQuality::Clear) {
+                                visible_now = true;
+                                degraded_now = false;
+                                vis_bone = bi;
+                                vis_point = bones[bi];
+                                break;
+                            }
+                            if (rq == RayQuality::Degraded) {
+                                if (first_deg_bone < 0) first_deg_bone = bi;
+                                ++degraded_rays;
+                            }
+                        }
+
+                        // Wasteland: close "1 lucky pelvis sliver = 0 bush penalty" loophole
+                        // past 400 u ONLY when vis_bone == kBoneMainRoot (never penalize a clear exposed head above a bush!).
+                        if (visible_now && !degraded_now && !p.unfair_override && !thermal_ok &&
+                            dist_sq > kPelvisLoopholeMinDistSq && vis_bone == kBoneMainRoot &&
+                            (!lod_active || (lod_tier == 0 && bot_rays_used < kLodMaxRaysPerBotTick))) {
+                            if (!spine_checked) {
+                                spine_q = run_ray(me.eye, bones[kBoneSpineUpper], p.bot_ent, j);
+                                spine_checked = true;
+                            }
+                            if (spine_q == RayQuality::Degraded) {
+                                degraded_now = true;
+                            }
+                        }
+
+                        // separate shin-height grass from real head-high bushes via ONE honest
+                        // upper-crown trace (me.eye -> j_head + 12 u). Prone targets (!tgt_prone == false) and real
+                        // tall bushes (crown_q != Clear) keep 100% concealment.
 #ifndef EYES_MUTANT_SHIN_GRASS_BLOCKS_CROUCH
-                    if (p.long_range_vision_on && !p.unfair_override && !thermal_ok && !tgt_prone &&
-                        ((!visible_now && degraded_rays > 0) || (visible_now && degraded_now)) &&
-                        (dist_sq > lrv.foliage_block_dist_u * lrv.foliage_block_dist_u ||
-                         dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u)) {
-                        const Vec3f head_crown{
-                            bones[kBoneHead].x, bones[kBoneHead].y, bones[kBoneHead].z + 12.0f};
-                        const RayQuality crown_q = eval_ray(
-                            me.eye, head_crown, p.bot_ent, j, now, veg_gate, thermal_ok, false, cb);
-                        if (crown_q == RayQuality::Clear) {
-                            low_grass_only = true;
+                        if (p.long_range_vision_on && !p.unfair_override && !thermal_ok && !tgt_prone &&
+                            ((!visible_now && degraded_rays > 0) || (visible_now && degraded_now)) &&
+                            (dist_sq > lrv.foliage_block_dist_u * lrv.foliage_block_dist_u ||
+                             dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u) &&
+                            (!lod_active || (lod_tier == 0 && bot_rays_used < kLodMaxRaysPerBotTick))) {
+                            const Vec3f head_crown{
+                                bones[kBoneHead].x, bones[kBoneHead].y, bones[kBoneHead].z + 12.0f};
+                            const RayQuality crown_q = run_ray(me.eye, head_crown, p.bot_ent, j);
+                            if (crown_q == RayQuality::Clear) {
+                                low_grass_only = true;
+                            }
                         }
-                    }
 #endif
 
-                    if (!visible_now && degraded_rays > 0) {
-                        const bool close_enough = dist_sq <= kCloseDegradedDistSq;
+                        if (!visible_now && degraded_rays > 0) {
+                            const bool close_enough = dist_sq <= kCloseDegradedDistSq;
 #ifdef EYES_MUTANT_SKIP_1PX_DEGRADED_GATE
-                        (void)close_enough;
-                        const bool pass_degraded = true;
+                            (void)close_enough;
+                            const bool pass_degraded = true;
 #else
-                        const bool pass_degraded = (degraded_rays >= 2) || close_enough || tgt_loud || tgt_damaged_me;
+                            const bool pass_degraded = (degraded_rays >= 2) || close_enough || tgt_loud || tgt_damaged_me ||
+                                                       (lod_active && lod_tier > 0);
 #endif
-                        // Wasteland: split first-spot concealment vs active combat (no mid-fight amnesia!).
-                        bool bush_blocked = false;
-                        if (p.long_range_vision_on && !p.unfair_override && !thermal_ok &&
-                            dist_sq > lrv.foliage_block_dist_u * lrv.foliage_block_dist_u &&
-                            !tgt_loud && !tgt_sprinting && !low_grass_only && !tgt_damaged_me) {
+                            // Wasteland: split first-spot concealment vs active combat (no mid-fight amnesia!).
+                            bool bush_blocked = false;
+                            if (p.long_range_vision_on && !p.unfair_override && !thermal_ok &&
+                                dist_sq > lrv.foliage_block_dist_u * lrv.foliage_block_dist_u &&
+                                !tgt_loud && !tgt_sprinting && !low_grass_only && !tgt_damaged_me) {
 #ifdef EYES_MUTANT_BUSH_BLOCKS_ADMITTED_AMNESIA
-                            bush_blocked = true;
+                                bush_blocked = true;
 #else
-                            bush_blocked = !c.admitted;
+                                bush_blocked = !c.admitted;
 #endif
+                            }
+                            if (pass_degraded && !bush_blocked) {
+                                visible_now = true;
+                                degraded_now = true;
+                                vis_bone = first_deg_bone;
+                                vis_point = bones[first_deg_bone];
+                            }
                         }
-                        if (pass_degraded && !bush_blocked) {
-                            visible_now = true;
-                            degraded_now = true;
-                            vis_bone = first_deg_bone;
-                            vis_point = bones[first_deg_bone];
-                        }
-                    }
 
-                    // Wasteland: past cone_narrow_start_u, prone-silent or foliage-silent targets stay
-                    // hidden from un-scoped eyes until they sprint or fire loud (standing/crouching in open stays visible!).
-                    if (visible_now && p.long_range_vision_on && !p.unfair_override && !bot_mag_scope &&
-                        !thermal_ok && !c.admitted && !tgt_damaged_me &&
-                        dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u &&
-                        (tgt_prone || (degraded_now && !low_grass_only)) && !tgt_loud && !tgt_sprinting) {
-                        visible_now = false;
-                    }
+                        // Wasteland: past cone_narrow_start_u, prone-silent or foliage-silent targets stay
+                        // hidden from un-scoped eyes until they sprint or fire loud (standing/crouching in open stays visible!).
+                        if (visible_now && p.long_range_vision_on && !p.unfair_override && !bot_mag_scope &&
+                            !thermal_ok && !c.admitted && !tgt_damaged_me &&
+                            dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u &&
+                            (tgt_prone || (degraded_now && !low_grass_only)) && !tgt_loud && !tgt_sprinting) {
+                            visible_now = false;
+                        }
 
-                    // Head-only exposure check: on head-aim rolls where head was traced before chest,
-                    // test j_spineupper beyond 600 u (or at any range when bots_human_gunplay_v2 is active)
-                    // before classifying as head-only cover peek.
-                    constexpr float kHeadOnlyDistSq =
-                        botskill::kHeadOnlyNoticeMinDistU * botskill::kHeadOnlyNoticeMinDistU;
-                    if (visible_now && vis_bone == kBoneHead && !p.unfair_override &&
-                        ((p.head_only_notice_mult > 1.001f && dist_sq > kHeadOnlyDistSq) || v2_on)) {
-                        if (!spine_checked) {
-                            spine_q = eval_ray(
-                                me.eye, bones[kBoneSpineUpper], p.bot_ent, j, now,
-                                veg_gate, thermal_ok, false, cb);
-                            spine_checked = true;
+                        // Head-only exposure check: on head-aim rolls where head was traced before chest,
+                        // test j_spineupper beyond 600 u (or at any range when bots_human_gunplay_v2 is active)
+                        // before classifying as head-only cover peek.
+                        constexpr float kHeadOnlyDistSq =
+                            botskill::kHeadOnlyNoticeMinDistU * botskill::kHeadOnlyNoticeMinDistU;
+                        if (visible_now && vis_bone == kBoneHead && !p.unfair_override &&
+                            ((p.head_only_notice_mult > 1.001f && dist_sq > kHeadOnlyDistSq) || v2_on) &&
+                            (!lod_active || (lod_tier == 0 && bot_rays_used < kLodMaxRaysPerBotTick))) {
+                            if (!spine_checked) {
+                                spine_q = run_ray(me.eye, bones[kBoneSpineUpper], p.bot_ent, j);
+                                spine_checked = true;
+                            }
+                            const bool head_blocked_chest = (spine_q == RayQuality::Blocked);
+                            if (p.head_only_notice_mult > 1.001f && dist_sq > kHeadOnlyDistSq) {
+                                head_only_far = head_blocked_chest;
+                            }
+                            if (v2_on) {
+                                head_only_peek = head_blocked_chest;
+                            }
                         }
-                        const bool head_blocked_chest = (spine_q == RayQuality::Blocked);
-                        if (p.head_only_notice_mult > 1.001f && dist_sq > kHeadOnlyDistSq) {
-                            head_only_far = head_blocked_chest;
-                        }
-                        if (v2_on) {
-                            head_only_peek = head_blocked_chest;
-                        }
-                    }
-                    // Mid-torso sill clearance trace (10.5 u standing /
-                    // -5.5 u crouched below j_spineupper) gives a clean safety margin below the -5 u / -2.5 u sternum
-                    // shift while allowing waist-high barrels/cars (12-16 u down) to aim mid-chest cleanly!
-                    if (v2_on && visible_now && !tgt_prone) {
-                        if (vis_bone == kBoneMainRoot) {
-                            lower_body_clear = true;
-                        } else if (vis_bone == kBoneSpineUpper) {
+                        // Mid-torso sill clearance trace (10.5 u standing /
+                        // -5.5 u crouched below j_spineupper) gives a clean safety margin below the -5 u / -2.5 u sternum
+                        // shift while allowing waist-high barrels/cars (12-16 u down) to aim mid-chest cleanly!
+                        if (v2_on && visible_now && !tgt_prone &&
+                            (!lod_active || (lod_tier == 0 && bot_rays_used < kLodMaxRaysPerBotTick))) {
+                            if (vis_bone == kBoneMainRoot) {
+                                lower_body_clear = true;
+                            } else if (vis_bone == kBoneSpineUpper) {
 #ifdef EYES_MUTANT_SILL_USES_PELVIS_20U
-                            const Vec3f sill_pt = bones[kBoneMainRoot];
+                                const Vec3f sill_pt = bones[kBoneMainRoot];
 #else
-                            const float sill_drop = tgt_crouch ? 5.5f : 10.5f;
-                            const Vec3f sill_pt{
-                                bones[kBoneSpineUpper].x, bones[kBoneSpineUpper].y,
-                                bones[kBoneSpineUpper].z - sill_drop};
+                                const float sill_drop = tgt_crouch ? 5.5f : 10.5f;
+                                const Vec3f sill_pt{
+                                    bones[kBoneSpineUpper].x, bones[kBoneSpineUpper].y,
+                                    bones[kBoneSpineUpper].z - sill_drop};
 #endif
-                            const RayQuality sill_q = eval_ray(
-                                me.eye, sill_pt, p.bot_ent, j, now,
-                                veg_gate, thermal_ok, false, cb);
-                            lower_body_clear = (sill_q != RayQuality::Blocked);
+                                const RayQuality sill_q = run_ray(me.eye, sill_pt, p.bot_ent, j);
+                                lower_body_clear = (sill_q != RayQuality::Blocked);
+                            }
                         }
                     }
                 }
@@ -1679,10 +1788,11 @@ public:
                 if (!c.admitted) {
                     std::int32_t dt_add = 0;
                     if (c.unseen_since_ms != 0) {
-                        dt_add = std::clamp(now - c.last_vis_tick_ms, 0, 100);
+                        dt_add = std::clamp(now - c.last_vis_tick_ms, 0, lod_active ? 50 : 100);
                         c.unseen_since_ms = 0;
                     } else if (now > c.last_vis_tick_ms) {
                         dt_add = (now - c.last_vis_tick_ms);
+                        if (lod_active && dt_add > 50) dt_add = 50;
                     }
                     if (dt_add > 0 && busy_on_other && !tgt_expected && !tgt_damaged_me) {
 #ifndef EYES_MUTANT_V2_BUSY_FULL_PERIPH
@@ -2128,6 +2238,18 @@ public:
                         c = ContactState{};
                     }
                 }
+            } else if (lod_skipped) {
+                // LOD cadence/cap skip: age admitted occlusion cleanly without falsely wiping pending state.
+                if (c.admitted) {
+                    c.no_trace_time = (now >= c.trace_time_ms) ? (now - c.trace_time_ms) : 0;
+                    if (c.contact_pending && c.no_trace_time >= p.contact_gone_ms) {
+                        c.contact_pending = false;
+                        tick_vis_flags[j] |= kVisContactBreak;
+                    }
+                    if (c.no_trace_time > p.remember_ms) {
+                        c = ContactState{};
+                    }
+                }
             } else {
                 // Not visible this frame
                 c.pending = false;
@@ -2182,6 +2304,11 @@ public:
 #endif
                 }
             }
+        }
+
+        if (lod_active) {
+            bs.scan_cursor = static_cast<std::uint8_t>(
+                (first_capped_slot >= 0) ? first_capped_slot : ((static_cast<int>(bs.scan_cursor) + 1) % kMaxEnts));
         }
 
         // Select primary target (matching bot_eyes_select tie-breaks + Step 2 & 300 ms hysteresis)
@@ -2360,7 +2487,7 @@ public:
             out.contacts[n++] = co;
         }
         out.count = n;
-        return out;
+        out.rays_used = bot_rays_used;
     }
 
     const PlayerSnap& snap(int ent) const { return snaps_[ent]; }

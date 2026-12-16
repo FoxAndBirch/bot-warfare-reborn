@@ -656,8 +656,9 @@ void maybe_launch_startup_update_check() {
     const fs::path state_dir = get_bwr_updater_state_dir();
     if (state_dir.empty()) return;
     const std::string game_dir = seh_read_string_dvar("fs_basepath");
-    if (!game_dir.empty()) {
-        persist_updater_last_game_dir(state_dir, game_dir);
+    const std::string player_name = sanitize_relaunch_name(seh_read_string_dvar("name"));
+    if (!game_dir.empty() || !player_name.empty()) {
+        persist_updater_last_game_dir(state_dir, game_dir, player_name);
     }
     poll_update_status_file(/*force=*/true);
     const fs::path updater_exe = g_plugins_dir / "bwded" / "bwr-updater.exe";
@@ -741,11 +742,16 @@ void handle_update_request_action(const std::string& action) {
         }
         // 1. Stop and wait for any active bwded-host.exe before closing MW3
         stop_and_wait_host(6000);
-        // 2. SEH-read game directory + optional validated fs_game
+        // 2. SEH-read game directory + optional validated fs_game + sanitized player name
         const std::string game_dir = seh_read_string_dvar("fs_basepath");
         const std::string raw_mod = seh_read_string_dvar("fs_game");
+        const std::string player_name = sanitize_relaunch_name(seh_read_string_dvar("name"));
+        const fs::path state_dir = get_bwr_updater_state_dir();
+        if (!state_dir.empty() && (!game_dir.empty() || !player_name.empty())) {
+            persist_updater_last_game_dir(state_dir, game_dir, player_name);
+        }
         const std::vector<std::string> argv = build_updater_apply_argv(
-            updater_exe, GetCurrentProcessId(), game_dir, raw_mod);
+            updater_exe, GetCurrentProcessId(), game_dir, raw_mod, player_name);
         // 3. Launch detached visible bwr-updater.exe; queue quit ONLY if CreateProcessW succeeds
         std::string err;
         if (!spawn_detached_visible_w(argv, g_plugins_dir / "bwded", &err)) {

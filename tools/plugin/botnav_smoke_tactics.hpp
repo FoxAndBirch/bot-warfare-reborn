@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Bot Warfare — Smoke Tactics (Predicates, Reactions & Purposeful Throws).
 // Pure engine-free C++20 header (zero Windows or IW5 engine headers) covering geometry-safe
 // smoke predicates, blinded step-out / lane-blocked rotation reactions, purposeful throw gating,
@@ -24,7 +25,7 @@
 
 namespace botsmoke {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr int kMaxSmokes = 32;
 constexpr int kMaxSuppressPerBot = 16;
 

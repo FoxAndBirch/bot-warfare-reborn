@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_sky_shadow.hpp -- Fail-closed .bsk1 v1 sky shadow-map sidecar loader,
 // O(1) sky-dome / portal-corner / curated-hold / area visibility queries, and bounded
 // sunlit-area + PortalExtra shaded-curb route-cost helpers.
@@ -42,7 +43,7 @@ constexpr std::uint32_t kElBins = 6u;
 constexpr std::uint32_t kDomeBits = kAzBins * kElBins;  // 144
 constexpr std::size_t kDomeMaskBytes = 18u;             // 144 / 8
 constexpr std::uint32_t kMaxDomes = 65535u;
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 
 // Section 1 dome flags (mirror bake_sky.py).
 constexpr std::uint16_t kDomeFlagRoof = 0x0001u;

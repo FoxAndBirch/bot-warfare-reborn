@@ -22,21 +22,18 @@
 namespace botbody {
 
 constexpr uint32_t kBotBodyAbiVersion = 6u;
-constexpr uint32_t kBotBodyMaxSlots   = fastmove::kFastMoveMaxSlots;  // 18
-constexpr uint32_t kEntityNumNone     = 0x7ffu;                       // IW5 ENTITYNUM_NONE (2047)
+constexpr uint32_t kBotBodyMaxSlots   = fastmove::kFastMoveMaxSlots;
+constexpr uint32_t kEntityNumNone     = static_cast<uint32_t>(botnav::hal::GameTraits::kEntityNumNone);
 
-// IW5 usercmd_s.buttons combat ownership mask (DB3 0x42a500, 0x42c6a0, 0x428110, 0x42d130):
-// Owned by bottickfix.dll ONLY when combat_btn_active != 0 && view_tier == VIEW_COMBAT_AIM.
-// GSC-owned bits (0x8 USE, 0x10/0x20 RELOAD, 0x4000 FRAG, 0x8000 SMOKE, 0x10000/0x20000 LOC,
-// 0x40000 NV, 0x100000 REMOTE, 0x400000 ALT-MODE, 0x4000000 ZOOM) ALWAYS pass through untouched.
-constexpr uint32_t kCombatBtnAttack     = 0x00001u;  // primary / right-hand fire (0x42a500)
-constexpr uint32_t kCombatBtnMelee      = 0x00004u;  // melee (0x42d130); pair with cmd+0x20=melee_lunge_ent
-constexpr uint32_t kCombatBtnAds        = 0x00800u;  // ADS (0x42c6a0 -> ps+0xc |= 0x10)
-constexpr uint32_t kCombatBtnHoldBreath = 0x02000u;  // hold breath (0x428110 -> ps+0x374 |= 4 when full ADS)
-constexpr uint32_t kCombatBtnDualLeft   = 0x80000u;  // akimbo left / swapped fire (0x42a500 when ps+0x390==1)
+// Combat button ownership mask (sourced from GameTraits::Buttons; on T4 kCombatBtnDualLeft is 0 so
+// infantry combat NEVER collides with WaW tank +gas 0x80000).
+constexpr uint32_t kCombatBtnAttack     = botnav::hal::GameTraits::Buttons::kAttack;
+constexpr uint32_t kCombatBtnMelee      = botnav::hal::GameTraits::Buttons::kMelee;
+constexpr uint32_t kCombatBtnAds        = botnav::hal::GameTraits::Buttons::kAds;
+constexpr uint32_t kCombatBtnHoldBreath = botnav::hal::GameTraits::Buttons::kHoldBreath;
+constexpr uint32_t kCombatBtnDualLeft   = botnav::hal::GameTraits::Buttons::kDualLeft;
 
-constexpr uint32_t kCombatBtnMask =
-    kCombatBtnAttack | kCombatBtnMelee | kCombatBtnAds | kCombatBtnHoldBreath | kCombatBtnDualLeft;
+constexpr uint32_t kCombatBtnMask = botnav::hal::GameTraits::Buttons::kInfantryCombatMask;
 
 constexpr uint32_t kBodyMoveBtnMask = fastmove::kMoveBtnMask;  // 0x2 | 0x100 | 0x200 | 0x400
 
@@ -50,8 +47,15 @@ inline uint32_t merge_combat_buttons(uint32_t incoming_buttons,
 // DB3 0x421750 melee lunge guard: cmd+0x20 != 0x7ff latches pm_flags |= 0x10000 onto entity cmd+0x20.
 // Never pass 0 or an unvalidated entity; default to 0x7ff (ENTITYNUM_NONE).
 inline uint16_t sanitize_melee_lunge_ent(uint32_t ent) noexcept {
+#ifdef BOTNAV_GAME_T4
+    // T4 usercmd_s uses entity-free meleeChargeYaw (+0x1C) + meleeChargeDist (+0x20);
+    // allow both client slots (0..63) and non-client actor_enemy_dog targets (64..1022).
+    return (ent < kEntityNumNone) ? static_cast<uint16_t>(ent)
+                                  : static_cast<uint16_t>(kEntityNumNone);
+#else
     return (ent < kBotBodyMaxSlots) ? static_cast<uint16_t>(ent)
                                     : static_cast<uint16_t>(kEntityNumNone);
+#endif
 }
 
 // DB3 0x410e10 AimTarget_UpdateMeleeCharge exact encoding for IW5 usercmd_s+0x22 (uint8_t meleeChargeDist):
@@ -69,7 +73,11 @@ inline uint8_t encode_melee_charge_dist(float dist_2d_u) noexcept {
 // DB3 0x421750 + 0x421a30 guard: cmd+0x22 MUST be 0 whenever cmd+0x20 == 0x7ff (non-lunge:
 // glass/air/crouch/prone/no-target), and clamped to [0, 255] when lunging a valid entity 0..17.
 inline uint8_t sanitize_melee_charge_dist(uint16_t sanitized_ent, uint32_t dist) noexcept {
+#ifdef BOTNAV_GAME_T4
+    if (sanitized_ent >= kEntityNumNone) return 0u;
+#else
     if (sanitized_ent >= kBotBodyMaxSlots) return 0u;
+#endif
     return (dist > 255u) ? 255u : static_cast<uint8_t>(dist);
 }
 

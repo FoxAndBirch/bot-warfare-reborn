@@ -120,6 +120,7 @@ BW_IGTabRows = {
         { gsc_row = 10, kind = "toggle", label = "Gang Up on a Killstreak" },
         { gsc_row = 11, kind = "step", label = "Killstreak That Starts Hunt" },
         { gsc_row = 12, kind = "step", label = "Bots That Join the Hunt" },
+        { gsc_row = 13, kind = "step", label = "Route & Flank Spread %" },
     },
     -- Tab 6: Senses (man_senses)
     {

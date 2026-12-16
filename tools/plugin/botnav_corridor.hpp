@@ -188,7 +188,7 @@ struct CorridorIn {
 
     // Blocker fairness mask: the players whose stalled bot can be in this bot's way, one bit for each number
     // (botnav_block_mask.hpp). The default is everybody, as before.
-    uint32_t block_mask = 0xFFFFFFFFu;
+    uint64_t block_mask = ~0ull;
 
     // Goal-flip stability (2.1a): a new goal waits while a link
     // moves the body, failed links are remembered across goals, and stuck and off-route replans are counted apart. Off,
@@ -230,6 +230,11 @@ struct CorridorIn {
     // Default false preserves legacy behavior for callers that opt out.
     int32_t  pm_time_ms = 0;            // ps+0x08 pm_time ms (jump_slowdown countdown when pm_flags & 0x2000)
     bool     mantle_fix = false;
+#ifdef BOTNAV_GAME_T4
+    // Preserve stuck_ref_ms/stuck_ref_pos across goal_seq retargets when displaced < 22 u
+    // (stops 0.4-2.0 s script refreshes from resetting the 3.0 s stuck clock). Default false.
+    bool     preserve_stall_on_retarget = false;
+#endif
 };
 
 // Why the mover gave its order, and why it asked for a route (diagnostic trace). Output only:
@@ -890,7 +895,7 @@ private:
 #endif
     }
 
-    bool find_blocking_slot(int bot_ent, uint32_t mask, const Vec3f& origin, float dir_x, float dir_y,
+    bool find_blocking_slot(int bot_ent, uint64_t mask, const Vec3f& origin, float dir_x, float dir_y,
                             int32_t now_ms, float max_dist_u, float& out_lat_offset,
                             int& out_block, Vec3f& out_block_at) const noexcept {  // the last two: for StepTrace only
         const float max_d2 = max_dist_u * max_dist_u;
@@ -900,7 +905,7 @@ private:
         for (int j = 0; j < static_cast<int>(kMaxSlots); ++j) {
             if (j == bot_ent) continue;
 #ifndef CORRIDOR_MUTANT_EVERYBODY_CAN_BLOCK
-            if ((mask & (1u << j)) == 0u) continue;  // this bot can't know where that one is
+            if ((mask & (1ull << j)) == 0ull) continue;  // this bot can't know where that one is
 #else
             (void)mask;
 #endif
@@ -1582,7 +1587,8 @@ private:
 
                 // Engine pm_time jump-fatigue reach check (short-circuit !jump_slowdown so fresh legs never deadlock).
                 const bool jump_slowdown =
-                    ((in.pm_flags & 0x2000u) != 0u) && (in.pm_time_ms > 0) && (in.pm_time_ms <= 1800);
+                    ((in.pm_flags & botnav::hal::GameTraits::PmFlags::kHardLanding) != 0u) &&
+                    (in.pm_time_ms > 0) && (in.pm_time_ms <= 1800);
                 float avail_reach_u = 99.0f;
                 if (jump_slowdown) {
                     const float div = (in.pm_time_ms < 1700)
@@ -1988,13 +1994,30 @@ CorridorOut CorridorStepper::step_bot(int bot_ent, const CorridorIn& in, const C
                 std::fabs(in.origin.z - s.active_link.land.z) <= 40.0f) {
                 s.last_upward_climb_done_ms = in.now_ms;
             }
+#ifdef BOTNAV_GAME_T4
+            const bool keep_stall = in.preserve_stall_on_retarget && s.has_goal && !s.arrived && !s.bad_path &&
+                                    s.stuck_ref_ms > 0 && in.now_ms >= s.stuck_ref_ms &&
+                                    detail::dist3d_sq(in.origin, s.stuck_ref_pos) < (22.0f * 22.0f);
+            const Vec3f saved_stuck_pos = s.stuck_ref_pos;
+            const int32_t saved_stuck_ms = s.stuck_ref_ms;
+#endif
             reset_active_goal(s);
             s.has_goal = true;
             s.goal_seq = in.goal_seq;
             s.goal_pos = in.goal_pos;
             new_goal_for_failed_links(s, in.mover_memory);
+#ifdef BOTNAV_GAME_T4
+            if (keep_stall) {
+                s.stuck_ref_pos = saved_stuck_pos;
+                s.stuck_ref_ms = saved_stuck_ms;
+            } else {
+                s.stuck_ref_pos = in.origin;
+                s.stuck_ref_ms = in.now_ms;
+            }
+#else
             s.stuck_ref_pos = in.origin;
             s.stuck_ref_ms = in.now_ms;
+#endif
         }
     }
 
@@ -2224,7 +2247,13 @@ CorridorOut CorridorStepper::step_bot(int bot_ent, const CorridorIn& in, const C
             return out;
         }
         const bool preserve_stuck = (s.next_plan.why == PlanWhy::kOffRoute && s.next_plan.free &&
-                                     detail::dist2d_sq(in.origin, s.stuck_ref_pos) < 8.0f * 8.0f);
+                                     detail::dist2d_sq(in.origin, s.stuck_ref_pos) < 8.0f * 8.0f)
+#ifdef BOTNAV_GAME_T4
+            || (in.preserve_stall_on_retarget && s.next_plan.why == PlanWhy::kNewGoal &&
+                s.stuck_ref_ms > 0 && in.now_ms >= s.stuck_ref_ms &&
+                detail::dist3d_sq(in.origin, s.stuck_ref_pos) < (22.0f * 22.0f))
+#endif
+            ;
         s.route_valid = true;
         s.next_plan = PlanCause{};
         s.plan_put_off = false;

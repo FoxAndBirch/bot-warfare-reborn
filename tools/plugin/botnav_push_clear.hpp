@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Push Corner Clearing v2.1 — Pure Engine-Free Core.
 //
 // Zero engine calls, zero heap allocations, /W4 /WX /EHsc /std:c++20 clean.
@@ -31,8 +32,8 @@ namespace botpush {
 
 using V3 = botedge::V3;
 
-constexpr int          kMaxBots              = 18;
-constexpr int          kMaxContexts          = 18;   // Team mode: 0..1; FFA: 0..17 (strictly isolated)
+constexpr int          kMaxBots              = botnav::hal::GameTraits::kMaxClients;
+constexpr int          kMaxContexts          = botnav::hal::GameTraits::kMaxClients;   // Team mode: 0..1; FFA: 0..17 (strictly isolated)
 constexpr std::size_t  kRingSlots            = 8u;
 constexpr std::size_t  kClearedRingSlots     = 6u;
 constexpr std::size_t  kMaxRouteZones        = 16u;

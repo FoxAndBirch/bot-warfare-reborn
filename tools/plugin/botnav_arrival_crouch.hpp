@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // A bot whose goal asks for a crouch walks there standing and crouches once it is there
 // (arrival crouch behavior on approach to tactical stops).
 //
@@ -39,7 +40,7 @@
 namespace botarrive {
 
 // The same size as botbody::kBotBodyMaxSlots; the glue asserts it.
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 // The goal's stance as the brain and the script send it: 0 stand, 1 crouch, 2 prone.
 constexpr std::int32_t kStand = 0;
 constexpr std::int32_t kCrouch = 1;

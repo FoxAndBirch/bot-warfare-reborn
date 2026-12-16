@@ -44,12 +44,14 @@ constexpr std::uint16_t kLowFlagSolidBsp = 0x0001u;
 constexpr std::uint16_t kLowFlagVerifiedSmodel = 0x0002u;
 constexpr std::uint16_t kLowFlagVehicleHull = 0x0004u;
 constexpr std::uint16_t kLowFlagHasFallback = 0x0008u;
+constexpr std::uint16_t kLowFlagExplosiveHazard = 0x0010u;
 
 // Section 3 off-angle / concealment flags (mirror bake_btc1.py).
 constexpr std::uint16_t kOffFlagArchRoof = 0x0001u;
 constexpr std::uint16_t kOffFlagWallAlcove = 0x0002u;
 constexpr std::uint16_t kOffFlagTallGrass = 0x0004u;
 constexpr std::uint16_t kOffFlagHasFallback = 0x0008u;
+constexpr std::uint16_t kOffFlagExplosiveHazard = 0x0010u;
 
 // Section 4A elevated vantage post flags (mirror bake_btc1.py).
 constexpr std::uint16_t kVantageFlagHighGround = 0x0001u;
@@ -59,10 +61,11 @@ constexpr std::uint16_t kVantageFlagHasDrop = 0x0008u;
 constexpr std::uint16_t kVantageFlagBreakableGlass = 0x0010u;
 constexpr std::uint16_t kVantageFlagRoofShelter = 0x0020u;
 constexpr std::uint16_t kVantageFlagNarrowLedge = 0x0040u;
+constexpr std::uint16_t kVantageFlagExplosiveHazard = 0x0080u;
 constexpr std::uint16_t kVantageValidFlags =
     kVantageFlagHighGround | kVantageFlagSillCover | kVantageFlagCrouchShoot |
     kVantageFlagHasDrop | kVantageFlagBreakableGlass | kVantageFlagRoofShelter |
-    kVantageFlagNarrowLedge;
+    kVantageFlagNarrowLedge | kVantageFlagExplosiveHazard;
 
 // Section 4B per-sightline flags (mirror bake_btc1.py).
 constexpr std::uint8_t kVantageVisBreakableGlass = 0x01u;
@@ -781,7 +784,8 @@ public:
             if ((s.cover_mask_8 & bit) == 0u || (s.shoot_mask_8 & bit) == 0u) continue;
             const float d = std::sqrt(dist2d_sq(bot_pos, s.pos));
             const float fallback_bonus = (s.flags & kLowFlagHasFallback) ? 0.25f : 0.0f;
-            const float sc = (1.0f + fallback_bonus) * w - d * 0.0020f;
+            float sc = (1.0f + fallback_bonus) * w - d * 0.0020f;
+            if (s.flags & kLowFlagExplosiveHazard) sc -= 0.85f;
             if (sc > best_score) {
                 best_score = sc;
                 best = &s;
@@ -812,6 +816,7 @@ public:
             if (s.flags & kOffFlagTallGrass) conceal += 0.12f;
             if (s.flags & kOffFlagHasFallback) conceal += 0.15f;
             float sc = (angle_sc * 0.65f + bake_sc * 0.35f + conceal) * w;
+            if (s.flags & kOffFlagExplosiveHazard) sc -= 0.85f;
 #ifndef BTC1_MUTANT_IGNORE_ANGLE_BURN
             if (has_burned_pos && dist2d_sq(s.pos, burned_pos) <= (72.0f * 72.0f)) {
                 sc -= 0.85f;

@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Per-bot short-TTL walk-stall portal/area detour avoidance (bots_walk_stall_avoid=0).
 // Pure C++20 engine-free header (no Windows or IW5 headers) so botnav_walk_stall_avoid_host.exe
 // can verify 100% of logic + negative mutants offline.
@@ -26,7 +27,7 @@
 
 namespace botstall {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::size_t kRingSize = 4u;
 constexpr std::int32_t kTtlMs = 20000;
 constexpr std::int32_t kLocalPortalAvoidTtlMs = 12000;  // 12 s solo wrap-wide portal avoid

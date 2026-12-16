@@ -41,6 +41,8 @@
 #include <string_view>
 #include <vector>
 
+#include "hal/engine_hal.hpp"
+#include "hal/host_guard.hpp"
 #include "botnav_common.hpp"
 #include "botnav_core.hpp"
 #include "botnav_opcodes.hpp"
@@ -104,6 +106,10 @@
 #include "botnav_black_box.hpp"
 #include "botnav_black_box_step.hpp"
 
+namespace botskill {
+struct BotSkillProfile;
+}  // namespace botskill
+
 namespace botplug {
 
 using botnav::Vec3;
@@ -121,21 +127,23 @@ enum : std::uint32_t {
 constexpr int kRegistered = 16 + botnav::poly::kBuiltins + 3;
 struct vm_value { std::uint32_t raw; std::uint32_t type; };
 
-// Engine entrypoints verified by kEngine[] byte guards in botnav_plugin.cpp.
-inline const auto Scr_GetInt       = reinterpret_cast<int(__cdecl*)(unsigned)>(0x0056A010);
-inline const auto Scr_GetFloat     = reinterpret_cast<float(__cdecl*)(unsigned)>(0x0056A190);
-inline const auto Scr_GetVector    = reinterpret_cast<void(__cdecl*)(unsigned, float*)>(0x0056A4D0);
-inline const auto Scr_AddInt       = reinterpret_cast<void(__cdecl*)(int)>(0x0056AA20);
-inline const auto Scr_AddFloat     = reinterpret_cast<void(__cdecl*)(float)>(0x0056AA70);
-inline const auto Scr_AddString    = reinterpret_cast<void(__cdecl*)(const char*)>(0x0056AC00);
-inline const auto Scr_AddVector    = reinterpret_cast<void(__cdecl*)(const float*)>(0x0056AD20);
-inline const auto Scr_MakeArray    = reinterpret_cast<void(__cdecl*)()>(0x0056ADE0);
-inline const auto Scr_AddArray     = reinterpret_cast<void(__cdecl*)()>(0x0056AE30);
-inline const auto Dvar_GetString   = reinterpret_cast<const char*(__cdecl*)(const char*, const char*)>(0x005BDE50);
-inline const auto Dvar_FindVar     = reinterpret_cast<const void*(__cdecl*)(const char*)>(0x005BDCC0);
-inline const auto Scr_GetString    = reinterpret_cast<const char*(__cdecl*)(unsigned)>(0x0056A3D0);
-inline const auto Weapon_MoveScale = reinterpret_cast<void(__cdecl*)(std::uint32_t, std::uint32_t, float*, float*)>(0x004321F0);
-inline const auto PM_SprintTimeMax = reinterpret_cast<int(__cdecl*)(const void*)>(0x0041BA70);
+#ifndef BOTNAV_GAME_T4
+// IW5 engine entrypoints sourced from games/iw5/iw5_offsets.hpp (verified by kEngine[] guards).
+inline const auto Scr_GetInt       = reinterpret_cast<int(__cdecl*)(unsigned)>(botnav::iw5::kFnScrGetInt);
+inline const auto Scr_GetFloat     = reinterpret_cast<float(__cdecl*)(unsigned)>(botnav::iw5::kFnScrGetFloat);
+inline const auto Scr_GetVector    = reinterpret_cast<void(__cdecl*)(unsigned, float*)>(botnav::iw5::kFnScrGetVector);
+inline const auto Scr_AddInt       = reinterpret_cast<void(__cdecl*)(int)>(botnav::iw5::kFnScrAddInt);
+inline const auto Scr_AddFloat     = reinterpret_cast<void(__cdecl*)(float)>(botnav::iw5::kFnScrAddFloat);
+inline const auto Scr_AddString    = reinterpret_cast<void(__cdecl*)(const char*)>(botnav::iw5::kFnScrAddString);
+inline const auto Scr_AddVector    = reinterpret_cast<void(__cdecl*)(const float*)>(botnav::iw5::kFnScrAddVector);
+inline const auto Scr_MakeArray    = reinterpret_cast<void(__cdecl*)()>(botnav::iw5::kFnScrMakeArray);
+inline const auto Scr_AddArray     = reinterpret_cast<void(__cdecl*)()>(botnav::iw5::kFnScrAddArray);
+inline const auto Dvar_GetString   = reinterpret_cast<const char*(__cdecl*)(const char*, const char*)>(botnav::iw5::kFnDvarGetString);
+inline const auto Dvar_FindVar     = reinterpret_cast<const void*(__cdecl*)(const char*)>(botnav::iw5::kFnDvarFindVar);
+inline const auto Scr_GetString    = reinterpret_cast<const char*(__cdecl*)(unsigned)>(botnav::iw5::kFnScrGetString);
+inline const auto Weapon_MoveScale = reinterpret_cast<void(__cdecl*)(std::uint32_t, std::uint32_t, float*, float*)>(botnav::iw5::kFnWeaponMoveScale);
+inline const auto PM_SprintTimeMax = reinterpret_cast<int(__cdecl*)(const void*)>(botnav::iw5::kFnPMSprintTimeMax);
+#endif
 
 // Core plugin globals & plumbing (defined in botnav_plugin.cpp).
 extern plutonium::sdk::iinterface* g_iface;
@@ -190,7 +198,7 @@ void botnav_poly_level_start();
 void botnav_poly_register(plutonium::sdk::interfaces::gsc* gsc);
 bool trace_poly_dispatch(const std::string& op);
 namespace polyg {
-constexpr int kSlots = 18;
+constexpr int kSlots = botnav::hal::GameTraits::kMaxClients;
 struct Slot {
     std::uint32_t level = 0;
     botnav::poly::Route route;
@@ -314,7 +322,7 @@ namespace sightg {
 inline const auto kSightTrace  = reinterpret_cast<void(__cdecl*)(int*, const float*, const float*, int, int, int)>(0x0050D080);
 inline const auto kBulletTrace = reinterpret_cast<void(__cdecl*)(void*, const float*, const float*, int, int, int)>(0x0050CFB0);
 inline const auto kSurfaceName = reinterpret_cast<const char*(__cdecl*)(int)>(0x005C4750);
-constexpr int kNoEntity = 0x7ff;
+constexpr int kNoEntity = botnav::common::kEntityNumNone;
 constexpr int kSightMask = 0x801803;
 constexpr int kBulletMask = 0x806831;
 constexpr int kContentsFoliage = 0x2;
@@ -468,6 +476,8 @@ void trace_body_on_player_reset(unsigned int client_num);
 void trace_body_on_map_init(const std::string& map);
 void trace_body_on_game_shutdown(int free_scripts);
 void trace_body_on_shutdown();
+void trace_body_apply_persona(int bot_ent, std::uint8_t arch_id, std::uint8_t eff_arch_id,
+                              const botskill::BotSkillProfile& sk);
 bool trace_body_dispatch(botnav::opcodes::BotOp op);
 bool trace_body_native_offhand_active();
 bool trace_body_tact_vantages_on();
@@ -576,7 +586,8 @@ void trace_brain_on_smoke(const botnav::eyes::Vec3f& origin, std::int32_t start_
 void trace_brain_on_frame_sync(std::int32_t now_ms, std::uint32_t sync_flags);
 void trace_brain_on_round(int kind);
 void trace_brain_on_spawn(int ent, std::int32_t now_ms);
-void trace_brain_on_damage(int victim, int attacker, int dmg, std::int32_t now_ms);
+void trace_brain_on_damage(int victim, int attacker, int dmg, std::int32_t now_ms,
+                           const botnav::eyes::Vec3f& vdir = botnav::eyes::Vec3f{0.0f, 0.0f, 0.0f});
 void on_ordnance_hitmarker_hook(int attacker_ent, int victim_ent, const char* weapon, bool hit_blast_shield,
                                 std::int32_t now_ms);
 void on_bot_skill_profile_hook(int bot_ent, const botskill::BotSkillProfile& prof);

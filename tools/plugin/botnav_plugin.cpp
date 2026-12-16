@@ -380,7 +380,7 @@ bool dedicated_hardware_ok(std::string* out_failed) {
 }
 
 bool read_client_speed_cap(std::uint32_t entnum, double* out_walk, double* out_sprint) {
-    if (!g_ready || entnum >= 18u || !out_walk || !out_sprint) return false;
+    if (!g_ready || entnum >= static_cast<std::uint32_t>(botnav::hal::GameTraits::kMaxClients) || !out_walk || !out_sprint) return false;
     __try {
         const std::uintptr_t ent = botnav::common::kGEntitiesAddr +
                                    static_cast<std::uintptr_t>(entnum) * botnav::common::kGEntityStride;
@@ -455,14 +455,13 @@ bool guards_pass() {
     return ok;
 }
 
-// ------------------------------------------------------- arguments, checked
+// ------------------------------------------------------- arguments, checked (routed through EngineHAL)
 unsigned nparams() {
-    return *reinterpret_cast<const unsigned*>(kVmInParams);
+    return botnav::hal::scr_num_params();
 }
 
 std::uint32_t arg_type(unsigned i) {
-    const vm_value* top = *reinterpret_cast<const vm_value* const*>(kVmTop);
-    return (top - i)->type;
+    return botnav::hal::scr_arg_type(i);
 }
 
 bool arg_given(unsigned i) {
@@ -830,9 +829,9 @@ public:
             flush_out();
             return;
         }
-        std::string hw_fail;
-        if (!dedicated_hardware_ok(&hw_fail)) {
-            log_info("NOT READY: not a dedicated server (" + hw_fail + "); every builtin returns undefined");
+        const auto guard = botnav::hal::evaluate_host_guard();
+        if (!guard.allow_arm) {
+            log_info("NOT READY: host guard refused (" + guard.reason + "); every builtin returns undefined");
             out_line("state notready notdedicated");
             flush_out();
             return;
@@ -880,6 +879,11 @@ public:
 botnav_plugin g_plugin;
 
 }  // namespace botplug
+
+#ifndef BOTNAV_GAME_T4
+#include "games/iw5/iw5_hal.inl"
+#include "games/iw5/iw5_host_guard.inl"
+#endif
 
 PLUTONIUM_API plutonium::sdk::plugin* PLUTONIUM_CALLBACK on_initialize() {
     return &botplug::g_plugin;

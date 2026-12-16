@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // In a fight, a bot keeps moving: it advances on its route, or it makes irregular sidesteps while it aims and shoots
 // (combat strafe & evasion legs for tactical movement).
 //
@@ -70,7 +71,7 @@
 namespace botlegs {
 
 // The same size as botbody::kBotBodyMaxSlots; the glue asserts it.
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 
 // From the plan. Most are "proposed".
 constexpr std::int32_t kAfterSightMs = 400;

@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_foresight.hpp -- Stage A: 6-Slot LocalThreatSlate & Dual-Distance Route Foresight
 // .
 //
@@ -21,7 +22,7 @@
 
 namespace botforesight {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr int kMaxSlateSlots = 6;
 constexpr std::uint8_t kNoZone = 0xFFu;
 constexpr std::uint16_t kWalkUnreachable = 0xFFFFu;

@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Limit on the bots' flashes and stuns.
 //
 // Pure logic, no engine calls, so flash_limit_selftest.py can run it offline. Only botnav_body_glue.inl includes
@@ -30,7 +31,7 @@ constexpr std::int32_t kTeamGapMs = 4000;
 // A throw is over within about 2 s. A reservation this old lost its end, so it counts as released at this age.
 constexpr std::int32_t kReserveMaxMs = 5000;
 
-constexpr int kSlots = 18;               // the glue checks this against botbody::kBotBodyMaxSlots
+constexpr int kSlots = botnav::hal::GameTraits::kMaxClients;               // the glue checks this against botbody::kBotBodyMaxSlots
 constexpr std::uint8_t kNoZone = 0xFFu;  // the glue checks this against botnav::belief::kNoZone
 constexpr int kZones = 256;              // every uint8 value. kNoZone is one shared zone like any other
 constexpr int kTeamKeys = 8 + kSlots;    // 0..7 = team number, 8.. = one per bot (free-for-all)

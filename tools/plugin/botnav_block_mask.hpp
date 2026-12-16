@@ -10,14 +10,16 @@
 // Pure logic. With the switch off, it's everybody, as before.
 #pragma once
 
+#include "hal/game_traits.hpp"
+
 #include <array>
 #include <cstddef>
 #include <cstdint>
 
 namespace botblock {
 
-constexpr int kMaxPlayers = 18;
-constexpr std::uint32_t kEverybody = 0xFFFFFFFFu;
+constexpr int kMaxPlayers = botnav::hal::GameTraits::kMaxClients;
+constexpr std::uint64_t kEverybody = ~0ull;
 constexpr std::int32_t kMaxAgeMs = 250;  // an older answer from the eyes doesn't count. The same limit as for targets
 
 struct Player {
@@ -43,13 +45,13 @@ struct In {
 };
 
 // One bit for each player number.
-inline std::uint32_t mask(bool on, const In& in, const Players& players) noexcept {
+inline std::uint64_t mask(bool on, const In& in, const Players& players) noexcept {
 #ifndef BLOCK_MUTANT_OFF_IS_NOBODY
     if (!on) return kEverybody;
 #else
-    if (!on) return 0u;
+    if (!on) return 0ull;
 #endif
-    std::uint32_t out = 0u;
+    std::uint64_t out = 0ull;
     if (in.self < 0 || in.self >= kMaxPlayers) return out;
     const int team = players[static_cast<std::size_t>(in.self)].team;
 #ifdef BLOCK_MUTANT_FREE_FOR_ALL_HAS_TEAMMATES
@@ -60,11 +62,11 @@ inline std::uint32_t mask(bool on, const In& in, const Players& players) noexcep
     for (int e = 0; has_mates && e < kMaxPlayers; ++e) {
         const Player& p = players[static_cast<std::size_t>(e)];
 #ifdef BLOCK_MUTANT_COUNTS_EVERY_ENEMY
-        if (e != in.self && p.alive) out |= 1u << e;
+        if (e != in.self && p.alive) out |= 1ull << e;
 #elif defined(BLOCK_MUTANT_COUNTS_THE_DEAD)
-        if (e != in.self && p.team == team) out |= 1u << e;
+        if (e != in.self && p.team == team) out |= 1ull << e;
 #else
-        if (e != in.self && p.alive && p.team == team) out |= 1u << e;
+        if (e != in.self && p.alive && p.team == team) out |= 1ull << e;
 #endif
     }
     const std::int32_t age = in.now_ms - in.eyes_ms;
@@ -82,7 +84,7 @@ inline std::uint32_t mask(bool on, const In& in, const Players& players) noexcep
 #else
         if (!c.visible || c.orient_only) continue;
 #endif
-        if (players[static_cast<std::size_t>(c.ent)].alive) out |= 1u << c.ent;
+        if (players[static_cast<std::size_t>(c.ent)].alive) out |= 1ull << c.ent;
     }
     return out;
 }

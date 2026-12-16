@@ -11,6 +11,8 @@
 //   - 0x422360 pm_air_move: flat XY view projection, accel 1.0; 0x5ce820 integer velocity rounding (28.7 deg world-axis window, 333 u/s^2).
 //   - _bot_aim.gsc:396-436,700-727: semi-implicit Euler view spring; movement look_turn aim_time=0.2 s -> wn=min(18, 4/0.2)=18 rad/s, zeta=0.7.
 
+#include "hal/game_traits.hpp"
+
 #include <cmath>
 #include <cstdint>
 
@@ -19,10 +21,11 @@ namespace fastmove {
 constexpr float kPi = 3.14159265358979323846f;
 constexpr float kDeg2Rad = kPi / 180.0f;
 constexpr float kRad2Deg = 180.0f / kPi;
-constexpr uint32_t kBtnSprint = 0x2u;
-constexpr uint32_t kPmfSprinting = 0x4000u;
-constexpr uint32_t kPmfMantleOrLadder = 0xCu;  // bit 2 (4) mantle, bit 3 (8) ladder
-constexpr int32_t kEntityNone = 2047;
+constexpr uint32_t kBtnSprint = botnav::hal::GameTraits::Buttons::kSprint;
+constexpr uint32_t kPmfSprinting = botnav::hal::GameTraits::PmFlags::kSprinting;
+constexpr uint32_t kPmfMantleOrLadder =
+    botnav::hal::GameTraits::PmFlags::kMantle | botnav::hal::GameTraits::PmFlags::kLadder;
+constexpr int32_t kEntityNone = botnav::hal::GameTraits::kEntityNumNone;
 constexpr int kSprintFwdMin = 106;
 constexpr float kSprintReachDeg = 33.7f;       // atan(0.667) = 33.69 deg (DB3 0x4225d2, _bot_internal.gsc:1867)
 constexpr float kSprintReenterDeg = 30.0f;     // 3.7 deg hysteresis on Form A sprint re-entry (2nd reader 3f232cc5)

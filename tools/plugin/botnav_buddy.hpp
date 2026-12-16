@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_buddy.hpp -- Pure Core: Event-Driven Buddy Teamwork
 // .
 //
@@ -32,7 +33,7 @@
 
 namespace botbuddy {
 
-constexpr uint32_t kMaxSlots             = 18u;
+constexpr uint32_t kMaxSlots             = static_cast<uint32_t>(botnav::hal::GameTraits::kMaxClients);
 constexpr uint8_t  kNoZone               = 0xFFu;
 constexpr uint16_t kWalkUnreachable      = 0xFFFFu;
 constexpr uint16_t kMaxWalkTimeDs        = 25u;      // <= 2.5 s real walkable path
@@ -52,9 +53,9 @@ constexpr float    kBanterChance         = 0.35f;    // 35% chance on human trad
 constexpr int32_t  kHeavyDamageMin       = 45;       // heavy damage trigger for Trade Swing
 constexpr uint32_t kKcPostTradeWindowMs  = 2500u;    // fresh post-trade window for KC tag boost
 
-// IW5 PlayerSnap stealth perk masks
-constexpr uint32_t kPerkDeadSilenceMask  = 0x20000000u;  // perks0 & 0x20000000u
-constexpr uint32_t kPerkAssassinMask     = 0x00000010u;  // perks1 & 0x10u
+// Per-game PlayerSnap stealth perk masks (sourced from GameTraits::EarPerks)
+constexpr uint32_t kPerkDeadSilenceMask  = botnav::hal::GameTraits::EarPerks::kDeadSilence;
+constexpr uint32_t kPerkAssassinMask     = botnav::hal::GameTraits::EarPerks::kAssassin;
 
 // Unified 20-archetype IDs (matching botbrain::ArchetypeId / botbody 0..19)
 enum ArchetypeId : uint8_t {
@@ -95,6 +96,9 @@ enum ModeKind : uint8_t {
     MODE_GUNGAME = 10u,
     MODE_OIC     = 11u,
     MODE_INFECT  = 12u,
+#ifdef BOTNAV_GAME_T4
+    MODE_TWAR    = 13u,
+#endif
 };
 
 enum BuddyRole : uint8_t {
@@ -333,7 +337,11 @@ inline bool is_mode_eligible(const BuddyConfig& cfg) noexcept {
 
 inline bool is_objective_overwatch_mode(ModeKind mode) noexcept {
     return mode == MODE_DOM || mode == MODE_HQ || mode == MODE_DZ ||
-           mode == MODE_SD || mode == MODE_SAB || mode == MODE_DEM;
+           mode == MODE_SD || mode == MODE_SAB || mode == MODE_DEM
+#ifdef BOTNAV_GAME_T4
+           || mode == MODE_TWAR
+#endif
+           ;
 }
 
 inline bool is_overwatch_only_archetype(uint8_t arch) noexcept {

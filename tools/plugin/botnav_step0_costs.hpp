@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Two measurements for Step 0, of
 // Print-only: nothing else reads them.
 //
@@ -20,7 +21,7 @@
 
 namespace botcost {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr double kOppMinUnits = 300.0;
 constexpr float kOppMinExpected = 0.25f;
 constexpr std::int32_t kOppGapMs = 5000;
@@ -67,7 +68,7 @@ private:
 
 class Burst {
 public:
-    static constexpr int kMaxRequests = 18;
+    static constexpr int kMaxRequests = kMaxBots;
 
     // Starts a burst: `requests` requests of `lines_each` lines, all asked for now. False: one is still running, or
     // the numbers are out of range.

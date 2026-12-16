@@ -1492,10 +1492,53 @@ inline fs::path get_bwr_updater_state_dir() {
     return {};
 }
 
-// Persist non-empty fs_basepath into %LOCALAPPDATA%\BotWarfareReborn\updater.json while
-// preserving auto_check, skipped_version, last_checked_utc, and last_attempted_apply_version.
-inline bool persist_updater_last_game_dir(const fs::path& state_dir, const std::string& game_dir) {
-    if (state_dir.empty() || game_dir.empty()) return false;
+// Sanitize an IW5 player name for safe LAN relaunch (--relaunch-name / updater.json).
+// Trims outer ASCII whitespace, rejects control chars (<0x20, 0x7F), quotes, semicolons,
+// backslashes, and newlines, truncates cleanly to <=32 UTF-8 bytes, and skips empty or
+// default "Unknown Soldier" (case-insensitive).
+inline std::string sanitize_relaunch_name(const std::string& raw) {
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+    while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+    if (b >= e) return {};
+
+    std::string s = raw.substr(b, e - b);
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7F || c == '"' || c == ';' || c == '\\') {
+            return {};
+        }
+    }
+
+    if (s.size() > 32) {
+        size_t cut = 32;
+        // Avoid splitting a multi-byte UTF-8 sequence (continuation bytes 10xxxxxx)
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+        s.resize(cut);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    }
+    if (s.empty()) return {};
+
+    std::string lower;
+    lower.reserve(s.size());
+    for (unsigned char c : s) {
+        lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+    }
+    if (lower == "unknown soldier") return {};
+    return s;
+}
+
+inline bool is_safe_relaunch_name(const std::string& name) {
+    return !name.empty() && sanitize_relaunch_name(name) == name;
+}
+
+// Persist non-empty fs_basepath and/or sanitized player name into
+// %LOCALAPPDATA%\BotWarfareReborn\updater.json while preserving auto_check,
+// skipped_version, last_checked_utc, and last_attempted_apply_version.
+inline bool persist_updater_last_game_dir(const fs::path& state_dir, const std::string& game_dir,
+                                          const std::string& player_name = "") {
+    const std::string clean_name = sanitize_relaunch_name(player_name);
+    if (state_dir.empty() || (game_dir.empty() && clean_name.empty())) return false;
     const fs::path prefs_path = state_dir / "updater.json";
     JsonVal j = JsonVal::make_obj();
     std::string existing;
@@ -1505,14 +1548,19 @@ inline bool persist_updater_last_game_dir(const fs::path& state_dir, const std::
             j = std::move(parsed);
         }
     }
-    if (j.str_or("last_game_dir", "") == game_dir) return true;
+    const bool game_unchanged = game_dir.empty() || j.str_or("last_game_dir", "") == game_dir;
+    const bool name_unchanged = clean_name.empty() || j.str_or("last_player_name", "") == clean_name;
+    if (game_unchanged && name_unchanged) return true;
     if (j.obj.find("auto_check") == j.obj.end()) j.obj["auto_check"] = JsonVal::make_bool(true);
     if (j.obj.find("skipped_version") == j.obj.end()) j.obj["skipped_version"] = JsonVal::make_str("");
     if (j.obj.find("last_checked_utc") == j.obj.end()) j.obj["last_checked_utc"] = JsonVal::make_str("");
+    if (j.obj.find("last_game_dir") == j.obj.end()) j.obj["last_game_dir"] = JsonVal::make_str("");
+    if (j.obj.find("last_player_name") == j.obj.end()) j.obj["last_player_name"] = JsonVal::make_str("");
     if (j.obj.find("last_attempted_apply_version") == j.obj.end()) {
         j.obj["last_attempted_apply_version"] = JsonVal::make_str("");
     }
-    j.obj["last_game_dir"] = JsonVal::make_str(game_dir);
+    if (!game_dir.empty()) j.obj["last_game_dir"] = JsonVal::make_str(game_dir);
+    if (!clean_name.empty()) j.obj["last_player_name"] = JsonVal::make_str(clean_name);
     return write_file_atomic(prefs_path, json_dump(j) + "\n");
 }
 
@@ -1539,7 +1587,8 @@ inline bool should_spawn_startup_update_check(const fs::path& state_dir, int64_t
 inline std::vector<std::string> build_updater_apply_argv(const fs::path& updater_exe,
                                                          uint32_t self_pid,
                                                          const std::string& game_dir,
-                                                         const std::string& fs_game) {
+                                                         const std::string& fs_game,
+                                                         const std::string& player_name = "") {
     std::vector<std::string> argv = {
         updater_exe.string(),
         "--apply",
@@ -1554,6 +1603,11 @@ inline std::vector<std::string> build_updater_apply_argv(const fs::path& updater
     if (!norm_mod.empty() && is_safe_fs_game(norm_mod)) {
         argv.push_back("--fs-game");
         argv.push_back(norm_mod);
+    }
+    const std::string clean_name = sanitize_relaunch_name(player_name);
+    if (!clean_name.empty()) {
+        argv.push_back("--relaunch-name");
+        argv.push_back(clean_name);
     }
     return argv;
 }

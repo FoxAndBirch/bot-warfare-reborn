@@ -3,6 +3,11 @@
 // and canonical 20-archetype IDs shared across botnav.dll translation units.
 // Zero Windows/Plutonium/SEH headers; safe to include from /EHsc pure-math TUs.
 
+#include "hal/game_traits.hpp"
+#ifndef BOTNAV_GAME_T4
+#include "games/iw5/iw5_offsets.hpp"
+#endif
+
 #include <cmath>
 #include <cstdint>
 
@@ -31,20 +36,24 @@ inline float dot(const Vec3f& a, const Vec3f& b) noexcept {
     return a.x * b.x + a.y * b.y + a.z * b.z;
 }
 
-// Verified IW5 dedicated server (iw5mp.exe) base addresses, VM layout, and entity constants.
-constexpr std::uintptr_t kPreferredBase   = 0x00400000u;
-constexpr std::uintptr_t kLevelTimeAddr   = 0x01C6D980u;
-constexpr std::uintptr_t kVmTopAddr       = 0x020B4A90u;
-constexpr std::uintptr_t kVmInParamsAddr  = 0x020B4A98u;
-constexpr std::uintptr_t kGEntitiesAddr   = 0x01A66E28u;
-constexpr std::uint32_t  kGEntityStride   = 0x274u;
-constexpr std::uint32_t  kGEntityClient   = 0x158u;
-constexpr std::uintptr_t kWeapCompleteAddr = 0x008DF9C0u;
-constexpr std::uintptr_t kWeapDefsAddr     = 0x008DFD88u;
+#ifndef BOTNAV_GAME_T4
+// Legacy IW5 address aliases (canonical definitions live in games/iw5/iw5_offsets.hpp).
+constexpr std::uintptr_t kPreferredBase    = botnav::iw5::kPreferredBase;
+constexpr std::uintptr_t kLevelTimeAddr    = botnav::iw5::kLevelTimeAddr;
+constexpr std::uintptr_t kVmTopAddr        = botnav::iw5::kVmTopAddr;
+constexpr std::uintptr_t kVmInParamsAddr   = botnav::iw5::kVmInParamsAddr;
+constexpr std::uintptr_t kGEntitiesAddr    = botnav::iw5::kGEntitiesAddr;
+constexpr std::uint32_t  kGEntityStride    = botnav::iw5::kGEntityStride;
+constexpr std::uint32_t  kGEntityClient    = botnav::iw5::kGEntityClient;
+constexpr std::uintptr_t kWeapCompleteAddr = botnav::iw5::kWeapCompleteAddr;
+constexpr std::uintptr_t kWeapDefsAddr     = botnav::iw5::kWeapDefsAddr;
+#else
+constexpr std::uintptr_t kPreferredBase    = t4::kPreferredBase;
+#endif
 
-constexpr int kMaxClients    = 18;
-constexpr int kMaxEntities   = 2048;
-constexpr int kEntityNumNone = 2047;  // IW5 GENTITYNUM_BITS=11 -> 0x7FF
+constexpr int kMaxClients    = botnav::hal::GameTraits::kMaxClients;
+constexpr int kMaxEntities   = botnav::hal::GameTraits::kMaxEntities;
+constexpr int kEntityNumNone = botnav::hal::GameTraits::kEntityNumNone;
 
 // Script VM stack value types (Scr_Get* handlers in iw5mp.exe).
 enum VmValueType : std::uint32_t {

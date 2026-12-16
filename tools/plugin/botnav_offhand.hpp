@@ -51,13 +51,14 @@ struct Vec3f {
 
 constexpr uint32_t kMaxSlots = botbody::kBotBodyMaxSlots;  // 18
 
-// IW5 usercmd_s.buttons offhand ownership bits
-constexpr uint32_t kOffhandBtnFrag   = 0x00004000u;  // +frag (ps+0x368 primary, 0x42dbc0 throwback)
-constexpr uint32_t kOffhandBtnSmoke  = 0x00008000u;  // +smoke (ps+0x36c secondary)
-constexpr uint32_t kOffhandBtnCancel = 0x00200000u;  // weapon-switch cancel in State 18 (WeaponDef+0x79a)
-constexpr uint32_t kOffhandBtnUse    = 0x00000008u;  // +activate (GSC bombs/gear; C4 alt_detonate)
+// Offhand ownership bits (sourced from GameTraits::Buttons; on T4 kOffhandBtnCancel is 0 so
+// infantry offhand NEVER collides with WaW tank +handbrake 0x200000).
+constexpr uint32_t kOffhandBtnFrag   = botnav::hal::GameTraits::Buttons::kFrag;
+constexpr uint32_t kOffhandBtnSmoke  = botnav::hal::GameTraits::Buttons::kSmoke;
+constexpr uint32_t kOffhandBtnCancel = botnav::hal::GameTraits::Buttons::kOffhandCancel;
+constexpr uint32_t kOffhandBtnUse    = botnav::hal::GameTraits::Buttons::kActivate;
 constexpr uint32_t kOffhandSlotMask  = kOffhandBtnFrag | kOffhandBtnSmoke;
-constexpr uint32_t kOffhandOwnedMask = kOffhandBtnFrag | kOffhandBtnSmoke | kOffhandBtnCancel;
+constexpr uint32_t kOffhandOwnedMask = botnav::hal::GameTraits::Buttons::kInfantryOffhandMask;
 
 // IW5 weaponState (ps+0x24c)
 constexpr uint32_t kWeapStateReady       = 0u;
@@ -70,15 +71,15 @@ constexpr uint32_t kWeapStateOffhandEnd  = 21u;  // 0x15 raise weapon (0x42dc10 
 constexpr uint32_t kWeapStateBlocked29   = 29u;
 constexpr uint32_t kWeapStateBlocked30   = 30u;
 
-// IW5 pm_flags & playerState gate masks (0x42dc10)
-constexpr uint32_t kPmFlagSprint     = 0x00004000u;  // ps+0x0c & 0x4000
-constexpr uint32_t kPsF8BlockMask    = 0x00203800u;  // ps+0xf8 & 0x203800
-constexpr uint32_t kPs374BlockMask   = 0x00001080u;  // ps+0x374 & 0x1080
-constexpr uint32_t kPerkQuickdrawPro = 0x00080000u;  // ps+0x4ec & 0x80000
+// pm_flags & playerState gate masks (sourced from GameTraits)
+constexpr uint32_t kPmFlagSprint     = botnav::hal::GameTraits::PmFlags::kSprinting;
+constexpr uint32_t kPsF8BlockMask    = botnav::hal::GameTraits::OffhandMasks::kPsEFlagsBlock;
+constexpr uint32_t kPs374BlockMask   = botnav::hal::GameTraits::OffhandMasks::kPsWeapFlagsBlock;
+constexpr uint32_t kPerkQuickdrawPro = botnav::hal::GameTraits::OffhandMasks::kPerkQuickdrawPro;
 
-// IW5 flight physics & trace constants
+// Offhand flight physics & trace constants
 constexpr float    kGravityU           = 800.0f;       // 0x41a180
-constexpr uint32_t kFlightTraceMask    = 0x02806091u;  // 0x512fa0 ent+0x18c
+constexpr uint32_t kFlightTraceMask    = botnav::hal::GameTraits::OffhandMasks::kFlightTraceMask;
 constexpr uint32_t kBlastLosTraceMask  = kFlightTraceMask & ~0x02000000u;  // World-only (strip CONTENTS_BODY!)
 constexpr float    kDetLosLiftU        = 12.0f;        // Lift det_pos off surface before blast LOS
 constexpr float    kWallRestitutionN   = 0.30f;        // 0x50e970 normal bounce
@@ -97,7 +98,7 @@ constexpr uint32_t kArcChords          = 3u;           // 3 parabolic chord segm
 constexpr uint32_t kMaxTracesPerSolve  = 8u;           // Hard per-solve trace cap <= 8 (<= 250 us on dense maps)
 constexpr uint32_t kMaxFarWallBanks    = 2u;           // At most 2 far/back-wall banks for non-sticky offhands
 constexpr uint32_t kDefaultMaxSolvesPerTick = 1u;      // Global <= 1 bot solve per 50 ms tick
-constexpr uint32_t kMaxAlliesCheck     = 18u;
+constexpr uint32_t kMaxAlliesCheck     = kMaxSlots;
 
 enum OffhandKind : uint8_t {
     OFFHAND_NONE       = 0u,
@@ -808,7 +809,9 @@ inline void step_offhand_3ms(const OffhandCmd& cmd, OffhandExecState& st,
     // 5) State 18 hold / cook (0x42da90 requires BOTH oldcmd & 0xc000 AND cmd & 0xc000 every 3 ms substep!)
     if (ps.weapon_state == kWeapStateOffhandHold) {
         out_view_lock = true;
-        if (cmd.cancel_requested != 0u && cmd.non_cook_cancel != 0u) {
+        const bool allow_non_cook_cancel =
+            (kOffhandBtnCancel != 0u) && (cmd.cancel_requested != 0u) && (cmd.non_cook_cancel != 0u);
+        if (allow_non_cook_cancel) {
             // IW5 0x42da90: cancel (FUN_0042b2d0 -> State 21) ONLY runs inside ((oldcmd & 0xc000) && (cmd & 0xc000))!
             // MUST emit BOTH slot_btn AND kOffhandBtnCancel and arm State-21 double-throw lockout immediately!
             st.phase = OH_PHASE_CANCELING;
@@ -852,7 +855,9 @@ inline void step_offhand_3ms(const OffhandCmd& cmd, OffhandExecState& st,
     if (ps.weapon_state == kWeapStateOffhandInit || ps.weapon_state == kWeapStateOffhandPrep) {
         st.phase = OH_PHASE_PIN_PULL;
         out_view_lock = true;
-        if (cmd.cancel_requested != 0u && cmd.non_cook_cancel != 0u) {
+        const bool allow_non_cook_cancel =
+            (kOffhandBtnCancel != 0u) && (cmd.cancel_requested != 0u) && (cmd.non_cook_cancel != 0u);
+        if (allow_non_cook_cancel) {
             // Hold slot_btn | 0x200000 into State 18 so 0x42da90 sees oldcmd & 0xc000 AND cmd & 0x200000!
             st.phase = OH_PHASE_CANCELING;
             st.suppress_state21 = 1u;
@@ -866,7 +871,10 @@ inline void step_offhand_3ms(const OffhandCmd& cmd, OffhandExecState& st,
         } else {
             // Hold slot_btn HIGH into State 18 for both cookable & cancelable offhands so 0x42da90 sees oldcmd & 0xc000!
             // Normal non-cook throws drop slot_btn LOW on tick 1 of State 18 (0 ms extra delay).
-            emit_bits = (cmd.cook_off_hold != 0u || cmd.non_cook_cancel != 0u) ? slot_btn : 0u;
+            // When kOffhandBtnCancel == 0 (T4), never hold slot_btn for non-cookable offhands.
+            const bool hold_into_s18 =
+                (cmd.cook_off_hold != 0u) || ((kOffhandBtnCancel != 0u) && (cmd.non_cook_cancel != 0u));
+            emit_bits = hold_into_s18 ? slot_btn : 0u;
         }
         out_buttons = (incoming_buttons & ~kOffhandOwnedMask) | emit_bits;
         st.prev_emitted_slot = emit_bits & kOffhandSlotMask;
@@ -1063,6 +1071,14 @@ public:
             return;
         }
 
+        if constexpr (kOffhandBtnCancel == 0u) {
+            // Once a T4 post-pin emergency dump aim is selected, hold that safe dump aim through release.
+            if (s.emergency_dumped) {
+                if (s.def.cook_off_hold != 0u) io_cmd.cancel_requested = 1u;
+                return;
+            }
+        }
+
         // Recompute smooth velocity-compensated aim toward LOCKED anchor (same arc family!)
         float pitch = io_cmd.aim_pitch;
         float yaw = io_cmd.aim_yaw;
@@ -1115,10 +1131,14 @@ public:
 #endif
 
         // Non-cookable offhands (WeaponDef+0x79a != 0): immediate 0x200000 cancel for primary gun-up!
-        if (s.def.non_cook_cancel != 0u && s.def.cook_off_hold == 0u) {
-            io_cmd.cancel_requested = 1u;
-            ++stats_.cancels_issued;
-            return;
+        // On games without an offhand cancel button (T4: kOffhandBtnCancel == 0), post-pin throws
+        // cannot be pocketed; fall through to commit-and-throw + emergency dump when blocked.
+        if constexpr (kOffhandBtnCancel != 0u) {
+            if (s.def.non_cook_cancel != 0u && s.def.cook_off_hold == 0u) {
+                io_cmd.cancel_requested = 1u;
+                ++stats_.cancels_issued;
+                return;
+            }
         }
 
         // Cooking Frag in State 18: cannot pocket -> force immediate release!
@@ -1148,6 +1168,29 @@ public:
                 ++stats_.emergency_dumps_issued;
             }
             io_cmd.cancel_requested = 1u;  // Forces immediate State-18 release before ps+0x34 <= 550 ms!
+        } else if constexpr (kOffhandBtnCancel == 0u) {
+            // T4 commit-and-throw guard for post-pin throws (State 16/17/18/19):
+            // NEVER emit 0x200000 (+handbrake) or unlock view early. If path_blocked mid-windup,
+            // steer to a safe emergency dump angle so Molotovs/Stickies never hit our own face.
+            if (!s.emergency_dumped) {
+                if (path_blocked) {
+                    float dump_yaw = io_cmd.aim_yaw;
+                    float dump_pitch = -15.0f;
+                    select_emergency_dump_aim(eye, io_cmd.aim_yaw, s.def.blast_radius_u,
+                                              friendly_fire_on, allies, ally_count, cb,
+                                              dump_pitch, dump_yaw);
+                    io_cmd.aim_pitch = dump_pitch;
+                    io_cmd.aim_yaw = dump_yaw;
+                    s.emergency_dumped = true;
+                    ++stats_.emergency_dumps_issued;
+                } else {
+                    io_cmd.aim_pitch = pitch;
+                    io_cmd.aim_yaw = yaw;
+                }
+            }
+            if (s.def.cook_off_hold != 0u) {
+                io_cmd.cancel_requested = 1u;
+            }
         }
     }
 
@@ -1795,7 +1838,7 @@ OffhandSolveOut OffhandSolver::solve_throw(int bot_ent, const OffhandSolveIn& in
 //   C) #1 Priority Flush-Cover trigger wired off BodyPlanner's last_seen_pos + target_no_trace_ms + recent
 //      damage hit, routed through OffhandSolver self-harm veto & botflash 12 s zone / 4 s team lockouts.
 
-constexpr uint32_t kMaxLiveMissiles          = 16u;
+constexpr uint32_t kMaxLiveMissiles          = (botnav::hal::GameTraits::kMaxClients > 18) ? 32u : 16u;
 constexpr float    kHudGrenadeIndicatorU     = 250.0f;  // Honest IW5 HUD grenade indicator radius
 constexpr float    kEvasionPadU              = 48.0f;   // Clearance margin beyond blast_radius_u
 constexpr float    kMaxSafeDropU             = 72.0f;   // Hard-ledge max safe floor drop (u)

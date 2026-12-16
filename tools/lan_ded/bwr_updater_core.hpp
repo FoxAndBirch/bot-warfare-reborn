@@ -599,6 +599,7 @@ struct UpdaterPrefs {
     std::string skipped_version;
     std::string last_checked_utc;
     std::string last_game_dir;
+    std::string last_player_name;
     std::string last_attempted_apply_version;
 };
 
@@ -612,6 +613,7 @@ inline UpdaterPrefs read_updater_prefs(const fs::path& state_dir) {
     p.skipped_version = j.str_or("skipped_version", "");
     p.last_checked_utc = j.str_or("last_checked_utc", "");
     p.last_game_dir = j.str_or("last_game_dir", "");
+    p.last_player_name = j.str_or("last_player_name", "");
     p.last_attempted_apply_version = j.str_or("last_attempted_apply_version", "");
     return p;
 }
@@ -622,6 +624,7 @@ inline bool write_updater_prefs(const fs::path& state_dir, const UpdaterPrefs& p
     j.obj["skipped_version"] = bwded::JsonVal::make_str(p.skipped_version);
     j.obj["last_checked_utc"] = bwded::JsonVal::make_str(p.last_checked_utc);
     j.obj["last_game_dir"] = bwded::JsonVal::make_str(p.last_game_dir);
+    j.obj["last_player_name"] = bwded::JsonVal::make_str(p.last_player_name);
     j.obj["last_attempted_apply_version"] = bwded::JsonVal::make_str(p.last_attempted_apply_version);
     return bwded::write_file_atomic(state_dir / "updater.json", bwded::json_dump(j) + "\n");
 }
@@ -1484,6 +1487,52 @@ inline bool wait_for_bwr_processes_to_exit(uint32_t wait_pid, uint32_t timeout_m
     }
 }
 
+// Sanitize an IW5 LAN player name (matches bwded::sanitize_relaunch_name).
+// Trims outer ASCII whitespace, rejects control chars (<0x20, 0x7F), quotes, semicolons,
+// backslashes, and newlines, truncates cleanly to <=32 UTF-8 bytes, and skips empty or
+// default "Unknown Soldier" (case-insensitive).
+inline std::string sanitize_relaunch_name(const std::string& raw) {
+    size_t b = 0;
+    size_t e = raw.size();
+    while (b < e && (raw[b] == ' ' || raw[b] == '\t')) ++b;
+    while (e > b && (raw[e - 1] == ' ' || raw[e - 1] == '\t')) --e;
+    if (b >= e) return {};
+
+    std::string s = raw.substr(b, e - b);
+    for (unsigned char c : s) {
+        if (c < 0x20 || c == 0x7F || c == '"' || c == ';' || c == '\\') {
+            return {};
+        }
+    }
+
+    if (s.size() > 32) {
+        size_t cut = 32;
+        while (cut > 0 && (static_cast<unsigned char>(s[cut]) & 0xC0) == 0x80) --cut;
+        s.resize(cut);
+        while (!s.empty() && (s.back() == ' ' || s.back() == '\t')) s.pop_back();
+    }
+    if (s.empty()) return {};
+
+    std::string lower;
+    lower.reserve(s.size());
+    for (unsigned char c : s) {
+        lower.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+    }
+    if (lower == "unknown soldier") return {};
+    return s;
+}
+
+inline bool is_safe_relaunch_name(const std::string& name) {
+    return !name.empty() && sanitize_relaunch_name(name) == name;
+}
+
+inline std::string resolve_effective_relaunch_name(const std::string& cli_name,
+                                                   const std::string& prefs_name) {
+    const std::string clean_cli = sanitize_relaunch_name(cli_name);
+    if (!clean_cli.empty()) return clean_cli;
+    return sanitize_relaunch_name(prefs_name);
+}
+
 struct RelaunchSpec {
     std::vector<std::string> argv;
     fs::path cwd;
@@ -1491,8 +1540,12 @@ struct RelaunchSpec {
     bool inherit_handles = false;
 };
 
+// Verified against plutonium-launcher-win32.exe (0x44c3be / 0x263018):
+// Signed-in Plutonium LAN mode launches plutonium-bootstrapper-win32.exe with
+// `-lan +name <player_name>` (IW5 Cbuf_AddEarlyCommands sets the `name` dvar).
 inline bool build_relaunch_spec(const fs::path& pluto_root, const std::string& game_dir,
-                                const std::string& fs_game, RelaunchSpec* out, std::string* err) {
+                                const std::string& fs_game, RelaunchSpec* out, std::string* err,
+                                const std::string& relaunch_name = "") {
     if (pluto_root.empty()) {
         if (err) *err = "missing Plutonium root directory";
         return false;
@@ -1517,6 +1570,11 @@ inline bool build_relaunch_spec(const fs::path& pluto_root, const std::string& g
         "-lan",
         "-no-upnp",
     };
+    const std::string clean_name = sanitize_relaunch_name(relaunch_name);
+    if (!clean_name.empty()) {
+        spec.argv.push_back("+name");
+        spec.argv.push_back(clean_name);
+    }
     if (!fs_game.empty()) {
         spec.argv.push_back("+set");
         spec.argv.push_back("fs_game");
@@ -1544,8 +1602,8 @@ inline std::string wide_to_utf8(const std::wstring& w) {
     return s;
 }
 
-inline std::wstring quote_win_arg_w(const std::wstring& a) {
-    if (!a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos) return a;
+inline std::wstring quote_win_arg_w(const std::wstring& a, bool force_quote = false) {
+    if (!force_quote && !a.empty() && a.find_first_of(L" \t\"") == std::wstring::npos) return a;
     std::wstring out = L"\"";
     size_t bs = 0;
     for (wchar_t c : a) {
@@ -1566,6 +1624,56 @@ inline std::wstring quote_win_arg_w(const std::wstring& a) {
     return out;
 }
 
+inline std::vector<std::wstring> build_trampoline_args(const fs::path& target_exe,
+                                                       uint32_t parent_pid,
+                                                       const fs::path& root,
+                                                       const fs::path& state_dir,
+                                                       uint32_t wait_pid,
+                                                       const std::string& relaunch_game_dir,
+                                                       const std::string& fs_game,
+                                                       const std::string& relaunch_name = "") {
+    std::vector<std::wstring> args = {
+        target_exe.wstring(),
+        L"--apply",
+        L"--self-copied",
+        L"--wait-parent-pid", std::to_wstring(parent_pid),
+        L"--root", root.wstring(),
+        L"--state-dir", state_dir.wstring(),
+    };
+    if (wait_pid != 0) {
+        args.push_back(L"--wait-pid");
+        args.push_back(std::to_wstring(wait_pid));
+    }
+    if (!relaunch_game_dir.empty()) {
+        args.push_back(L"--relaunch-game-dir");
+        args.push_back(utf8_to_wide(relaunch_game_dir));
+    }
+    if (!fs_game.empty()) {
+        args.push_back(L"--fs-game");
+        args.push_back(utf8_to_wide(fs_game));
+    }
+    const std::string clean_name = sanitize_relaunch_name(relaunch_name);
+    if (!clean_name.empty()) {
+        args.push_back(L"--relaunch-name");
+        args.push_back(utf8_to_wide(clean_name));
+    }
+    return args;
+}
+
+inline std::wstring format_relaunch_cmdline_w(const RelaunchSpec& spec) {
+    std::wstring cmdline;
+    for (size_t i = 0; i < spec.argv.size(); ++i) {
+        if (i) cmdline.push_back(L' ');
+        const std::wstring w = utf8_to_wide(spec.argv[i]);
+        // Force-quote the value after "+name" if it contains '+' so IW5 Com_ParseCommandLine
+        // does not split the player name into a second console command.
+        const bool is_name_val = (i > 0 && spec.argv[i - 1] == "+name");
+        const bool need_plus_quote = is_name_val && (w.find(L'+') != std::wstring::npos);
+        cmdline += quote_win_arg_w(w, need_plus_quote);
+    }
+    return cmdline;
+}
+
 inline bool launch_mw3_lan(const RelaunchSpec& spec, std::string* err) {
     if (spec.argv.empty()) {
         if (err) *err = "empty relaunch argv";
@@ -1576,11 +1684,7 @@ inline bool launch_mw3_lan(const RelaunchSpec& spec, std::string* err) {
         if (err) *err = "Plutonium bootstrapper not found: " + spec.argv[0];
         return false;
     }
-    std::wstring cmdline;
-    for (size_t i = 0; i < spec.argv.size(); ++i) {
-        if (i) cmdline.push_back(L' ');
-        cmdline += quote_win_arg_w(utf8_to_wide(spec.argv[i]));
-    }
+    const std::wstring cmdline = format_relaunch_cmdline_w(spec);
     std::vector<wchar_t> mutable_cmd(cmdline.begin(), cmdline.end());
     mutable_cmd.push_back(L'\0');
 

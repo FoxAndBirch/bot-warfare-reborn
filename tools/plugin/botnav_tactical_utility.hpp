@@ -128,6 +128,9 @@ enum ModeId : uint8_t {
     MODE_OIC     = 18u,
     MODE_JUGG    = 19u,
     MODE_TJUGG   = 20u,
+#ifdef BOTNAV_GAME_T4
+    MODE_TWAR    = 21u,  // WaW (T4) War (tug-of-war)
+#endif
 };
 
 struct Vec3f {
@@ -179,12 +182,20 @@ inline bool utility_mode_allowed(ModeId mode) noexcept {
 }
 
 inline bool is_fixed_spawn_opening_mode(ModeId mode) noexcept {
-    return mode == MODE_SD || mode == MODE_DOM || mode == MODE_DD || mode == MODE_SAB || mode == MODE_CTF;
+    return mode == MODE_SD || mode == MODE_DOM || mode == MODE_DD || mode == MODE_SAB || mode == MODE_CTF
+#ifdef BOTNAV_GAME_T4
+           || mode == MODE_TWAR
+#endif
+           ;
 }
 
 inline bool is_loud_objective_mode(ModeId mode) noexcept {
     return mode == MODE_DOM || mode == MODE_KOTH || mode == MODE_GRND ||
-           mode == MODE_SD || mode == MODE_DD || mode == MODE_TDEF || mode == MODE_GTNW;
+           mode == MODE_SD || mode == MODE_DD || mode == MODE_TDEF || mode == MODE_GTNW
+#ifdef BOTNAV_GAME_T4
+           || mode == MODE_TWAR
+#endif
+           ;
 }
 
 inline bool is_aggressive_hm_arch(uint8_t a) noexcept {

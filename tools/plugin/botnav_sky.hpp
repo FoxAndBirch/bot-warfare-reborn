@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Anti-air targeting and shelter policy: who shoots at which enemy aircraft, when, and how boldly (behind bots_sky_guns).
 //
 // Pure engine-free logic. The only random part is one seeded roll for each
@@ -25,7 +26,7 @@
 namespace botsky {
 
 // The same size as botbody::kBotBodyMaxSlots. The glue must assert it.
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 
 // The kinds of modes_sky_list() in _bot_modes.gsc.
 enum Kind : std::uint8_t {

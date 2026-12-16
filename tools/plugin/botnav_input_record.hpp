@@ -70,6 +70,7 @@ enum class Type : std::uint8_t {
     BrainSkillProfile, BrainPreset, BrainModeCtx, BrainCarrierPing, BrainHumanCtx,
     BrainNadeTempo, BrainUtilCtx, BrainOrdHitmarker, BrainVantageMask, BrainChokeCommit, GapEchelon,
     BrainFloorProject, MoverPointStance, MoverAbortLink,
+    BrainRouteSpread, BrainPlayObj, BrainClearRoute, BeliefStepSlice, BeliefWriteProb,
     Count
 };
 constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNames{
@@ -93,7 +94,8 @@ constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNa
     "belief_damage", "belief_clear_killboxes", "brain_living_cfg", "brain_buddy_meta", "belief_threat_cue",
     "brain_skill_profile", "brain_preset", "brain_mode_ctx", "brain_carrier_ping", "brain_human_ctx",
     "brain_nade_tempo", "brain_util_ctx", "brain_ord_hitmarker", "brain_vantage_mask", "brain_choke_commit",
-    "gap_echelon", "brain_floor_project", "mover_point_stance", "mover_abort_link"};
+    "gap_echelon", "brain_floor_project", "mover_point_stance", "mover_abort_link",
+    "brain_route_spread", "brain_play_obj", "brain_clear_route", "belief_step_slice", "belief_write_prob"};
 
 using BrainVec = botbrain::Vec3f;
 using BeliefVec = botnav::belief::Vec3f;
@@ -120,7 +122,10 @@ struct BrainPose {
 };
 struct BrainProfile { std::int32_t ent = -1; botbrain::BotProfileIn profile{}; bool reseed = true; };
 struct BrainObj { std::uint32_t slot = 0; botbrain::ObjectiveDescriptor desc{}; bool ok = false; };
-struct BrainDamage { std::int32_t victim = -1, attacker = -1, damage = 0, now_ms = 0; };
+struct BrainDamage {
+    std::int32_t victim = -1, attacker = -1, damage = 0, now_ms = 0;
+    float dir_x = 0.0f, dir_y = 0.0f, dir_z = 0.0f;
+};
 struct BrainKill { std::int32_t killer = -1, victim = -1; bool humil = false; std::int32_t now_ms = 0; };
 struct BrainObjEvent { std::int32_t ent = -1; bool success = false; float weight = 0.0f; };
 struct BrainLivingCfg {
@@ -156,6 +161,21 @@ struct BrainHumanCtx {
 };
 struct BrainNadeTempo {
     std::int32_t tempo = 0;
+};
+struct BrainRouteSpread {
+    std::int32_t pct = 50;
+};
+struct BrainPlayObj {
+    std::int32_t mode = 0;
+};
+struct BeliefStepSlice {
+    std::int32_t now_ms = 0, phase_idx = 0, num_phases = 1;
+    bool smoke_callback = false;
+    std::uint64_t checksum = 0;
+};
+struct BeliefWriteProb {
+    std::int32_t ctx = 0, ent = -1;
+    Bytes dist;
 };
 struct BrainUtilCtx {
     std::int32_t ent = -1;
@@ -380,6 +400,7 @@ template <class V> constexpr void fields(V& v, BrainObj& m) {
 }
 template <class V> constexpr void fields(V& v, BrainDamage& m) {
     v("victim", m.victim); v("attacker", m.attacker); v("damage", m.damage); v("now_ms", m.now_ms);
+    v("dir_x", m.dir_x); v("dir_y", m.dir_y); v("dir_z", m.dir_z);
 }
 template <class V> constexpr void fields(V& v, BrainKill& m) {
     v("killer", m.killer); v("victim", m.victim); v("humil", m.humil); v("now_ms", m.now_ms);
@@ -524,6 +545,7 @@ template <class V> constexpr void fields(V& v, botbrain::BrainDecisionOut& m) {
     v("look_pt", m.look_pt); v("has_look_pt", m.has_look_pt); v("is_active_play", m.is_active_play);
     v("vantage_assigned", m.vantage_assigned); v("vantage_post_idx", m.vantage_post_idx);
     v("vantage_hold_cap_ms", m.vantage_hold_cap_ms);
+    v("in_via_transit", m.in_via_transit); v("in_wave_stage", m.in_wave_stage);
     v.part("action.", m.action);
 }
 template <class V> constexpr void fields(V& v, BrainDecision& m) { v("ent", m.ent); v.part("out.", m.out); }
@@ -616,6 +638,15 @@ template <class V> constexpr void fields(V& v, BeliefFight& m) {
 }
 template <class V> constexpr void fields(V& v, BeliefStep& m) {
     v("now_ms", m.now_ms); v("smoke_callback", m.smoke_callback); v("checksum", m.checksum);
+}
+template <class V> constexpr void fields(V& v, BrainRouteSpread& m) { v("pct", m.pct); }
+template <class V> constexpr void fields(V& v, BrainPlayObj& m) { v("mode", m.mode); }
+template <class V> constexpr void fields(V& v, BeliefStepSlice& m) {
+    v("now_ms", m.now_ms); v("phase_idx", m.phase_idx); v("num_phases", m.num_phases);
+    v("smoke_callback", m.smoke_callback); v("checksum", m.checksum);
+}
+template <class V> constexpr void fields(V& v, BeliefWriteProb& m) {
+    v("ctx", m.ctx); v("ent", m.ent); v("dist", m.dist);
 }
 template <class V> constexpr void fields(V& v, BeliefFull& m) { v("ctx", m.ctx); v("expected", m.expected); }
 
@@ -932,6 +963,8 @@ public:
         rec_->put(Type::Switch, Switch{"ambush_prone", ambush_prone_on()});
         rec_->put(Type::Switch, Switch{"foresight", foresight_on()});
         rec_->put(Type::Switch, Switch{"floor_project", floor_project_on()});
+        rec_->put(Type::Switch, Switch{"battlefront_v1_core", battlefront_core_on()});
+        rec_->put(Type::Switch, Switch{"battlefront_v1_flush", battlefront_flush_on()});
     }
 
     void on_map_init(const botnav::btz::BtzGraph* graph, const botnav::belief::BeliefEngine* belief,
@@ -988,10 +1021,11 @@ public:
         if (on()) rec_->put(Type::BrainObj, BrainObj{slot, desc, ok});
         return ok;
     }
-    void on_damage_taken(int victim, int attacker, std::int32_t damage, std::int32_t now_ms) noexcept {
-        if (on()) rec_->put(Type::BrainDamage, BrainDamage{victim, attacker, damage, now_ms});
+    void on_damage_taken(int victim, int attacker, std::int32_t damage, std::int32_t now_ms,
+                         const botbrain::Vec3f& vdir = botbrain::Vec3f{0.0f, 0.0f, 0.0f}) noexcept {
+        if (on()) rec_->put(Type::BrainDamage, BrainDamage{victim, attacker, damage, now_ms, vdir.x, vdir.y, vdir.z});
         fresh_ = false;
-        Base::on_damage_taken(victim, attacker, damage, now_ms);
+        Base::on_damage_taken(victim, attacker, damage, now_ms, vdir);
     }
     void on_kill_death(int killer, int victim, bool humiliating_or_obj, std::int32_t now_ms) noexcept {
 #ifndef RECORD_MUTANT_SKIPS_KILLS
@@ -1166,6 +1200,29 @@ public:
     void set_keep_mine_spot(bool v) noexcept { Base::set_keep_mine_spot(v); note_switch("keep_mine_spot", v); }
     void set_breach_wait(bool v) noexcept { Base::set_breach_wait(v); note_switch("breach_wait", v); }
     void set_hunt_spread(bool v) noexcept { Base::set_hunt_spread(v); note_switch("hunt_spread", v); }
+    void set_route_spread_pct(int pct) noexcept {
+        fresh_ = false;
+        Base::set_route_spread_pct(pct);
+        if (on()) rec_->put(Type::BrainRouteSpread, BrainRouteSpread{pct});
+    }
+    void set_battlefront_v1(int mask) noexcept {
+        fresh_ = false;
+        Base::set_battlefront_v1(mask);
+        note_switch("battlefront_v1_core", battlefront_core_on());
+        note_switch("battlefront_v1_flush", battlefront_flush_on());
+    }
+#ifdef BOTNAV_GAME_T4
+    void set_play_obj_mode(int mode) noexcept {
+        fresh_ = false;
+        Base::set_play_obj_mode(mode);
+        if (on()) rec_->put(Type::BrainPlayObj, BrainPlayObj{mode});
+    }
+    void clear_bot_route(int bot_ent) noexcept {
+        fresh_ = false;
+        Base::clear_bot_route(bot_ent);
+        if (on()) rec_->put(Type::BrainClearRoute, Ent{bot_ent});
+    }
+#endif
     void set_vantage_dead_end_mask(const std::uint8_t* mask, std::size_t count) noexcept {
         fresh_ = false;
         Base::set_vantage_dead_end_mask(mask, count);
@@ -1478,6 +1535,20 @@ public:
             if (e) put_bytes(f.expected, e, zone_count() * sizeof(float));
             rec_->put(Type::BeliefFull, std::move(f));
         }
+    }
+    void step_slice(std::int32_t now_ms, int phase_idx, int num_phases,
+                    botnav::belief::SmokeBlockedFn smoke_cb = nullptr, void* smoke_user = nullptr) {
+        Base::step_slice(now_ms, phase_idx, num_phases, smoke_cb, smoke_user);
+        if (!on()) return;
+        rec_->put(Type::BeliefStepSlice,
+                  BeliefStepSlice{now_ms, phase_idx, num_phases, smoke_cb != nullptr, belief_checksum(*this)});
+    }
+    void write_prob_slot(int ctx, int ent, const float* new_dist) noexcept {
+        Base::write_prob_slot(ctx, ent, new_dist);
+        if (!on()) return;
+        BeliefWriteProb m{ctx, ent, Bytes{}};
+        if (new_dist && zone_count() > 0u) put_bytes(m.dist, new_dist, zone_count() * sizeof(float));
+        rec_->put(Type::BeliefWriteProb, std::move(m));
     }
 
 private:

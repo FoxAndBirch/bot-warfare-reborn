@@ -15,7 +15,13 @@
 #include <cstdint>
 #include <cstring>
 
+#include "hal/game_traits.hpp"
 #include "botnav_skill_sheet.hpp"
+
+#include <array>
+#include <cctype>
+#include <string>
+#include <string_view>
 
 namespace botskill {
 
@@ -34,6 +40,24 @@ struct PersonScript {
     float aim_mult, react_mult, offset_mult, dist_mult, remember_mult, semi_mult, fov_add;
     float strafe, nade, sprint, camp, follow, crouch, jump;
     float quickscope;
+};
+
+// Archetype roll metadata generated alongside kPersonScripts (zero duplicate table header).
+struct PersonMeta {
+    const char* name;
+    const char* title;
+    float weight;
+    float talk;
+    const char* voice_pool;
+    std::uint8_t unique_cap;  // 1 = at most one per match (streamer / actualbot), 0 = unlimited
+};
+
+// Name-lean / name-deny row generated straight from _bot_personality.gsc::build_name_leans().
+struct NameLeanRow {
+    const char* frag;
+    const char* ids_csv;
+    float factor;
+    bool is_deny;
 };
 
 #include "botnav_skill_script.inl"
@@ -298,5 +322,285 @@ inline ScriptV32Block script_values_legacy_skill(int bots_skill, std::size_t per
                                                  const GremlinLife* gremlin = nullptr) noexcept {
     return script_values_v32(profile_for_preset(preset_from_legacy_skill(bots_skill)), person, gremlin);
 }
+
+// ---- Stage 2 Unified C++ Persona + Difficulty + Name-Lean + Read-Only Mood Engine ----
+// Reuses kPersonScripts + kPersonMeta + kNameLeans directly (zero duplicate tables, zero GSC var cost).
+// Aim invariant: mood is strictly read-only for banter/telemetry (mood aim scaling stays 1.0f permanently).
+
+constexpr std::size_t kArchetypeCount = sizeof(kPersonScripts) / sizeof(kPersonScripts[0]);
+constexpr int kPersonaMaxClients = botnav::hal::GameTraits::kMaxClients;
+
+constexpr std::uint32_t kPersonaFlagDisableNameLeans = 1u << 0;
+constexpr std::uint32_t kPersonaFlagUncRoster        = 1u << 1;
+
+enum class MoodId : std::int32_t {
+    kNeutral = 0,
+    kHot     = 1,
+    kTilted  = 2,
+    kCocky   = 3,
+    kRattled = 4,
+};
+
+enum class MoodEventKind : std::int32_t {
+    kKill    = 0,
+    kDeath   = 1,
+    kStreak  = 2,
+    kRevenge = 3,
+    kReset   = 4,
+};
+
+inline int find_archetype_by_name(std::string_view name) noexcept {
+    if (name.empty()) return -1;
+    std::string low;
+    low.reserve(name.size());
+    for (unsigned char c : name) low.push_back(static_cast<char>(std::tolower(c)));
+    if (low == "actualbot" || low == "actual_bot") low = "bot";
+    for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
+        if (low == kPersonScripts[i].name) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+inline PresetId sanitize_preset_id(int raw_preset) noexcept {
+    if (raw_preset < 0 || raw_preset >= static_cast<int>(kPresetCount)) {
+        return PresetId::kRegular;
+    }
+    return static_cast<PresetId>(raw_preset);
+}
+
+// Exact float32 parity with _bot_personality.gsc::bot_name_multi_table() & botnav::s2::name_leans_mult().
+inline std::array<float, kArchetypeCount> eval_name_leans(std::string_view bot_name, bool enabled) noexcept {
+    std::array<float, kArchetypeCount> mult{};
+    mult.fill(1.0f);
+    if (!enabled || bot_name.empty()) return mult;
+
+    std::string low;
+    low.reserve(bot_name.size());
+    for (unsigned char c : bot_name) low.push_back(static_cast<char>(std::tolower(c)));
+
+    for (std::size_t r = 0u; r < kNameLeanCount; ++r) {
+        const NameLeanRow& row = kNameLeans[r];
+        if (!row.frag || !*row.frag || !row.ids_csv) continue;
+        if (low.find(row.frag) == std::string::npos) continue;
+
+        const std::string_view csv(row.ids_csv);
+        std::size_t pos = 0u;
+        while (pos < csv.size()) {
+            const std::size_t comma = csv.find(',', pos);
+            const std::string_view tok = (comma == std::string_view::npos)
+                                             ? csv.substr(pos)
+                                             : csv.substr(pos, comma - pos);
+            const int idx = find_archetype_by_name(tok);
+            if (idx >= 0) {
+                const auto u = static_cast<std::size_t>(idx);
+                if (row.is_deny) {
+                    mult[u] = 0.0f;
+                } else if (mult[u] > 0.0f) {
+                    mult[u] = static_cast<float>(mult[u] * row.factor);
+                }
+            }
+            if (comma == std::string_view::npos) break;
+            pos = comma + 1u;
+        }
+    }
+    return mult;
+}
+
+struct PersonaSlotState {
+    bool assigned = false;
+    std::uint8_t archetype_id = 13u;         // Rifleman default
+    std::uint8_t effective_arch_id = 13u;    // Gremlin rolls a real non-Gremlin archetype per life
+    PresetId preset = PresetId::kRegular;
+    MoodId mood = MoodId::kNeutral;
+    std::int32_t kill_streak = 0;
+    std::int32_t death_streak = 0;
+    std::uint32_t life_rolls = 0u;
+    BotSkillProfile skill_profile{};
+    ScriptV32Block evaluated{};
+};
+
+struct PersonaAssignOut {
+    bool ok = false;
+    std::uint8_t archetype_id = 13u;
+    std::uint8_t effective_arch_id = 13u;
+    PresetId preset = PresetId::kRegular;
+    const char* voice_pool = "rifleman";
+    BotSkillProfile skill_profile{};
+    ScriptV32Block evaluated{};
+};
+
+class PersonaManager {
+public:
+    void reset_match(std::uint32_t seed = 0x5A17C0DEu, int streamer_pct = 50, int actualbot_pct = 50) noexcept {
+        rng_ = (seed != 0u) ? seed : 0x5A17C0DEu;
+        slots_.fill(PersonaSlotState{});
+        arch_counts_.fill(0u);
+        allow_streamer_ = (streamer_pct > 0) && (static_cast<int>(next_u32() % 100u) < streamer_pct);
+        allow_actualbot_ = (actualbot_pct > 0) && (static_cast<int>(next_u32() % 100u) < actualbot_pct);
+    }
+
+    PersonaAssignOut assign(int slot, std::string_view bot_name, int diff_preset,
+                            std::string_view force_arch, std::uint32_t flags) noexcept {
+        PersonaAssignOut out{};
+        out.preset = sanitize_preset_id(diff_preset);
+        out.skill_profile = profile_for_preset(out.preset);
+        if ((flags & kPersonaFlagUncRoster) != 0u) {
+            out.skill_profile.unc_roster = true;
+        }
+
+        if (slot < 0 || slot >= kPersonaMaxClients) {
+            // Known-bad slot: return safe Rifleman default with ok=false and zero UB.
+            out.ok = false;
+            out.archetype_id = 13u;
+            out.effective_arch_id = 13u;
+            out.voice_pool = kPersonMeta[13].voice_pool;
+            out.evaluated = script_values_v32(out.skill_profile, 13u);
+            return out;
+        }
+
+        auto& st = slots_[static_cast<std::size_t>(slot)];
+        if (st.assigned && st.archetype_id < kArchetypeCount && arch_counts_[st.archetype_id] > 0u) {
+            --arch_counts_[st.archetype_id];
+        }
+
+        int picked = -1;
+        if (!force_arch.empty()) {
+            picked = find_archetype_by_name(force_arch);
+        }
+        if (picked < 0) {
+            const bool use_leans = ((flags & kPersonaFlagDisableNameLeans) == 0u) && !bot_name.empty();
+            const auto mults = eval_name_leans(bot_name, use_leans);
+            std::array<float, kArchetypeCount> weights{};
+            float total = 0.0f;
+            for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
+                float w = kPersonMeta[i].weight * mults[i];
+                if (w <= 0.0f) continue;
+                // Unique archetype caps (Streamer / ActualBot max 1 per match + match roll gate)
+                if (kPersonMeta[i].unique_cap > 0u) {
+                    if (arch_counts_[i] >= kPersonMeta[i].unique_cap) continue;
+                    if (std::strcmp(kPersonMeta[i].name, "streamer") == 0 && !allow_streamer_) continue;
+                    if (std::strcmp(kPersonMeta[i].name, "bot") == 0 && !allow_actualbot_) continue;
+                }
+                const int unc_w = unc_roster_weight(i, out.skill_profile.unc_roster);
+                if (unc_w <= 0) continue;
+                w *= static_cast<float>(unc_w);
+                weights[i] = w;
+                total += w;
+            }
+            if (total > 0.0f) {
+                const float r = next_unit_f() * total;
+                float acc = 0.0f;
+                for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
+                    if (weights[i] <= 0.0f) continue;
+                    acc += weights[i];
+                    if (r <= acc) {
+                        picked = static_cast<int>(i);
+                        break;
+                    }
+                }
+            }
+            if (picked < 0) picked = 13;  // Rifleman safe fallback
+        }
+
+        const auto arch_u = static_cast<std::uint8_t>(picked);
+        ++arch_counts_[arch_u];
+
+        // Native Gremlin (id 12) rolls a real non-Gremlin roster archetype for this life.
+        std::uint8_t eff_u = arch_u;
+        if (arch_u == 12u) {
+            const std::uint32_t pick = next_u32() % static_cast<std::uint32_t>(kArchetypeCount - 1u);
+            eff_u = static_cast<std::uint8_t>((pick >= 12u) ? (pick + 1u) : pick);
+        }
+
+        st.assigned = true;
+        st.archetype_id = arch_u;
+        st.effective_arch_id = eff_u;
+        st.preset = out.preset;
+        st.mood = MoodId::kNeutral;
+        st.kill_streak = 0;
+        st.death_streak = 0;
+        ++st.life_rolls;
+        st.skill_profile = out.skill_profile;
+        st.evaluated = script_values_v32(st.skill_profile, eff_u);
+
+        out.ok = true;
+        out.archetype_id = arch_u;
+        out.effective_arch_id = eff_u;
+        out.voice_pool = kPersonMeta[arch_u].voice_pool;
+        out.evaluated = st.evaluated;
+        return out;
+    }
+
+    // Read-only mood transition (for banter/HUD telemetry; NEVER modifies skill/aim values!).
+    MoodId mood_event(int slot, MoodEventKind ev) noexcept {
+        if (slot < 0 || slot >= kPersonaMaxClients) return MoodId::kNeutral;
+        auto& st = slots_[static_cast<std::size_t>(slot)];
+        if (!st.assigned) return MoodId::kNeutral;
+        if (st.skill_profile.never_tilts) {
+            st.mood = MoodId::kNeutral;
+            return st.mood;
+        }
+        switch (ev) {
+            case MoodEventKind::kKill:
+                st.death_streak = 0;
+                ++st.kill_streak;
+                if (st.kill_streak >= 4) st.mood = MoodId::kCocky;
+                else if (st.kill_streak >= 2) st.mood = MoodId::kHot;
+                else st.mood = MoodId::kNeutral;
+                break;
+            case MoodEventKind::kDeath:
+                st.kill_streak = 0;
+                ++st.death_streak;
+                if (st.death_streak >= 4) st.mood = MoodId::kTilted;
+                else if (st.death_streak >= 2) st.mood = MoodId::kRattled;
+                else st.mood = MoodId::kNeutral;
+                break;
+            case MoodEventKind::kStreak:
+                st.death_streak = 0;
+                st.mood = MoodId::kCocky;
+                break;
+            case MoodEventKind::kRevenge:
+                st.death_streak = 0;
+                st.mood = MoodId::kHot;
+                break;
+            case MoodEventKind::kReset:
+            default:
+                st.kill_streak = 0;
+                st.death_streak = 0;
+                st.mood = MoodId::kNeutral;
+                break;
+        }
+        return st.mood;
+    }
+
+    const PersonaSlotState* slot_state(int slot) const noexcept {
+        if (slot < 0 || slot >= kPersonaMaxClients) return nullptr;
+        return &slots_[static_cast<std::size_t>(slot)];
+    }
+
+    std::uint32_t archetype_count(std::size_t arch_id) const noexcept {
+        return (arch_id < kArchetypeCount) ? arch_counts_[arch_id] : 0u;
+    }
+
+private:
+    std::uint32_t next_u32() noexcept {
+        std::uint32_t x = rng_;
+        x ^= x << 13u;
+        x ^= x >> 17u;
+        x ^= x << 5u;
+        rng_ = (x != 0u) ? x : 0x5A17C0DEu;
+        return rng_;
+    }
+
+    float next_unit_f() noexcept {
+        return static_cast<float>(next_u32() & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    }
+
+    std::uint32_t rng_ = 0x5A17C0DEu;
+    bool allow_streamer_ = true;
+    bool allow_actualbot_ = true;
+    std::array<PersonaSlotState, static_cast<std::size_t>(kPersonaMaxClients)> slots_{};
+    std::array<std::uint32_t, kArchetypeCount> arch_counts_{};
+};
 
 }  // namespace botskill

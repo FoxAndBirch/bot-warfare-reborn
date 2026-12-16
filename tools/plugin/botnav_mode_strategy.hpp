@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_mode_strategy.hpp -- Mode Strategies Pure C++20 Core Module (zero engine/Windows headers).
 //
 // Pure engine-free C++20, zero heap allocations on hot path, pure LF,
@@ -22,7 +23,7 @@
 
 namespace botmode {
 
-constexpr uint32_t kMaxSlots               = 18u;
+constexpr uint32_t kMaxSlots               = static_cast<uint32_t>(botnav::hal::GameTraits::kMaxClients);
 constexpr uint8_t  kNoZone                 = 0xFFu;
 constexpr uint16_t kWalkUnreachable        = 0xFFFFu;
 constexpr uint32_t kOpeningRushMs          = 20000u;    // 0-20 s bold Opening Rush gear
@@ -96,7 +97,12 @@ enum ModeId : uint8_t {
     MODE_OIC     = 18u,  // One in the Chamber ("oic")
     MODE_JUGG    = 19u,  // FFA Juggernaut ("jugg")
     MODE_TJUGG   = 20u,  // Team Juggernaut ("tjugg")
+#ifdef BOTNAV_GAME_T4
+    MODE_TWAR    = 21u,  // WaW War / Momentum ("twar")
+    MODE_COUNT   = 22u,
+#else
     MODE_COUNT   = 21u,
+#endif
 };
 
 struct Vec3f {
@@ -197,7 +203,11 @@ inline bool streq_ci(const char* a, const char* b) noexcept {
 
 inline ModeId parse_mode_id(const char* gt) noexcept {
     if (!gt || !gt[0]) return MODE_UNKNOWN;
+#ifdef BOTNAV_GAME_T4
+    if (streq_ci(gt, "war") || streq_ci(gt, "tdm")) return MODE_WAR;
+#else
     if (streq_ci(gt, "war"))     return MODE_WAR;
+#endif
     if (streq_ci(gt, "dm"))      return MODE_DM;
     if (streq_ci(gt, "conf"))    return MODE_CONF;
     if (streq_ci(gt, "dom"))     return MODE_DOM;
@@ -217,6 +227,9 @@ inline ModeId parse_mode_id(const char* gt) noexcept {
     if (streq_ci(gt, "oic"))     return MODE_OIC;
     if (streq_ci(gt, "jugg"))    return MODE_JUGG;
     if (streq_ci(gt, "tjugg"))   return MODE_TJUGG;
+#ifdef BOTNAV_GAME_T4
+    if (streq_ci(gt, "twar"))    return MODE_TWAR;
+#endif
     return MODE_UNKNOWN;
 }
 
@@ -242,6 +255,9 @@ inline const char* mode_name(ModeId id) noexcept {
         case MODE_OIC:     return "oic";
         case MODE_JUGG:    return "jugg";
         case MODE_TJUGG:   return "tjugg";
+#ifdef BOTNAV_GAME_T4
+        case MODE_TWAR:    return "twar";
+#endif
         default:           return "unknown";
     }
 }
@@ -386,7 +402,11 @@ struct WakeupTracker {
             !prev.ctf_own_flag_home && cur.ctf_own_flag_home) {
             bits |= WAKE_CTF_HOME_RETURNED;
         }
-        if ((cur.mode == MODE_KOTH || cur.mode == MODE_GRND) &&
+        if ((cur.mode == MODE_KOTH || cur.mode == MODE_GRND
+#ifdef BOTNAV_GAME_T4
+             || cur.mode == MODE_TWAR
+#endif
+            ) &&
             prev.active_hill_zone != cur.active_hill_zone &&
             cur.active_hill_zone != kNoZone) {
             bits |= WAKE_HILL_SHIFTED;
@@ -883,6 +903,7 @@ struct HillInput {
     uint8_t      archetype_id      = ARCH_RIFLEMAN;
     bool         incoming_known    = false;
     uint32_t     hill_rem_ms       = 45000u;
+    bool         battlefront_v1    = false;  // Proposal D+: preserves 4-5 inside scorers in MODE_GRND
     SkillProfile skill{};
     HumanContext human{};
 };
@@ -966,13 +987,22 @@ inline HillOut eval_hill_control(const HillInput& in) noexcept {
     const bool neutral_hq_capper = false;
 #else
     const bool neutral_hq_capper =
-        (in.mode == MODE_KOTH && !in.team_holds_hill && !in.enemy_holds_hill && in.team_rank < 3u);
+        ((in.mode == MODE_KOTH
+#ifdef BOTNAV_GAME_T4
+          || in.mode == MODE_TWAR
 #endif
-    const bool wants_anchor = is_anchor_archetype(in.archetype_id) || (in.team_rank < 2u) || neutral_hq_capper;
+         ) && !in.team_holds_hill && !in.enemy_holds_hill && in.team_rank < 3u);
+#endif
+    const uint8_t inside_cap = (in.battlefront_v1 && in.mode == MODE_GRND)
+        ? static_cast<uint8_t>((in.alive_teammates >= 7) ? 5u : 4u)
+        : 3u;
+    const bool wants_anchor = is_anchor_archetype(in.archetype_id) ||
+        (in.team_rank < ((in.battlefront_v1 && in.mode == MODE_GRND) ? inside_cap : 2u)) ||
+        neutral_hq_capper;
     if (iq < 0.25f) {
         // Rookie over-stacks inside the hill
         out.action = HILL_ANCHOR_INSIDE;
-    } else if (wants_anchor && in.team_rank < 3u) {
+    } else if (wants_anchor && in.team_rank < inside_cap) {
         out.action = HILL_ANCHOR_INSIDE;
     } else {
         out.action = HILL_OUTER_SLAYER;
@@ -1610,6 +1640,9 @@ inline ModeLoadoutNudge eval_mode_loadout_nudge(bool enabled, ModeId mode,
         case MODE_DOM:
         case MODE_KOTH:
         case MODE_DD:
+#ifdef BOTNAV_GAME_T4
+        case MODE_TWAR:
+#endif
             n.trophy_mult = 1.65f;
             n.smoke_mult = 1.45f;
             n.blast_shield_mult = 1.55f;

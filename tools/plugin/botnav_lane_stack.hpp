@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Counts how often teammates take the same way into the same area. Print-only: nothing
 // reads it, and it has no switch, so a match with route splitting off can be compared with one that has it on.
 //
@@ -14,7 +15,7 @@
 
 namespace botlane {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::uint8_t kNoZone = 0xFFu;
 constexpr std::int32_t kLaneMs = 20000;  // as botnav_route_split.hpp's claims
 

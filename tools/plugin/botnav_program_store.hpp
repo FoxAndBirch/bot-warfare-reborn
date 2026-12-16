@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Exact-program records (S1): standalone BPR1 v1 store & BPL1 v1 v5-link sidecar.
 // Spec:.
 //
@@ -27,7 +28,7 @@ inline constexpr std::size_t kMaxBprBytes = 64u * 1024u * 1024u;  // 64 MiB safe
 inline constexpr std::uint32_t kMaxConnections = 16384u;
 inline constexpr std::uint16_t kMaxKind = 15u;
 inline constexpr std::uint32_t kC1JumpMinPieces = 170u;           // 10 server frames = 500 ms (DB3 0x4168d0)
-inline constexpr std::int32_t kGroundNone = 2047;
+inline constexpr std::int32_t kGroundNone = botnav::hal::GameTraits::kEntityNumNone;
 
 // ConnHdr::flags
 inline constexpr std::uint8_t kConnHasMoving   = 0x01u;

@@ -44,10 +44,16 @@ constexpr uint32_t kAimPlanPanicMinErrShift  = 8u;       // 5-bit [0..30] deg pa
 constexpr uint32_t kAimPlanPanicMinErrMask   = 0x1Fu << kAimPlanPanicMinErrShift;
 constexpr uint32_t kAimPlanFlagPanicCap16    = 1u << 13; // 0 = 24 deg Rookie cap, 1 = 16 deg Casual cap
 constexpr uint32_t kAimPlanFlagHastyOvershoot = 1u << 14; // >45 deg micro-overshoot (excl. PanicFlail; bits 8..12 = ov_deg/0.25)
-constexpr uint32_t kAimPlanSensShift         = 16u;
-constexpr uint32_t kAimPlanSensMask          = 0xFFu << kAimPlanSensShift;
-constexpr uint32_t kAimPlanFlickVelShift     = 24u;      // 5-bit [0=legacy 1.0, 1..20 = q*0.05] ballistic vel track
-constexpr uint32_t kAimPlanFlickVelMask      = 0x1Fu << kAimPlanFlickVelShift;
+constexpr uint32_t kAimPlanFlagTurretMount    = 1u << 15; // WS-C: Seat-1 tank cupola MG (no mousepad lift, 90/30 deg/s cap, live view resync)
+constexpr uint32_t kAimPlanSensShift          = 16u;
+constexpr uint32_t kAimPlanSensMask           = 0xFFu << kAimPlanSensShift;
+constexpr uint32_t kAimPlanFlickVelShift      = 24u;      // 5-bit [0=legacy 1.0, 1..20 = q*0.05] ballistic vel track
+constexpr uint32_t kAimPlanFlickVelMask       = 0x1Fu << kAimPlanFlickVelShift;
+
+// WS-D: T4 Satchel 3 ms button flags in CombatBtnCmd::combat_flags (zero ABI size change!)
+constexpr uint32_t kCombatFlagSatchelThrowHold = 1u << 1; // OR kThrow|kAds (0x400800), strip kAttack|kSprint
+constexpr uint32_t kCombatFlagSatchelAltDet    = 1u << 2; // OR kActivate (0x000008) when !PM_LASTSTAND (timed double-tap)
+constexpr uint32_t kCombatFlagSatchelClacker   = 1u << 3; // OR kAttack (0x000001), strip kThrow|kAds (works in any view tier)
 
 inline uint32_t pack_flick_vel_track_flag(float frac_01) noexcept {
     const float c = fastmove::clampf(frac_01, 0.05f, 1.00f);
@@ -111,8 +117,9 @@ struct AimPieceIn {
     float    live_yaw = 0.0f;          // ps+0x158[1]
     float    delta_pitch = 0.0f;       // ps+0x60[0] (unnormalized turns absorbed by angle_to_cmd)
     float    delta_yaw = 0.0f;         // ps+0x60[1]
-    float    dt_s = 0.003f;            // 3 ms (or 2 ms final piece)
+    float    dt_s = 0.003f;            // piece duration in seconds (3 ms combat/jump or up to 10 ms distant cruise)
     uint32_t piece_idx = 0u;           // 0..16 within 50 ms server frame
+    float    piece_elapsed_s = -1.0f;  // optional real elapsed time (prev_t - t0)*0.001f; <0 falls back to piece_idx*0.003f
     bool     full_ads = false;         // ps+0x378 >= 1.0f (skips 0x4283c0 non-ADS turn-add)
     bool     remote_or_dead = false;   // ps+0x14 & 4 || ps+0xf8 & 0x3800 || pm_type >= 8
     bool     mantle_or_ladder = false; // (ps.pm_flags & 0xC) != 0
@@ -222,11 +229,12 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
     const float ey_now = wrap_180(want_y - st.live_view.yaw);
     const float err_now_sq = ep_now * ep_now + ey_now * ey_now;
     const float deadband = fastmove::clampf(plan.settle_deadband_deg, 0.01f, 0.5f);
-    const bool lift_enabled = (plan.plan_flags & kAimPlanFlagMousepadLift) != 0u;
+    const bool is_turret_mount = (plan.plan_flags & kAimPlanFlagTurretMount) != 0u;
+    const bool lift_enabled = !is_turret_mount && ((plan.plan_flags & kAimPlanFlagMousepadLift) != 0u);
     const bool pb_urgency = (plan.plan_flags & kAimPlanFlagPointBlankUrg) != 0u;
-    const bool post_kill_dip = (plan.plan_flags & kAimPlanFlagPostKillDip) != 0u;
-    const bool panic_flail = (plan.plan_flags & kAimPlanFlagPanicFlail) != 0u;
-    const bool hasty_overshoot = !panic_flail && ((plan.plan_flags & kAimPlanFlagHastyOvershoot) != 0u);
+    const bool post_kill_dip = !is_turret_mount && ((plan.plan_flags & kAimPlanFlagPostKillDip) != 0u);
+    const bool panic_flail = !is_turret_mount && ((plan.plan_flags & kAimPlanFlagPanicFlail) != 0u);
+    const bool hasty_overshoot = !is_turret_mount && !panic_flail && ((plan.plan_flags & kAimPlanFlagHastyOvershoot) != 0u);
     const float hasty_ov_deg = unpack_hasty_overshoot_deg(plan.plan_flags);
     const float panic_min_err = panic_flail
         ? static_cast<float>((plan.plan_flags & kAimPlanPanicMinErrMask) >> kAimPlanPanicMinErrShift)
@@ -338,11 +346,21 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
             } else if (cur_err_sq >= 9.0f && plan.overshoot_frac > 0.05f) {
                 ov = fastmove::clampf(plan.overshoot_frac, 0.0f, 0.16f);
             }
+            if (is_turret_mount) {
+                ov = fastmove::clampf(ov, -0.06f, 0.06f);
+            }
             end_p = clamp_pitch(st.live_view.pitch + cur_ep * (1.0f + ov));
             end_y = wrap_180(st.live_view.yaw + cur_ey * (1.0f + ov));
             eff_travel_deg = err_deg * (1.0f + std::fabs(ov));
         }
         float dur = (plan.flick_dur_s > 0.05f) ? plan.flick_dur_s : 0.22f;
+        if (is_turret_mount) {
+            // WaW cupola physical slew limits: maxHorTurnSpeed = 90 deg/s, maxVertTurnSpeed = 30 deg/s.
+            const float dur_p = (std::fabs(cur_ep) * (1.0f + std::fabs(ov))) / (0.65f * 30.0f);
+            const float dur_y = (std::fabs(cur_ey) * (1.0f + std::fabs(ov))) / (0.65f * 90.0f);
+            const float min_turret_dur = (dur_p > dur_y) ? dur_p : dur_y;
+            if (dur < min_turret_dur) dur = fastmove::clampf(min_turret_dur, 0.08f, 2.50f);
+        }
 #ifndef BODY_MUTANT_UNCAPPED_FLICK_SNAP
         // Physical peak-velocity duration floor: large_jump NEVER executes a huge turn in a stale tiny duration!
         const float min_dur = eff_travel_deg / (0.58f * eff_wmax);
@@ -350,7 +368,7 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
             dur = (min_dur < 1.50f) ? min_dur : 1.50f;
         }
 #endif
-        begin_segment(st, AIM_PHASE_BALLISTIC_FLICK, dur, end_p, end_y, plan.arc_kappa, panic_flail);
+        begin_segment(st, AIM_PHASE_BALLISTIC_FLICK, dur, end_p, end_y, is_turret_mount ? 0.0f : plan.arc_kappa, panic_flail);
     };
 
     // 1. Active Multi-Stroke Mousepad Lift Pause (60-90 ms flat 0-delta hold between strokes)
@@ -488,7 +506,20 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
         const float inv_dt = (dt_s > 1e-4f) ? (1.0f / dt_s) : 333.3333f;
         float wp = wrap_180(next_p - prev_p) * inv_dt;
         float wy = wrap_180(next_y - prev_y) * inv_dt;
-        if (plan.spring_params.wmax > 0.0f) {
+        if (is_turret_mount) {
+            constexpr float kTurretPitchCapDps = 30.0f;
+            constexpr float kTurretYawCapDps   = 90.0f;
+            const float wlim_p = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretPitchCapDps)
+                ? plan.spring_params.wmax : kTurretPitchCapDps;
+            const float wlim_y = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretYawCapDps)
+                ? plan.spring_params.wmax : kTurretYawCapDps;
+            if (std::fabs(wp) > wlim_p || std::fabs(wy) > wlim_y) {
+                wp = fastmove::clampf(wp, -wlim_p, wlim_p);
+                wy = fastmove::clampf(wy, -wlim_y, wlim_y);
+                next_p = clamp_pitch(prev_p + wp * dt_s);
+                next_y = wrap_180(prev_y + wy * dt_s);
+            }
+        } else if (plan.spring_params.wmax > 0.0f) {
             const float wlim = plan.spring_params.wmax;
             if (std::fabs(wp) > wlim || std::fabs(wy) > wlim) {
                 wp = fastmove::clampf(wp, -wlim, wlim);
@@ -588,7 +619,16 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
     const float ey = wrap_180(want_y - st.live_view.yaw);
     st.live_view.wp += (k * ep + d * (st.pursuit_vp - st.live_view.wp)) * dt_s;
     st.live_view.wy += (k * ey + d * (st.pursuit_vy - st.live_view.wy)) * dt_s;
-    if (plan.spring_params.wmax > 0.0f) {
+    if (is_turret_mount) {
+        constexpr float kTurretPitchCapDps = 30.0f;
+        constexpr float kTurretYawCapDps   = 90.0f;
+        const float wlim_p = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretPitchCapDps)
+            ? plan.spring_params.wmax : kTurretPitchCapDps;
+        const float wlim_y = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretYawCapDps)
+            ? plan.spring_params.wmax : kTurretYawCapDps;
+        st.live_view.wp = fastmove::clampf(st.live_view.wp, -wlim_p, wlim_p);
+        st.live_view.wy = fastmove::clampf(st.live_view.wy, -wlim_y, wlim_y);
+    } else if (plan.spring_params.wmax > 0.0f) {
         st.live_view.wp = fastmove::clampf(st.live_view.wp, -plan.spring_params.wmax, plan.spring_params.wmax);
         st.live_view.wy = fastmove::clampf(st.live_view.wy, -plan.spring_params.wmax, plan.spring_params.wmax);
     }
@@ -829,9 +869,20 @@ inline bool step_viewkick_3ms(RecoilState& rst, const RecoilPlan& rplan,
         float cs = full_ads ? rplan.ads_center_speed : rplan.hip_center_speed;
         if (cs <= 10.0f) cs = full_ads ? 1500.0f : 1200.0f;
         if (hold_breath_active) cs *= 1.5f;
-        const float sub_dt = fastmove::clampf(dt_s, 0.001f, 0.005f);
-        step_vk_axis_0x4722f0(rst.vk_pitch, rst.vk_vel_p, cs, sub_dt);
-        step_vk_axis_0x4722f0(rst.vk_yaw, rst.vk_vel_y, cs, sub_dt);
+        if (dt_s <= 0.005f) {
+            const float sub_dt = fastmove::clampf(dt_s, 0.001f, 0.005f);
+            step_vk_axis_0x4722f0(rst.vk_pitch, rst.vk_vel_p, cs, sub_dt);
+            step_vk_axis_0x4722f0(rst.vk_yaw, rst.vk_vel_y, cs, sub_dt);
+        } else {
+            // Sub-step in <= 3.5 ms chunks when adaptive 10 ms stepping runs so recoil decay stays exact.
+            float rem = fastmove::clampf(dt_s, 0.001f, 0.050f);
+            while (rem > 1e-6f) {
+                const float chunk = (rem > 0.0035f) ? 0.0035f : rem;
+                step_vk_axis_0x4722f0(rst.vk_pitch, rst.vk_vel_p, cs, chunk);
+                step_vk_axis_0x4722f0(rst.vk_yaw, rst.vk_vel_y, cs, chunk);
+                rem -= chunk;
+            }
+        }
     }
 
     // Delayed vertical hand pull-down compensation (engages only after pull_delay_s of sustained auto fire;
@@ -938,6 +989,14 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
     if (eff_tier >= VIEW_TIER_COUNT) eff_tier = VIEW_NONCOMBAT_LOOK;
     ++st.view_tier_counts[eff_tier];
 
+    auto decay_melee_active = [&]() noexcept {
+        if (bs.melee_active_pieces == 0u) return;
+        const uint32_t dec = (in.dt_s <= 0.004f)
+                                 ? 1u
+                                 : static_cast<uint32_t>(fastmove::clampf(in.dt_s * (1000.0f / 3.0f) + 0.5f, 1.0f, 17.0f));
+        bs.melee_active_pieces = (bs.melee_active_pieces > dec) ? (bs.melee_active_pieces - dec) : 0u;
+    };
+
     // Tier 1: Hard Movement Lock (FLAG_LADDER_CATCH 1-tick snap, FM_TAIL, mantle/ladder)
     if (eff_tier == VIEW_HARD_MOVEMENT_LOCK) {
         if (plan.hard_snap != 0u) {
@@ -966,12 +1025,15 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
             out.write_angles = false;
         }
         // Combat buttons NEVER fire during hard movement lock
-        if (bs.melee_active_pieces > 0u) --bs.melee_active_pieces;
+        decay_melee_active();
         return out;
     }
 
     // Tier 2 (HANDS_HARD_OVERRIDE), Tier 3 (COMBAT_AIM), Tier 4 (NONCOMBAT_LOOK)
-    const float piece_off_s = fastmove::clampf(static_cast<float>(in.piece_idx) * 0.003f, 0.0f, 0.05f);
+    const float raw_off_s = (in.piece_elapsed_s >= 0.0f)
+                                ? in.piece_elapsed_s
+                                : (static_cast<float>(in.piece_idx) * 0.003f);
+    const float piece_off_s = fastmove::clampf(raw_off_s, 0.0f, 0.05f);
     float want_p = detail::clamp_pitch(plan.target_pitch + plan.target_vel_pitch * piece_off_s);
     float want_y = detail::wrap_180(plan.target_yaw + plan.target_vel_yaw * piece_off_s);
 
@@ -986,10 +1048,28 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
         want_y = detail::wrap_180(want_y + plan.sway_amp_y * detail::fast_cos_rad(st.sway_phase * 0.79f));
     }
 
+    const bool is_turret_mount = (plan.plan_flags & kAimPlanFlagTurretMount) != 0u;
     if (plan.curve_mode == AIM_CURVE_ABCURVES_PRODMP) {
         detail::step_abcurve_motor(st, plan, want_p, want_y, in.dt_s);
     } else {
+        const float sp_prev_p = st.live_view.pitch;
+        const float sp_prev_y = st.live_view.yaw;
         fastmove::step_spring(st.live_view, want_p, want_y, in.dt_s, plan.spring_params);
+        if (is_turret_mount) {
+            constexpr float kTurretPitchCapDps = 30.0f;
+            constexpr float kTurretYawCapDps   = 90.0f;
+            const float inv_dt = (in.dt_s > 1e-4f) ? (1.0f / in.dt_s) : 333.3333f;
+            float wp = detail::wrap_180(st.live_view.pitch - sp_prev_p) * inv_dt;
+            float wy = detail::wrap_180(st.live_view.yaw - sp_prev_y) * inv_dt;
+            if (std::fabs(wp) > kTurretPitchCapDps || std::fabs(wy) > kTurretYawCapDps) {
+                wp = fastmove::clampf(wp, -kTurretPitchCapDps, kTurretPitchCapDps);
+                wy = fastmove::clampf(wy, -kTurretYawCapDps, kTurretYawCapDps);
+                st.live_view.wp = wp;
+                st.live_view.wy = wy;
+                st.live_view.pitch = detail::clamp_pitch(sp_prev_p + wp * in.dt_s);
+                st.live_view.yaw = detail::wrap_180(sp_prev_y + wy * in.dt_s);
+            }
+        }
         st.live_view.pitch = detail::clamp_pitch(st.live_view.pitch);
         const float ep = detail::wrap_180(want_p - st.live_view.pitch);
         const float ey = detail::wrap_180(want_y - st.live_view.yaw);
@@ -1065,6 +1145,36 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
         }
     }
 #endif
+    if (is_turret_mount) {
+        // WS-C: Smoothly resync internal live_view against engine ps->viewangles when the driver
+        // rotates the tank hull/turret underneath Seat 1 or physical cupola stops clamp rotation.
+        constexpr float kTurretResyncSlackDeg = 4.0f;
+        const float live_p = detail::clamp_pitch(in.live_pitch);
+        const float live_y = fastmove::angle_clamp_180(in.live_yaw);
+        const float dy_live = detail::wrap_180(st.live_view.yaw - live_y);
+        const float dp_live = st.live_view.pitch - live_p;
+        bool resynced = false;
+        if (std::fabs(dy_live) > kTurretResyncSlackDeg) {
+            st.live_view.yaw = detail::wrap_180(
+                live_y + ((dy_live > 0.0f) ? kTurretResyncSlackDeg : -kTurretResyncSlackDeg));
+            if ((dy_live > 0.0f && st.live_view.wy > 0.0f) || (dy_live < 0.0f && st.live_view.wy < 0.0f)) {
+                st.live_view.wy = 0.0f;
+            }
+            resynced = true;
+        }
+        if (std::fabs(dp_live) > kTurretResyncSlackDeg) {
+            st.live_view.pitch = detail::clamp_pitch(
+                live_p + ((dp_live > 0.0f) ? kTurretResyncSlackDeg : -kTurretResyncSlackDeg));
+            if ((dp_live > 0.0f && st.live_view.wp > 0.0f) || (dp_live < 0.0f && st.live_view.wp < 0.0f)) {
+                st.live_view.wp = 0.0f;
+            }
+            resynced = true;
+        }
+        if (resynced &&
+            (st.phase == AIM_PHASE_BALLISTIC_FLICK || st.phase == AIM_PHASE_CORRECTIVE_SUBMOVE)) {
+            st.phase = AIM_PHASE_PURSUIT;
+        }
+    }
     const float cmd_view_p = apply_combat_vk
         ? detail::clamp_pitch(st.live_view.pitch + slot.recoil_state.vk_pitch +
                               slot.recoil_state.comp_pitch + eff_flinch_p)
@@ -1168,7 +1278,7 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
     if (!combat_btn_on) {
         bs.pulse_stage = 0u;
         bs.pending_pulse_mask = 0u;
-        if (bs.melee_active_pieces > 0u) --bs.melee_active_pieces;
+        decay_melee_active();
         if (eff_tier == VIEW_NONCOMBAT_LOOK && slot.btn_cmd.pre_ads_active != 0u) {
 #ifdef BODY_MUTANT_TIER4_PREADS_INJECTS_FIRE
             // Negative mutant M15: leaks kCombatBtnAttack during Tier 4 Belief Pre-ADS!
@@ -1256,7 +1366,7 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
     }
 
     if (bs.melee_active_pieces > 0u && !out.write_melee_ent) {
-        --bs.melee_active_pieces;
+        decay_melee_active();
     }
 
     out.out_buttons = merge_combat_buttons(in.incoming_buttons, exec_bits, true);

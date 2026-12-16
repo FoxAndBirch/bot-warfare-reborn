@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // Teammates going to the same fight take different ways in.
 //
 // Pure engine-free logic for teammate route splitting and lobby-chemistry coordination.
@@ -30,7 +31,7 @@ namespace botroute {
 
 using botnav::btz::BtzGraph;
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::uint32_t kMaxZones = botnav::btz::kMaxZones;
 constexpr std::uint8_t kNoZone = botnav::btz::kNoZone;
 constexpr std::uint16_t kNoExit = 0xFFFFu;
@@ -121,12 +122,76 @@ struct Fight {
     std::uint32_t press = 0u;
 };
 
+// Tunable 0%-100% Route & Flank Spread curve (bots_route_spread; default 50 = exact MW3 parity).
+struct SpreadConfig {
+    bool  enabled            = true;
+    float peer_mult          = 1.0f;
+    float detour_excess_mult = 1.0f;
+    float off_lane_mult      = 1.0f;
+    float variety_scale      = 1.0f;
+    float variety_bonus      = 0.0f;
+    float flank_bias_mult    = 1.0f;
+    float extra_flank_share  = 0.0f;
+};
+
+inline SpreadConfig spread_config(int pct) noexcept {
+    if (pct < 0) pct = 50;
+    if (pct > 100) pct = 100;
+    SpreadConfig c{};
+    if (pct == 0) {
+        c.enabled = false;
+        c.peer_mult = 0.0f;
+        c.detour_excess_mult = 0.0f;
+        c.off_lane_mult = 0.0f;
+        c.variety_scale = 0.0f;
+        c.variety_bonus = 0.0f;
+        c.flank_bias_mult = 0.0f;
+        c.extra_flank_share = 0.0f;
+        return c;
+    }
+    if (pct == 50) {
+        return c;  // Exact 1.0f multipliers & 0.0f bonuses -> 100% bit-for-bit MW3 parity
+    }
+    if (pct < 50) {
+        const float t = static_cast<float>(pct) / 50.0f;
+        c.peer_mult = t;
+        c.detour_excess_mult = t;
+        c.off_lane_mult = t;
+        c.variety_scale = t;
+        c.variety_bonus = 0.0f;
+        c.flank_bias_mult = 0.60f + 0.40f * t;
+        c.extra_flank_share = 0.0f;
+        return c;
+    }
+    const float hi = static_cast<float>(pct - 50) / 50.0f;
+    c.peer_mult = 1.0f + 1.40f * hi;
+    c.detour_excess_mult = 1.0f + 0.90f * hi;
+    c.off_lane_mult = 1.0f + 0.85f * hi;
+    c.variety_scale = 1.0f;
+    c.variety_bonus = 0.45f * hi;
+    c.flank_bias_mult = 1.0f + 0.80f * hi;
+    c.extra_flank_share = hi;
+    return c;
+}
+
 // Role selection (the brain's own candidate handles anticipate waits). w is cohesion x the lobby's
 // coord_mult(); flank is the bot's own liking for it x flank_bias().
-inline Role choose_role(Kind kind, const Fight& fight, float w, float flank) noexcept {
+// Optional spread_pct (0..100, default 50) and urgency (>= 0.85 skips extra_flank_share).
+inline Role choose_role(Kind kind, const Fight& fight, float w, float flank,
+                        int spread_pct = 50, float urgency = 0.3f) noexcept {
+    const SpreadConfig sc = spread_config(spread_pct);
+    if (!sc.enabled) {
+        return kind == Kind::kBreacher ? Role::kPress : Role::kSlice;
+    }
+    const float eff_flank = (sc.flank_bias_mult == 1.0f) ? flank : (flank * sc.flank_bias_mult);
     if (w >= kMinPeerWeight) {
-        if (kind == Kind::kFlanker && (fight.press > 0u || flank >= 0.55f)) return Role::kFlank;
-        if (kind == Kind::kSupport && fight.peers >= 2u && flank >= 0.45f) return Role::kFlank;
+        if (kind == Kind::kFlanker && (fight.press > 0u || eff_flank >= 0.55f)) return Role::kFlank;
+        if (kind == Kind::kSupport && fight.peers >= 2u && eff_flank >= 0.45f) return Role::kFlank;
+        if (urgency < 0.85f && sc.extra_flank_share > 0.0f) {
+            const int clamped_pct = (spread_pct > 100) ? 100 : spread_pct;
+            if (clamped_pct >= 70 && kind == Kind::kSupport && fight.peers >= 1u) return Role::kFlank;
+            if (clamped_pct >= 90 && kind == Kind::kBreacher && fight.press >= 2u) return Role::kFlank;
+        }
     }
     return kind == Kind::kBreacher ? Role::kPress : Role::kSlice;
 }
@@ -170,6 +235,8 @@ struct Request {
     float        attrition_weight = 0.0f;         // Game-Sense scaled attrition multiplier (curve3(gs, 0.25, 0.55, 0.90))
     bool         penalize_unneeded_climbs = false;// penalize upward ladder/catch detours above target floor
     bool         avoid_fall_dmg = false;          // penalize >=128 u non-walk drops (wounded or recent climb)
+    bool         anti_dhl = false;                // Proposal D+: dynamic lane-adaptive free travel window + 3D spatial tube
+    int          spread_pct = 50;                 // bots_route_spread (0..100, default 50 = exact MW3 parity)
     std::uint64_t seed = 1u;
     std::int32_t now_ms = 0;
 };
@@ -184,13 +251,28 @@ struct Plan {
     std::array<std::uint16_t, kMaxSteps> exits{}; // exits[i] leads from zones[i] to zones[i + 1]
     std::uint16_t entry = kNoExit;                // the exit into the target
     std::uint16_t short_entry = kNoExit;          // the same on the shortest way
+    std::uint8_t via_zone = kNoZone;              // Proposal D+: peak-offset intermediate side-lane Via-Gate zone
+    std::uint16_t via_exit = kNoExit;             // Proposal D+: forward outgoing portal from via_zone -> next zone
     float short_ds = 0.0f;
     float lane_ds = 0.0f;
     float max_ds = 0.0f;                          // the detour limit
+    double off_lane_s = kOffLaneS;                // scaled off-lane penalty used by area_extra_s()
 
     bool on_lane(std::uint8_t zone) const noexcept {
         for (std::uint32_t i = 0; i < n; ++i) {
             if (zones[i] == zone) return true;
+        }
+        return false;
+    }
+
+    bool matches_goal_zone(std::uint8_t gz) const noexcept {
+        if (n == 0u || gz == kNoZone) return false;
+        if (gz == zones[n - 1u]) return true;
+        if (via_zone != kNoZone) {
+            if (gz == via_zone) return true;
+            for (std::uint32_t i = 1u; i + 1u < n; ++i) {
+                if (zones[i] == via_zone && zones[i + 1u] == gz) return true;
+            }
         }
         return false;
     }
@@ -204,14 +286,15 @@ inline double area_extra_s(const BtzGraph& g, const Plan& p, std::uint32_t area,
     if (!p.steer) return 0.0;
     const std::uint8_t z = g.zone_of_area(area);
     if (z == kNoZone || p.on_lane(z)) return 0.0;
+    const double off = (std::isfinite(p.off_lane_s) && p.off_lane_s >= 0.0) ? p.off_lane_s : kOffLaneS;
 #ifdef ROUTESPLIT_MUTANT_FLAT_OFFLANE_AREA_PENALTY
     (void)cross_s_area;
-    return kOffLaneS;
+    return off;
 #else
     const double s = std::isfinite(cross_s_area)
         ? (cross_s_area < 0.15 ? 0.15 : (cross_s_area > 1.50 ? 1.50 : cross_s_area))
         : 1.0;
-    return kOffLaneS * s;
+    return off * s;
 #endif
 }
 
@@ -255,6 +338,13 @@ public:
         if (!got_short || !take(g, r, work, shortest_lbl, best)) return best;
         best.short_ds = best.lane_ds;
         best.short_entry = best.entry;
+        const SpreadConfig sc = spread_config(r.spread_pct);
+        best.off_lane_s = kOffLaneS * static_cast<double>(sc.off_lane_mult);
+        if (!sc.enabled) {
+            best.max_ds = best.short_ds;
+            best.steer = false;
+            return best;
+        }
         const Weights wt = weights_of(r.role);
 
         // Inspect shortest path for active Entry-Doorway Killbox, exposure, or corridor load
@@ -318,34 +408,44 @@ public:
                 path_hits_extra_zone = true;
             }
         }
-        float eff_detour = wt.detour;
+        auto scale_detour = [&](float base) noexcept -> float {
+            return (sc.detour_excess_mult == 1.0f) ? base : (1.0f + (base - 1.0f) * sc.detour_excess_mult);
+        };
+        float eff_detour = scale_detour(wt.detour);
+        const float hot_press_floor = scale_detour(1.70f);
+        const float hot_other_floor = scale_detour(2.25f);
 #ifdef ROUTESPLIT_MUTANT_EXTRA_ZONE_NO_WIDE_DETOUR
         (void)path_hits_extra_zone;
         if (r.urgency < 0.90f && (path_hits_hot_exit || path_hits_hot_zone)) {
             if (path_hits_hot_zone) {
                 if (r.role == Role::kPress) {
-                    if (eff_detour < 1.70f) eff_detour = 1.70f;
-                } else if (eff_detour < 2.25f) {
-                    eff_detour = 2.25f;
+                    if (eff_detour < hot_press_floor) eff_detour = hot_press_floor;
+                } else if (eff_detour < hot_other_floor) {
+                    eff_detour = hot_other_floor;
                 }
-            } else if (r.role == Role::kPress && eff_detour < 1.70f) eff_detour = 1.70f;
-            else if (eff_detour < 2.25f) eff_detour = 2.25f;
+            } else if (r.role == Role::kPress && eff_detour < hot_press_floor) eff_detour = hot_press_floor;
+            else if (eff_detour < hot_other_floor) eff_detour = hot_other_floor;
         }
 #else
         if (r.urgency < 0.90f && (path_hits_hot_exit || path_hits_hot_zone || path_hits_extra_zone)) {
             if (path_hits_extra_zone || path_hits_hot_zone) {
                 if (r.role == Role::kPress) {
-                    if (eff_detour < 1.70f) eff_detour = 1.70f;
-                } else if (eff_detour < 2.25f) {
-                    eff_detour = 2.25f;
+                    if (eff_detour < hot_press_floor) eff_detour = hot_press_floor;
+                } else if (eff_detour < hot_other_floor) {
+                    eff_detour = hot_other_floor;
                 }
             } else if (r.role == Role::kPress) {
-                if (eff_detour < 1.70f) eff_detour = 1.70f;
-            } else if (eff_detour < 2.25f) {
-                eff_detour = 2.25f;
+                if (eff_detour < hot_press_floor) eff_detour = hot_press_floor;
+            } else if (eff_detour < hot_other_floor) {
+                eff_detour = hot_other_floor;
             }
         }
 #endif
+        const bool anti_dhl_on = r.anti_dhl && sc.enabled && (r.urgency < 0.85f);
+        const int clamped_pct = (r.spread_pct < 0) ? 50 : ((r.spread_pct > 100) ? 100 : r.spread_pct);
+        const float sc_window_scale = (clamped_pct <= 50)
+            ? (static_cast<float>(clamped_pct) / 50.0f)
+            : (1.0f + 0.65f * (static_cast<float>(clamped_pct - 50) / 50.0f));
 #ifndef ROUTESPLIT_MUTANT_HAZARD_NO_DETOUR_SLACK
         if (path_hits_hazard && eff_detour < 2.25f) {
             eff_detour = 2.25f;
@@ -356,15 +456,36 @@ public:
         (void)path_hits_hazard;
         best.max_ds = max_detour_ds(best.short_ds, r.urgency, eff_detour);
 #endif
+#ifndef ROUTESPLIT_MUTANT_NO_DETOUR_LIMIT
+        if (anti_dhl_on) {
+            // Dynamic trip-proportional detour ceiling (+5.5 s..+22.0 s, capped 2.35x on tiny sprints).
+            float anti_excess = best.short_ds * (1.05f * sc.detour_excess_mult);
+            const float floor_excess = 55.0f * sc_window_scale;
+            if (anti_excess < floor_excess) anti_excess = floor_excess;
+            const float tiny_cap = 1.35f * best.short_ds;
+            if (anti_excess > tiny_cap) anti_excess = tiny_cap;
+            const float giant_cap = 220.0f * (sc_window_scale > 1.0f ? sc_window_scale : 1.0f);
+            if (anti_excess > giant_cap) anti_excess = giant_cap;
+            const float anti_max_ds = best.short_ds + anti_excess;
+            if (anti_max_ds > best.max_ds) best.max_ds = anti_max_ds;
+        }
+#endif
 
         best.peers = count_claims(g, r);
         const float w = r.cohesion * r.coord;
 #ifdef ROUTESPLIT_MUTANT_VARIETY_ON_URGENT_CLOCK
-        const float eff_temp = (r.variety_temp > 0.0f) ? r.variety_temp : 0.0f;
+        float eff_temp = (r.variety_temp > 0.0f) ? r.variety_temp : 0.0f;
 #elif defined(ROUTESPLIT_MUTANT_NO_K4_DIVERSE_VARIETY)
-        const float eff_temp = 0.0f;
+        float eff_temp = 0.0f;
 #else
-        const float eff_temp = (r.urgency >= 0.90f) ? 0.0f : ((r.variety_temp > 0.0f) ? r.variety_temp : 0.0f);
+        float eff_temp = (r.urgency >= 0.85f) ? 0.0f : ((r.variety_temp > 0.0f) ? r.variety_temp : 0.0f);
+        if (anti_dhl_on) {
+            const float min_anti_temp = 0.22f * sc.variety_scale;
+            if (eff_temp < min_anti_temp) eff_temp = min_anti_temp;
+            // Cap Softmax temp at 0.35 in Anti-DHL so high bots_route_spread (100%) lets stronger
+            // peer repulsion & wider detour windows steer MORE bots instead of flattening back onto cand[0]!
+            if (eff_temp > 0.35f) eff_temp = 0.35f;
+        }
 #endif
 #ifdef ROUTESPLIT_MUTANT_SKIPS_DANGER_WHEN_ALONE
         if (best.peers == 0u || w < kMinPeerWeight) return best;
@@ -417,13 +538,17 @@ public:
 #endif
             z_base[to] = 1.0f + exp_term + zone_kb_term + att_term + z_extra;
         }
-        const float peer_w = wt.peers * eff_w;
+        const float peer_w = (sc.peer_mult == 1.0f) ? (wt.peers * eff_w) : (wt.peers * eff_w * sc.peer_mult);
         const std::uint64_t bot_seed = r.seed ^ (static_cast<std::uint64_t>(r.bot) << 32);
         const auto base_cost = [&](std::uint8_t to, std::uint16_t exit,
                                    const botnav::btz::BtzExitDisk* ex, float& add_ds) noexcept {
             add_ds = 0.0f;
             float load = exit < kMaxExits ? exit_load_[exit] : 0.0f;
-            if (load <= 0.0f && to != r.start && to != r.target) load = zone_load_[to];
+            if (anti_dhl_on) {
+                if (to != r.start && to != r.target && zone_load_[to] > load) load = zone_load_[to];
+            } else if (load <= 0.0f && to != r.start && to != r.target) {
+                load = zone_load_[to];
+            }
 #ifndef ROUTESPLIT_MUTANT_IGNORES_EXIT_KILLBOX
             if (r.exit_death_heat && exit < r.exit_death_len && r.exit_death_weight > 0.0f) {
                 const float eh = r.exit_death_heat[exit];
@@ -439,8 +564,14 @@ public:
             return z_base[to] + peer_w * load + kJitter * unit(bot_seed ^ exit);
         };
 
-        auto eval_true_cost = [&](const Plan& p) noexcept -> float {
-            float tot = 0.0f;
+        struct CandCostParts {
+            float total = 0.0f;
+            float travel_ds = 0.0f;
+            float risk_ds = 0.0f;
+            float add_ds = 0.0f;
+        };
+        auto eval_true_cost_parts = [&](const Plan& p) noexcept -> CandCostParts {
+            CandCostParts cp{};
             for (std::uint32_t i = 0u; i + 1u < p.n; ++i) {
                 const std::uint8_t u = p.zones[i];
                 const std::uint8_t v = p.zones[i + 1u];
@@ -455,9 +586,12 @@ public:
                 }
                 float add_ds = 0.0f;
                 const float mult = base_cost(v, eid, ex_ptr, add_ds);
-                tot += t * mult + add_ds;
+                cp.travel_ds += t;
+                cp.risk_ds += t * (mult - 1.0f);
+                cp.add_ds += add_ds;
+                cp.total += t * mult + add_ds;
             }
-            return tot;
+            return cp;
         };
 
         auto mid_jaccard = [](const Plan& a, const Plan& b) noexcept -> float {
@@ -479,6 +613,44 @@ public:
             return (uni > 0u) ? (static_cast<float>(inter) / static_cast<float>(uni)) : 1.0f;
         };
 
+        auto spatial_mid_overlap = [&](const Plan& a, const Plan& b) noexcept -> float {
+            const std::uint32_t an = (a.n > 2u) ? (a.n - 2u) : 0u;
+            const std::uint32_t bn = (b.n > 2u) ? (b.n - 2u) : 0u;
+            if (an == 0u && bn == 0u) return (a.entry == b.entry) ? 1.0f : 0.0f;
+            if (an == 0u || bn == 0u) return 0.0f;
+            auto near_any = [&](const Plan& src, std::uint32_t sn, const Plan& dst, std::uint32_t dn) noexcept -> float {
+                constexpr float kSepR2 = 340.0f * 340.0f;
+                constexpr float kSepDz = 96.0f;
+                std::uint32_t hit = 0u;
+                for (std::uint32_t i = 0u; i < sn; ++i) {
+                    const std::uint8_t za = src.zones[1u + i];
+                    const auto* zda = g.zone(za);
+                    bool close = false;
+                    for (std::uint32_t j = 0u; j < dn; ++j) {
+                        const std::uint8_t zb = dst.zones[1u + j];
+                        if (za == zb) {
+                            close = true;
+                            break;
+                        }
+                        const auto* zdb = g.zone(zb);
+                        if (!zda || !zdb) continue;
+                        if (std::fabs(zda->center[2] - zdb->center[2]) > kSepDz) continue;
+                        const float dx = zda->center[0] - zdb->center[0];
+                        const float dy = zda->center[1] - zdb->center[1];
+                        if (dx * dx + dy * dy <= kSepR2) {
+                            close = true;
+                            break;
+                        }
+                    }
+                    if (close) ++hit;
+                }
+                return static_cast<float>(hit) / static_cast<float>(sn);
+            };
+            const float oa = near_any(a, an, b, bn);
+            const float ob = near_any(b, bn, a, an);
+            return (oa > ob) ? oa : ob;
+        };
+
 #ifdef ROUTESPLIT_MUTANT_POISONS_SPAWN_APRON
         const std::uint32_t k_passes = (eff_temp > 0.0f) ? 3u : 1u;
 #else
@@ -488,6 +660,7 @@ public:
         for (std::uint32_t i = 0u; i < nz; ++i) div_pen[i] = 0.0f;
         Plan cands[kMaxCorridors];
         float cand_cost[kMaxCorridors];
+        CandCostParts cand_parts[kMaxCorridors];
         std::uint32_t n_cands = 0u;
 
         const auto cost_with_div = [&](std::uint8_t to, std::uint16_t exit,
@@ -498,14 +671,30 @@ public:
         };
 
         const float h_scale = has_any_extra_zone ? 0.80f : 1.0f;
+        float zcx[kMaxZones];
+        float zcy[kMaxZones];
+        float zcz[kMaxZones];
+        if (anti_dhl_on) {
+            for (std::uint32_t zi = 0u; zi < nz; ++zi) {
+                const auto* zd = g.zone(static_cast<std::uint8_t>(zi));
+                if (zd) {
+                    zcx[zi] = zd->center[0];
+                    zcy[zi] = zd->center[1];
+                    zcz[zi] = zd->center[2];
+                } else {
+                    zcx[zi] = zcy[zi] = zcz[zi] = 0.0f;
+                }
+            }
+        }
         for (std::uint32_t pass = 0u; pass < k_passes; ++pass) {
+            if (anti_dhl_on && nz > 128u && n_cands >= 3u) break;
             Plan cand{};
             int cand_lbl = -1;
             const bool use_pareto =
 #ifdef ROUTESPLIT_MUTANT_POISONS_SPAWN_APRON
                 false;
 #else
-                (pass > 0u);
+                (pass > 0u) && (!anti_dhl_on || nz <= 128u);
 #endif
             if (!search(g, r.start, r.target, best.max_ds, cost_with_div, work, cand_lbl, use_pareto, h_scale) ||
                 !take(g, r, work, cand_lbl, cand) || cand.lane_ds > best.max_ds) {
@@ -513,16 +702,21 @@ public:
             }
             bool distinct = true;
             for (std::uint32_t j = 0u; j < n_cands; ++j) {
-                if (mid_jaccard(cand, cands[j]) > kMaxCorridorJaccard) {
+                const bool dup = anti_dhl_on
+                    ? (spatial_mid_overlap(cand, cands[j]) > 0.55f)
+                    : (mid_jaccard(cand, cands[j]) > kMaxCorridorJaccard);
+                if (dup) {
                     distinct = false;
                     break;
                 }
             }
             if (distinct && n_cands < kMaxCorridors) {
                 cands[n_cands] = cand;
-                cand_cost[n_cands] = eval_true_cost(cand);
+                cand_parts[n_cands] = eval_true_cost_parts(cand);
+                cand_cost[n_cands] = cand_parts[n_cands].total;
                 ++n_cands;
             }
+            if (anti_dhl_on && nz > 128u && n_cands >= 3u) break;
             if (pass + 1u < k_passes && cand.n > 2u) {
                 const std::uint32_t mid_n = cand.n - 2u;
 #ifdef ROUTESPLIT_MUTANT_POISONS_SPAWN_APRON
@@ -535,14 +729,81 @@ public:
                 const std::uint32_t raw_lo = mid_n / 5u;
                 const std::uint32_t lo = (mid_n >= 3u && raw_lo == 0u) ? 1u : raw_lo;
                 const std::uint32_t hi = (mid_n >= 3u && raw_lo == 0u) ? (mid_n - 1u) : (mid_n - raw_lo);
-                for (std::uint32_t k = lo; k < hi; ++k) {
-                    div_pen[cand.zones[1u + k]] += kMidDiversityPenalty;
+                if (anti_dhl_on) {
+                    // 380 u (|dz| <= 96 u) 3D spatial-tube diversity across middle 60% (capped per pass so WaW
+                    // 254-micro-zone streets never over-penalize, and spawn apron / target door stay untouched).
+                    float tube_add[kMaxZones];
+                    for (std::uint32_t zi = 0u; zi < nz; ++zi) tube_add[zi] = 0.0f;
+                    const std::uint8_t apron_z = (lo >= 1u) ? cand.zones[1u] : kNoZone;
+                    const std::uint8_t door_z = (hi < mid_n) ? cand.zones[cand.n - 2u] : kNoZone;
+                    constexpr float kTubeR = 380.0f;
+                    constexpr float kTubeR2 = kTubeR * kTubeR;
+                    constexpr float kTubeDz = 96.0f;
+                    for (std::uint32_t k = lo; k < hi; ++k) {
+                        const std::uint8_t cz = cand.zones[1u + k];
+                        if (cz >= nz) continue;
+                        if (kMidDiversityPenalty > tube_add[cz]) tube_add[cz] = kMidDiversityPenalty;
+                        const float cx = zcx[cz], cy = zcy[cz], cz_z = zcz[cz];
+                        for (std::uint32_t oz = 0u; oz < nz; ++oz) {
+                            if (oz == cz || oz == r.start || oz == r.target ||
+                                oz == apron_z || oz == door_z) {
+                                continue;
+                            }
+                            if (std::fabs(zcz[oz] - cz_z) > kTubeDz) continue;
+                            const float dx = zcx[oz] - cx;
+                            if (std::fabs(dx) >= kTubeR) continue;
+                            const float dy = zcy[oz] - cy;
+                            if (std::fabs(dy) >= kTubeR) continue;
+                            const float d2 = dx * dx + dy * dy;
+                            if (d2 >= kTubeR2) continue;
+                            const float decay = 1.0f - (d2 * (1.0f / kTubeR2));
+                            const float pen = kMidDiversityPenalty * (0.45f + 0.55f * decay);
+                            if (pen > tube_add[oz]) tube_add[oz] = pen;
+                        }
+                    }
+                    for (std::uint32_t zi = 0u; zi < nz; ++zi) {
+                        div_pen[zi] += tube_add[zi];
+                    }
+                } else {
+                    for (std::uint32_t k = lo; k < hi; ++k) {
+                        div_pen[cand.zones[1u + k]] += kMidDiversityPenalty;
+                    }
                 }
 #endif
             }
         }
 
         if (n_cands == 0u) return best;
+
+        if (anti_dhl_on && n_cands > 1u && eff_temp > 0.0f) {
+            // Lane-Adaptive Free Travel Window (deadband_ds) WITH exact Softmax normalization:
+            // Keep eff_travel_ds >= short_ds (so denom never collapses on quiet maps) AND scale integrated
+            // per-second exposure/peer/risk terms by eff_travel_ds / max(lane_ds, 1.0f) so an 8 s direct lane
+            // and a 13.5 s outer lane with identical per-second density score identically!
+            float second_lane_ds = best.short_ds;
+            for (std::uint32_t i = 0u; i < n_cands; ++i) {
+                if (cands[i].lane_ds > best.short_ds + 1.0f) {
+                    if (second_lane_ds <= best.short_ds + 1.0f || cands[i].lane_ds < second_lane_ds) {
+                        second_lane_ds = cands[i].lane_ds;
+                    }
+                }
+            }
+            const float base_gap = (second_lane_ds - best.short_ds) + 15.0f;
+            const float floor_gap = 0.45f * best.short_ds;
+            const float raw_db = ((base_gap > floor_gap) ? base_gap : floor_gap) * sc_window_scale;
+            const float max_slack = (best.max_ds > best.short_ds) ? (best.max_ds - best.short_ds) : 0.0f;
+            const float deadband_ds = (raw_db < max_slack) ? raw_db : max_slack;
+            const float cost_floor = (best.short_ds > 2.0f) ? (0.50f * best.short_ds) : 1.0f;
+            for (std::uint32_t i = 0u; i < n_cands; ++i) {
+                const float lds = cands[i].lane_ds;
+                const float over_db = lds - (best.short_ds + deadband_ds);
+                const float eff_travel_ds = best.short_ds + ((over_db > 0.0f) ? over_db : 0.0f);
+                const float risk_scale = eff_travel_ds / ((lds > 1.0f) ? lds : 1.0f);
+                float norm_c = eff_travel_ds + cand_parts[i].risk_ds * risk_scale + cand_parts[i].add_ds;
+                if (norm_c < cost_floor) norm_c = cost_floor;
+                cand_cost[i] = norm_c;
+            }
+        }
 
         std::uint32_t chosen_idx = 0u;
         if (n_cands > 1u && eff_temp > 0.0f) {
@@ -582,7 +843,38 @@ public:
         other.short_ds = best.short_ds;
         other.short_entry = best.short_entry;
         other.max_ds = best.max_ds;
+        other.off_lane_s = best.off_lane_s;
         other.splits_zones = other.zones[other.n - 2u] != best.zones[best.n - 2u];
+        other.via_zone = kNoZone;
+        other.via_exit = kNoExit;
+        if (anti_dhl_on && other.n >= 3u) {
+            const auto* szd = g.zone(other.zones[0u]);
+            const auto* tzd = g.zone(other.zones[other.n - 1u]);
+            if (szd && tzd) {
+                const float sx = szd->center[0];
+                const float sy = szd->center[1];
+                const float cx = tzd->center[0] - sx;
+                const float cy = tzd->center[1] - sy;
+                const float clen = std::sqrt(cx * cx + cy * cy);
+                if (clen > 1.0f) {
+                    float best_perp = 180.0f;
+                    std::uint32_t best_i = 0u;
+                    for (std::uint32_t i = 1u; i + 1u < other.n; ++i) {
+                        const auto* izd = g.zone(other.zones[i]);
+                        if (!izd) continue;
+                        const float perp = std::fabs((izd->center[0] - sx) * cy - (izd->center[1] - sy) * cx) / clen;
+                        if (perp > best_perp) {
+                            best_perp = perp;
+                            best_i = i;
+                        }
+                    }
+                    if (best_i >= 1u && best_i + 1u < other.n) {
+                        other.via_zone = other.zones[best_i];
+                        other.via_exit = other.exits[best_i];
+                    }
+                }
+            }
+        }
         return other;
     }
 
@@ -730,7 +1022,7 @@ private:
             if (!same_fight) continue;
 #endif
 #ifndef ROUTESPLIT_MUTANT_RANKS_DO_NOT_MATTER
-            if (same_fight && r.role != Role::kNone && c.role != Role::kNone && c.kind > r.kind) continue;
+            if (same_fight && r.role == Role::kPress && c.role != Role::kNone && c.kind > r.kind) continue;
 #else
             (void)same_fight;
 #endif
@@ -741,6 +1033,46 @@ private:
             for (std::uint32_t k = 0u; k + 1u < c.n; ++k) {
                 if (c.exits[k] < kMaxExits) exit_load_[c.exits[k]] += kExitClaim;
             }
+        }
+        // Proposal D+: 360 u 2D / |dz| <= 96 u 3D neighborhood peer crowding so parallel WaW street
+        // micro-zones repel crowd load while upper catwalks (|dz| > 96 u) stay distinct.
+        if (r.anti_dhl && peers > 0u) {
+            float raw_load[kMaxZones];
+            float zcx[kMaxZones], zcy[kMaxZones], zcz[kMaxZones];
+            for (std::uint32_t zi = 0u; zi < nz; ++zi) {
+                raw_load[zi] = zone_load_[zi];
+                const auto* zd = g.zone(static_cast<std::uint8_t>(zi));
+                if (zd) { zcx[zi] = zd->center[0]; zcy[zi] = zd->center[1]; zcz[zi] = zd->center[2]; }
+                else    { zcx[zi] = zcy[zi] = zcz[zi] = 0.0f; }
+            }
+            constexpr float kCrowdR = 360.0f;
+            constexpr float kCrowdR2 = kCrowdR * kCrowdR;
+            constexpr float kCrowdDz = 96.0f;
+            for (std::uint32_t cz = 0u; cz < nz; ++cz) {
+                if (raw_load[cz] <= 0.0f) continue;
+                const float cx = zcx[cz], cy = zcy[cz], cz_z = zcz[cz];
+                const float rl = raw_load[cz] * 0.65f;
+                for (std::uint32_t oz = 0u; oz < nz; ++oz) {
+                    if (oz == cz || oz == r.start || oz == r.target) continue;
+                    if (std::fabs(zcz[oz] - cz_z) > kCrowdDz) continue;
+                    const float dx = zcx[oz] - cx;
+                    if (std::fabs(dx) >= kCrowdR) continue;
+                    const float dy = zcy[oz] - cy;
+                    if (std::fabs(dy) >= kCrowdR) continue;
+                    const float d2 = dx * dx + dy * dy;
+                    if (d2 >= kCrowdR2) continue;
+                    const float decay = 1.0f - (d2 * (1.0f / kCrowdR2));
+                    zone_load_[oz] += rl * decay;
+                }
+            }
+        }
+        // Spec 3 Pillar F: scale peer-claim load inversely above 9v9 (team_bots = peers + 1 > 9)
+        // so 18v18 and 32v32 lobbies spread cleanly across all 3 lanes instead of saturating max_detour_ds.
+        const std::uint32_t team_bots = peers + 1u;
+        if (team_bots > 9u) {
+            const float inv = 9.0f / static_cast<float>(team_bots);
+            for (std::uint32_t i = 0u; i < ne; ++i) exit_load_[i] *= inv;
+            for (std::uint32_t i = 0u; i < nz; ++i) zone_load_[i] *= inv;
         }
         return peers;
     }

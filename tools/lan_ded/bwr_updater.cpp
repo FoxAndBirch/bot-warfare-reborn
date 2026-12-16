@@ -65,6 +65,7 @@ struct CliOptions {
     fs::path root;
     fs::path state_dir;
     std::string relaunch_game_dir;
+    std::string relaunch_name;
     std::string fs_game;
 };
 
@@ -106,6 +107,8 @@ CliOptions parse_cli() {
                 o.state_dir = fs::path(argv[++i]);
             } else if (a == "--relaunch-game-dir" && i + 1 < argc) {
                 o.relaunch_game_dir = wide_to_utf8(argv[++i]);
+            } else if (a == "--relaunch-name" && i + 1 < argc) {
+                o.relaunch_name = wide_to_utf8(argv[++i]);
             } else if (a == "--fs-game" && i + 1 < argc) {
                 o.fs_game = wide_to_utf8(argv[++i]);
             }
@@ -444,26 +447,9 @@ bool self_copy_and_reexec(const CliOptions& opt) {
         }
     }
 
-    std::vector<std::wstring> args = {
-        target.wstring(),
-        L"--apply",
-        L"--self-copied",
-        L"--wait-parent-pid", std::to_wstring(GetCurrentProcessId()),
-        L"--root", opt.root.wstring(),
-        L"--state-dir", opt.state_dir.wstring(),
-    };
-    if (opt.wait_pid != 0) {
-        args.push_back(L"--wait-pid");
-        args.push_back(std::to_wstring(opt.wait_pid));
-    }
-    if (!opt.relaunch_game_dir.empty()) {
-        args.push_back(L"--relaunch-game-dir");
-        args.push_back(utf8_to_wide(opt.relaunch_game_dir));
-    }
-    if (!opt.fs_game.empty()) {
-        args.push_back(L"--fs-game");
-        args.push_back(utf8_to_wide(opt.fs_game));
-    }
+    const std::vector<std::wstring> args = build_trampoline_args(
+        target, GetCurrentProcessId(), opt.root, opt.state_dir,
+        opt.wait_pid, opt.relaunch_game_dir, opt.fs_game, opt.relaunch_name);
 
     std::wstring cmdline;
     for (size_t i = 0; i < args.size(); ++i) {
@@ -881,9 +867,17 @@ LRESULT CALLBACK updater_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (st->opt.apply) {
                 if (ok) {
                     if (!st->opt.relaunch_game_dir.empty()) {
+                        std::string pref_name;
+                        {
+                            std::lock_guard<std::mutex> lk(st->mu);
+                            pref_name = st->prefs.last_player_name;
+                        }
+                        const std::string eff_name =
+                            resolve_effective_relaunch_name(st->opt.relaunch_name, pref_name);
                         RelaunchSpec spec;
                         std::string rerr;
-                        if (build_relaunch_spec(st->opt.root, st->opt.relaunch_game_dir, st->opt.fs_game, &spec, &rerr)) {
+                        if (build_relaunch_spec(st->opt.root, st->opt.relaunch_game_dir,
+                                                st->opt.fs_game, &spec, &rerr, eff_name)) {
                             launch_mw3_lan(spec, &rerr);
                         }
                     } else {
@@ -973,13 +967,18 @@ LRESULT CALLBACK updater_wnd_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 set_ctrl_text(st->lbl_progress, "Automatic update checks disabled.");
             } else if (id == IDC_BTN_LAUNCH) {
                 std::string gdir;
+                std::string pref_name;
                 {
                     std::lock_guard<std::mutex> lk(st->mu);
                     gdir = st->prefs.last_game_dir;
+                    pref_name = st->prefs.last_player_name;
                 }
+                const std::string eff_name =
+                    resolve_effective_relaunch_name(st->opt.relaunch_name, pref_name);
                 RelaunchSpec spec;
                 std::string rerr;
-                if (build_relaunch_spec(st->opt.root, gdir, "", &spec, &rerr) && launch_mw3_lan(spec, &rerr)) {
+                if (build_relaunch_spec(st->opt.root, gdir, "", &spec, &rerr, eff_name) &&
+                    launch_mw3_lan(spec, &rerr)) {
                     DestroyWindow(hwnd);
                 } else {
                     const std::wstring werr = utf8_to_wide("Could not launch MW3 (LAN):\n\n" + rerr);

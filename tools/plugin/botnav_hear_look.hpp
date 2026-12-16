@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // A bot looks toward the steps or the heartbeat blip it noticed itself (Fix 1).
 //
 // Pure logic, no engine calls, so hear_look_selftest.py can run it offline. botnav_belief_glue.inl includes it, calls
@@ -29,7 +30,7 @@
 namespace bothear {
 
 // The same size as botnav::belief::kMaxEnts and botbody::kBotBodyMaxSlots; the glue asserts it.
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 
 // The script's cue kinds (botnav::belief::CueKind): only these two are a bot's own noticing.
 constexpr int kKindFootstep = 1;
@@ -229,15 +230,19 @@ inline ResolveOut resolve_look_target(const V3& eye,
     (void)fwd_y;
 #endif
 
-    // Case B -- Different zone: pick shortest enemy-walk-time walkable entry doorway into bot_zone.
+    // Case B -- Different zone: collect and sort candidate doorways by (score, eye_dist) BEFORE
+    // calling is_clear_fn() so the first clear exit terminates immediately (1 trace instead of 6-10).
     constexpr std::size_t kMaxLocalExits = 64u;
     std::array<PortalExit, kMaxLocalExits> exits{};
     const std::size_t n_ex = exit_slice_fn(bot_zone, exits.data(), kMaxLocalExits);
-    bool found = false;
-    std::uint32_t best_score = 0xFFFFFFFFu;
-    float best_eye_dist = 1e30f;
-    V3 best_pt{};
-    std::uint8_t best_via = kNoZone;
+    struct DoorCand {
+        std::uint32_t score = 0xFFFFFFFFu;
+        float pd = 1e30f;
+        V3 pt{};
+        std::uint8_t via = kNoZone;
+    };
+    std::array<DoorCand, kMaxLocalExits> cands{};
+    std::size_t n_cand = 0u;
 
     for (std::size_t i = 0u; i < n_ex; ++i) {
         const PortalExit& ex = exits[i];
@@ -253,23 +258,30 @@ inline ResolveOut resolve_look_target(const V3& eye,
         const V3 portal_pt{ex.center.x, ex.center.y, ex.center.z + eye_dz};
         const float pd = dist3(eye, portal_pt);
         if (pd < kMinLookClearDistU) continue;
-#ifndef HEARLOOK_MUTANT_V2_NO_DOORWAY_SIGHT_CHECK
-        if (!is_clear_fn(eye, portal_pt)) continue;
-#endif
-        if (!found || score < best_score || (score == best_score && pd < best_eye_dist)) {
-            found = true;
-            best_score = score;
-            best_eye_dist = pd;
-            best_pt = portal_pt;
-            best_via = ex.to_zone;
-        }
+        cands[n_cand++] = DoorCand{score, pd, portal_pt, ex.to_zone};
     }
 
-    if (found) {
+    // Insertion-sort tiny candidate array (<= 64) by (score, eye_dist) ascending.
+    for (std::size_t i = 1u; i < n_cand; ++i) {
+        const DoorCand key = cands[i];
+        std::size_t j = i;
+        while (j > 0u && (key.score < cands[j - 1u].score ||
+                          (key.score == cands[j - 1u].score && key.pd < cands[j - 1u].pd))) {
+            cands[j] = cands[j - 1u];
+            --j;
+        }
+        cands[j] = key;
+    }
+
+    for (std::size_t i = 0u; i < n_cand; ++i) {
+#ifndef HEARLOOK_MUTANT_V2_NO_DOORWAY_SIGHT_CHECK
+        if (!is_clear_fn(eye, cands[i].pt)) continue;
+#endif
         out.ok = true;
         out.kind = ResolveKind::kDoorway;
-        out.target = best_pt;
-        out.via_zone = best_via;
+        out.target = cands[i].pt;
+        out.via_zone = cands[i].via;
+        return out;
     }
     return out;
 }

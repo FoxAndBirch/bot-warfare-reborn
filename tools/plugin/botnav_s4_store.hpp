@@ -1,4 +1,5 @@
 #pragma once
+#include "hal/game_traits.hpp"
 // botnav_s4_store.hpp -- Stage S4-A + S4-B/S5a-B native state store.
 // Pure C++20 header (no Windows or engine headers) so host unit + mutant selftests
 // compile and verify 100% of production logic before any DLL build or server run.
@@ -27,7 +28,7 @@
 
 namespace botnav::s4 {
 
-constexpr int kMaxEnts = 18;
+constexpr int kMaxEnts = botnav::hal::GameTraits::kMaxClients;
 constexpr std::size_t kMaxPresRing = 15;
 constexpr std::size_t kMaxChooseRing = 3;
 constexpr int kMaxKitSlots = 15;

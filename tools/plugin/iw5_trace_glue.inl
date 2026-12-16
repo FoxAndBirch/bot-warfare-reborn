@@ -81,6 +81,7 @@ bool trace_bsk1_dispatch(const std::string& op);         // botnav_sky_shadow_gl
 bool trace_belief_dispatch(botnav::opcodes::BotOp op);   // botnav_belief_glue.inl: Factored Native Belief ops
 bool trace_body_dispatch(botnav::opcodes::BotOp op);     // botnav_body_glue.inl: Stage 4A/4B Native Body & Corridor ops
 bool trace_brain_dispatch(botnav::opcodes::BotOp op);    // botnav_brain_glue.inl: Wave 5a Native Brain ops
+bool trace_persona_dispatch(botnav::opcodes::BotOp op);  // botnav_persona_glue.inl: Stage 2 Persona ops (700..702)
 
 void trace_dispatch_op(botnav::opcodes::BotOp op) {
     using botnav::opcodes::Subsystem;
@@ -101,6 +102,7 @@ void trace_dispatch_op(botnav::opcodes::BotOp op) {
         case Subsystem::kS5b:        trace_s5b_dispatch(std::string(botnav::opcodes::to_string(op))); return;
         case Subsystem::kS4:         trace_s4_dispatch(std::string(botnav::opcodes::to_string(op))); return;
         case Subsystem::kPoly:       trace_poly_dispatch(std::string(botnav::opcodes::to_string(op))); return;
+        case Subsystem::kPersona:    trace_persona_dispatch(op); return;
         case Subsystem::kInvalid:    return;
     }
 }

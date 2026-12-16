@@ -4,6 +4,18 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 
 ---
 
+## v1.1.0: Smarter Objective Battlefront, Route & Flank Spread, and Updater Name Fix
+
+- **Smarter Objective Battlefront & Anti-Loop AI:**
+  - Bots now coordinate pushes, holds, and flanks around active objectives across **Domination**, **Headquarters**, **Drop Zone**, **Kill Confirmed**, **Capture the Flag**, **Demolition**, and **Sabotage**, reading contested progress and defending approaches cleanly instead of piling into the same chokepoint.
+  - Added anti-loop path routing and fair counter-flush behavior so bots break out of repeated route stalemates and pressure dug-in positions naturally without unfair wallhacks.
+- **Tunable Route & Flank Spread (`bots_route_spread`, `0%-100%`, default `50%`):**
+  - Added a new **Route & Flank Spread** setting to both the Private Match Lobby and the In-Game Bot Menu (`N` key) so you can dial how tightly bots push the main lanes (`0%`) versus spreading out onto side flanks (`100%`). Changes take effect live mid-match.
+- **Auto-Updater LAN Player Name Preservation:**
+  - Fixed the auto-updater (`bwr-updater.exe`) and LAN relaunch bridge so your in-game player name is preserved automatically after an update finishes and relaunches MW3 in LAN mode.
+
+---
+
 ## v1.0.11: 1-Click Map Data Download & Clearer Missing-Map Notices
 
 - **Clickable 1-Click Map Data Download In-Game:**

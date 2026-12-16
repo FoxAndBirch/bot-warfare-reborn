@@ -1474,6 +1474,18 @@ void refresh_brain_config(int now_ms) {
         g_brain.set_hunt_spread(want_hunt_spread);
         out_fmt("brain_hunt_spread switch %d", want_hunt_spread ? 1 : 0);
     }
+    const int raw_route_spread = bodyg::read_dvar_int("bots_route_spread", 50);
+    const int want_route_spread = (raw_route_spread < 0) ? 50 : ((raw_route_spread > 100) ? 100 : raw_route_spread);
+    if (want_route_spread != g_brain.route_spread_pct()) {
+        g_brain.set_route_spread_pct(want_route_spread);
+        out_fmt("brain_route_spread pct %d", want_route_spread);
+    }
+    const int raw_bf_v1 = bodyg::read_dvar_int("bots_battlefront_v1", 3);
+    const int want_bf_v1 = (raw_bf_v1 < 0) ? 0 : ((raw_bf_v1 > 3) ? 3 : raw_bf_v1);
+    if (want_bf_v1 != g_brain.battlefront_v1()) {
+        g_brain.set_battlefront_v1(want_bf_v1);
+        out_fmt("brain_battlefront_v1 mask %d", want_bf_v1);
+    }
     const bool want_sky_shadow = (bodyg::read_dvar_int("bots_sky_shadow", 1) != 0);
     const botskyshadow::Bsk1Store* want_bsk1 =
         (want_sky_shadow && bsk1g::g_bsk1.loaded()) ? &bsk1g::g_bsk1 : nullptr;
@@ -2310,7 +2322,8 @@ void trace_brain_on_spawn(int ent, std::int32_t now_ms) {
     braing::g_brain.on_player_spawn(ent, now_ms);
 }
 
-void trace_brain_on_damage(int victim, int attacker, int dmg, std::int32_t now_ms) {
+void trace_brain_on_damage(int victim, int attacker, int dmg, std::int32_t now_ms,
+                           const botnav::eyes::Vec3f& vdir) {
     if (victim >= 0 && victim < static_cast<int>(botbrain::kMaxBots) &&
         braing::g_offangle_hold[victim].active) {
         braing::g_offangle_burns.record_burn(victim, braing::g_offangle_hold[victim].pos, now_ms);
@@ -2319,7 +2332,8 @@ void trace_brain_on_damage(int victim, int attacker, int dmg, std::int32_t now_m
         ++braing::g_offangle_c.burns_recorded;
     }
     if (!braing::g_native_brain_on) return;
-    braing::g_brain.on_damage_taken(victim, attacker, dmg, now_ms);
+    braing::g_brain.on_damage_taken(victim, attacker, dmg, now_ms,
+                                    botbrain::Vec3f{vdir.x, vdir.y, vdir.z});
 }
 
 void trace_brain_on_death(int victim, int attacker, const std::string& mod, const std::string& /*weap*/,
@@ -2914,7 +2928,7 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
         }
         botbrain::ObjectiveDescriptor desc{};
         const int k = eyesg::opt_int(2, 0);
-        if (k < 0 || k > static_cast<int>(botbrain::OBJ_SURVIVE_HUNT)) {
+        if (k < 0 || k > static_cast<int>(botbrain::OBJ_FRONTLINE_ANCHOR)) {
             Scr_AddInt(0);
             return true;
         }
@@ -3636,7 +3650,7 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
             in.pick_pos = botrideuav::Vec3{v_pick.x, v_pick.y, v_pick.z};
         }
         in.pick_ent = eyesg::opt_int(8, -1);
-        in.marked_mask = static_cast<std::uint32_t>(eyesg::opt_int(9, 0));
+        in.marked_mask = static_cast<std::uint64_t>(static_cast<std::uint32_t>(eyesg::opt_int(9, 0)));
         in.damagetaken = eyesg::opt_int(10, 0);
         in.max_height = eyesg::opt_flt(11, 0.0f);
         in.max_dist = eyesg::opt_flt(12, 0.0f);

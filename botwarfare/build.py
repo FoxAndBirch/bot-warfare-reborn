@@ -62,6 +62,13 @@ FINAL_MENU_NAMES = (
     "bw_ded_status.lua",
     "menu_xboxlive_privatelobby.lua",
 )
+T4_ROOT = HERE / "games" / "t4"
+T4_DIST_ROOT = DIST / "t4"
+T4_DIST_RAW = T4_DIST_ROOT / "raw"
+T4_MOD_NAME = "mp_bwr"
+T4_MOD_DESCRIPTION = "BWR"
+T4_LEGACY_MOD_NAMES = ("mp_botwarfare",)
+T4_DIST_UI_FF = T4_DIST_ROOT / "mods" / T4_MOD_NAME / "mod.ff"
 
 
 def storage_dir() -> Path:
@@ -978,8 +985,729 @@ def selftest() -> None:
     selftest_canon_gate()
 
 
+def storage_dir_t4() -> Path:
+    local = os.environ.get("LOCALAPPDATA")
+    if not local:
+        raise SystemExit("LOCALAPPDATA is not set; pass the path with --dest")
+    return Path(local) / "Plutonium" / "storage" / "t4"
+
+
+def t4_stage_plan(t4_root: Path = T4_ROOT) -> list[tuple[Path, Path]]:
+    """Return (source_path, relative_storage_path) pairs to stage under `storage/t4/`.
+
+    Mod-scoped layout: all MP bot `.gsc` scripts (`scripts/mp/botwarfare.gsc` +
+    `maps/mp/bots/*.gsc`) stage inside `mods/mp_bwr/` alongside `mod.ff` and
+    `description.txt` so vanilla/online launches (`fs_game=""`, plugins disabled)
+    NEVER autoload Bot Warfare scripts or crash compiling `botnav_t4_op()`, while
+    `botchat.t4.txt` and `botcal.dat` stay under `raw/` where `botnav_t4.dll` reads them.
+    """
+    plan: list[tuple[Path, Path]] = []
+    mod_rel_root = Path("mods") / T4_MOD_NAME
+    src_dir = t4_root / "src"
+    if src_dir.is_dir():
+        for src in sorted(p for p in src_dir.rglob("*") if p.is_file()):
+            plan.append((src, mod_rel_root / src.relative_to(src_dir)))
+    botchat = t4_root / "botchat.t4.txt"
+    if botchat.is_file():
+        plan.append((botchat, Path("raw") / "botchat.t4.txt"))
+    botcal = t4_root / "raw" / "botcal.dat"
+    if botcal.is_file():
+        plan.append((botcal, Path("raw") / "botcal.dat"))
+    return plan
+
+
+def check_t4(t4_root: Path = T4_ROOT) -> tuple[int, int]:
+    """Validate T4 GSC scripts and compile-check/lint raw `.menu`/`.txt` files."""
+    src_dir = t4_root / "src"
+    gsc_files = sorted(src_dir.rglob("*.gsc")) if src_dir.is_dir() else []
+    if gsc_files:
+        r = subprocess.run([sys.executable, str(HERE / "tools" / "gsccheck.py"), str(src_dir)])
+        if r.returncode:
+            raise SystemExit("T4 gsccheck failed; not staging")
+        rb = subprocess.run([sys.executable, str(HERE / "tools" / "t4_builtin_check.py"), str(src_dir)])
+        if rb.returncode:
+            raise SystemExit("T4 builtin/method check failed; not staging")
+
+    menu_targets: list[Path] = []
+    for ui_sub in ("ui_mp", "ui"):
+        ui_dir = t4_root / ui_sub
+        if ui_dir.is_dir():
+            for ext in ("*.menu", "*.txt"):
+                menu_targets.extend(sorted(ui_dir.rglob(ext)))
+
+    if menu_targets:
+        lint_script = HERE.parent / "tools" / "t4_menu_lint.py"
+        r = subprocess.run([
+            sys.executable,
+            str(lint_script),
+            "--raw-root",
+            str(t4_root),
+            *[str(p) for p in menu_targets],
+        ])
+        if r.returncode:
+            raise SystemExit("T4 menu lint / OAT Linker check failed; not staging")
+
+    print(f"T4 check: OK ({len(gsc_files)} .gsc, {len(menu_targets)} .menu/.txt under {t4_root})")
+    return len(gsc_files), len(menu_targets)
+
+
+def stage_t4(t4_root: Path, dest: Path, *, dry_run: bool = False) -> list[tuple[Path, Path]]:
+    """Stage T4 mod-scoped scripts (`mods/mp_bwr/`) and data files (`raw/`) into `dest` (`storage/t4/`), or dry-run print."""
+    plan = t4_stage_plan(t4_root)
+    if dry_run:
+        if not plan:
+            print(f"T4 dry-run: 0 files under {t4_root} -> {dest}")
+            return plan
+        for src, rel in plan:
+            out = dest / rel
+            print(f"DRY-RUN  {rel.as_posix()}  ({src.stat().st_size} B, sha {sha12(src)}) -> {out}")
+        print(f"T4 dry-run: {len(plan)} file(s) would be staged into {dest} (0 bytes written)")
+        return plan
+
+    for src, rel in plan:
+        out = dest / rel
+        out.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmpname = tempfile.mkstemp(prefix=out.name + ".", suffix=".part", dir=out.parent)
+        os.close(fd)
+        tmp = Path(tmpname)
+        try:
+            shutil.copy2(src, tmp)
+            os.replace(tmp, out)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    print(f"T4 staged: {len(plan)} file(s) -> {dest}")
+    return plan
+
+
+def t4_ui_menulist_entries(t4_root: Path = T4_ROOT) -> list[tuple[Path, str]]:
+    """Return (source_path, zone_rel_posix) menulist entries under `ui_mp/`.
+
+    Includes `.txt` menulists (e.g. `ui_mp/mod.txt` loaded by Plutonium T4
+    UI_AddMenuList right after `ui_mp/menus_plutonium.txt`) plus standalone `.menu` files
+    not already referenced by a `.txt` menulist's `loadMenu { "..." }`.
+    """
+    ui_dir = t4_root / "ui_mp"
+    if not ui_dir.is_dir():
+        return []
+    txts = sorted(ui_dir.rglob("*.txt"))
+    menus = sorted(ui_dir.rglob("*.menu"))
+    loaded_by_txt: set[str] = set()
+    entries: list[tuple[Path, str]] = []
+    for txt in txts:
+        raw = txt.read_text(encoding="utf-8", errors="replace")
+        raw_no_comments = re.sub(r"//[^\n]*|/\*.*?\*/", "", raw, flags=re.S)
+        for m in re.finditer(r'loadMenu\s*\{\s*"([^"]+)"\s*\}', raw_no_comments, re.I):
+            loaded_by_txt.add(m.group(1).replace("\\", "/").lower())
+        entries.append((txt, txt.relative_to(t4_root).as_posix()))
+    for menu in menus:
+        rel = menu.relative_to(t4_root).as_posix()
+        if rel.lower() not in loaded_by_txt:
+            entries.append((menu, rel))
+    return entries
+
+
+def pack_t4_ui_ff(
+    t4_root: Path = T4_ROOT,
+    out_ff: Path = T4_DIST_UI_FF,
+    *,
+    dry_run: bool = False,
+) -> Path:
+    """Compile T4 `.menu`/`.txt` screens into a menu-only `mod.ff` via OAT Linker.exe (`>game,T4`).
+
+    Loaded cleanly in Plutonium T4 with `+set fs_game mods/mp_bwr +set modStats 0`
+    (zero cheat flags, zero Level-1 profile reset).
+    """
+    ui_dir = t4_root / "ui_mp"
+    entries = t4_ui_menulist_entries(t4_root)
+    if not entries:
+        raise SystemExit(f"T4 --pack-ui-ff: no .menu/.txt files found under {ui_dir}")
+
+    rels = [rel for _, rel in entries]
+    if dry_run:
+        for src, rel in entries:
+            print(f"DRY-RUN UI-FF  menulist,{rel}  ({src.stat().st_size} B, sha {sha12(src)})")
+        print(f"T4 dry-run: would compile {len(rels)} menulist(s) -> {out_ff} (0 bytes written)")
+        return out_ff
+
+    linker = HERE.parent / "tools" / "oat" / "Linker.exe"
+    unlinker = HERE.parent / "tools" / "oat" / "Unlinker.exe"
+    if not linker.is_file():
+        raise SystemExit(f"T4 --pack-ui-ff: OAT Linker.exe not found at {linker}")
+
+    cflags = 0x08000000 if os.name == "nt" else 0
+    work = Path(tempfile.mkdtemp(prefix="botwarfare-t4-uiff-"))
+    try:
+        stage_raw = work / "raw"
+        zone_src = work / "zone_source"
+        zone_src.mkdir(parents=True, exist_ok=True)
+        shutil.copytree(t4_root, stage_raw, dirs_exist_ok=True)
+
+        # Ensure ui/menudef.h fallback exists if t4_root does not include one
+        menudef = stage_raw / "ui" / "menudef.h"
+        if not menudef.is_file():
+            sys.path.insert(0, str(HERE.parent / "tools"))
+            import t4_menu_lint
+            menudef.parent.mkdir(parents=True, exist_ok=True)
+            menudef.write_text(t4_menu_lint.BUILTIN_MENUDEF_H, encoding="ascii", newline="\n")
+
+        zone_lines = [">game,T4"] + [f"menulist,{rel}" for rel in rels]
+        (zone_src / "mod.zone").write_text("\n".join(zone_lines) + "\n", encoding="ascii", newline="\n")
+
+        proc = subprocess.run(
+            [str(linker), "--no-color", "-b", str(work), "mod"],
+            capture_output=True,
+            text=True,
+            creationflags=cflags,
+            timeout=60,
+        )
+        if proc.returncode != 0:
+            raise SystemExit(
+                f"T4 --pack-ui-ff: OAT Linker.exe failed (rc={proc.returncode}):\n"
+                + (proc.stdout or "")
+                + (proc.stderr or "")
+            )
+
+        built = work / "zone_out" / "mod" / "mod.ff"
+        if not built.is_file():
+            raise SystemExit(f"T4 --pack-ui-ff: expected output missing at {built}")
+        hdr = built.read_bytes()[:8]
+        if hdr != b"IWffu100":
+            raise SystemExit(f"T4 --pack-ui-ff: unexpected fastfile header {hdr!r}")
+
+        if unlinker.is_file():
+            ul = subprocess.run(
+                [str(unlinker), "--no-color", "--list", str(built)],
+                capture_output=True,
+                text=True,
+                creationflags=cflags,
+                timeout=30,
+            )
+            if ul.returncode != 0:
+                raise SystemExit(f"T4 --pack-ui-ff: Unlinker --list failed (rc={ul.returncode})")
+            listed = ul.stdout or ""
+            missing = [rel for rel in rels if f"menulist, {rel}" not in listed]
+            if missing:
+                raise SystemExit(f"T4 --pack-ui-ff: compiled mod.ff missing menulist(s): {missing}")
+
+        out_ff.parent.mkdir(parents=True, exist_ok=True)
+        fd, tmpname = tempfile.mkstemp(prefix=out_ff.name + ".", suffix=".part", dir=out_ff.parent)
+        os.close(fd)
+        tmp = Path(tmpname)
+        try:
+            shutil.copy2(built, tmp)
+            os.replace(tmp, out_ff)
+        except BaseException:
+            tmp.unlink(missing_ok=True)
+            raise
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+    sz = out_ff.stat().st_size
+    print(f"T4 UI fastfile: {out_ff}  ({len(rels)} menus, {sz} B, sha {sha12(out_ff)})")
+    return out_ff
+
+
+def stage_t4_mod_description(
+    mod_dir: Path,
+    *,
+    dry_run: bool = False,
+) -> Path:
+    """Stage pure-ASCII `description.txt` (`BWR`, no trailing newline) read by FS_GetModList (0x569830)."""
+    out_desc = mod_dir / "description.txt"
+    payload = T4_MOD_DESCRIPTION.encode("ascii")
+    if dry_run:
+        print(f"DRY-RUN MOD-DESC  mods/{mod_dir.name}/description.txt  ({len(payload)} B, {T4_MOD_DESCRIPTION!r}) -> {out_desc}")
+        return out_desc
+    out_desc.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmpname = tempfile.mkstemp(prefix=out_desc.name + ".", suffix=".part", dir=out_desc.parent)
+    os.close(fd)
+    tmp = Path(tmpname)
+    try:
+        tmp.write_bytes(payload)
+        os.replace(tmp, out_desc)
+    except BaseException:
+        tmp.unlink(missing_ok=True)
+        raise
+    print(f"T4 mod description: {out_desc}  ({len(payload)} B, {T4_MOD_DESCRIPTION!r})")
+    return out_desc
+
+
+def stage_t4_bundle(
+    t4_root: Path,
+    storage_root: Path,
+    *,
+    dry_run: bool = False,
+) -> tuple[list[tuple[Path, Path]], Path | None]:
+    """Stage `storage/t4/mods/mp_bwr/` scripts/mod.ff/description.txt and `storage/t4/raw/` data files."""
+    plan = stage_t4(t4_root, storage_root, dry_run=dry_run)
+    ui_dir = t4_root / "ui_mp"
+    out_ff: Path | None = None
+    if ui_dir.is_dir() and list(ui_dir.rglob("*.menu")):
+        mod_dir = storage_root / "mods" / T4_MOD_NAME
+        out_ff = pack_t4_ui_ff(
+            t4_root,
+            mod_dir / "mod.ff",
+            dry_run=dry_run,
+        )
+        stage_t4_mod_description(mod_dir, dry_run=dry_run)
+    return plan, out_ff
+
+
+def install_t4_safe(
+    t4_root: Path,
+    storage_root: Path,
+    *,
+    dry_run: bool = False,
+    check_running: bool = True,
+) -> Path | None:
+    """Install Bot Warfare T4 with MW3 safety parity: image-name running-game guard,
+    hash-verified backup + JSON rollback manifest, and stale scripts/mp/*.gsc cleanup.
+    NEVER reads process command lines and NEVER touches storage/demonware.
+    """
+    import datetime
+    import json
+    sys.path.insert(0, str(T4_ROOT))
+    import launch_t4_lan
+
+    if check_running and not dry_run:
+        running = launch_t4_lan.running_game_images()
+        if running:
+            raise SystemExit(f"REFUSING T4 install while game/launcher is running: {running}")
+
+    if dry_run:
+        stage_t4_bundle(t4_root, storage_root, dry_run=True)
+        return None
+
+    plan = t4_stage_plan(t4_root)
+    planned_rel = {rel.as_posix() for _, rel in plan}
+    raw_dest = storage_root / "raw"
+    mod_dir = storage_root / "mods" / T4_MOD_NAME
+    ff_dest = mod_dir / "mod.ff"
+    desc_dest = mod_dir / "description.txt"
+
+    # Collect existing files that will be overwritten, legacy mod files to retire,
+    # legacy global raw/ Bot Warfare scripts to retire (never touching SP/Zombies or non-BW scripts!),
+    # and stale mod-scoped scripts inside mods/mp_bwr/.
+    to_backup: list[tuple[Path, str, str]] = []
+    if ff_dest.is_file():
+        to_backup.append((ff_dest, f"mods/{T4_MOD_NAME}/mod.ff", "overwrite"))
+    if desc_dest.is_file():
+        to_backup.append((desc_dest, f"mods/{T4_MOD_NAME}/description.txt", "overwrite"))
+    legacy_mod_files: list[tuple[Path, Path]] = []
+    for legacy_name in T4_LEGACY_MOD_NAMES:
+        legacy_dir = storage_root / "mods" / legacy_name
+        if legacy_dir.is_dir():
+            for lf_path in sorted(p for p in legacy_dir.rglob("*") if p.is_file()):
+                rel_legacy = lf_path.relative_to(storage_root).as_posix()
+                legacy_mod_files.append((lf_path, legacy_dir))
+                to_backup.append((lf_path, rel_legacy, "removed_legacy_mod"))
+    for _, rel in plan:
+        cur = storage_root / rel
+        if cur.is_file():
+            to_backup.append((cur, rel.as_posix(), "overwrite"))
+
+    # Retire legacy global raw/ Bot Warfare MP scripts so vanilla/online launches (mod="") never crash.
+    # Strictly scoped to BW MP entrypoints + raw/maps/mp/bots/*.gsc; NEVER touches raw/scripts/sp/ or other mods.
+    legacy_raw_scripts: list[Path] = []
+    shipped_mp_names = {
+        p.name for p in (t4_root / "src" / "scripts" / "mp").glob("*.gsc")
+    } if (t4_root / "src" / "scripts" / "mp").is_dir() else set()
+    raw_scripts_mp = raw_dest / "scripts" / "mp"
+    if raw_scripts_mp.is_dir():
+        for existing in sorted(raw_scripts_mp.glob("*.gsc")):
+            if (
+                existing.name in shipped_mp_names
+                or existing.name == "botwarfare.gsc"
+                or existing.name.startswith("bw_t4_")
+            ):
+                rel_p = existing.relative_to(storage_root).as_posix()
+                legacy_raw_scripts.append(existing)
+                to_backup.append((existing, rel_p, "removed_legacy_raw_script"))
+    raw_bots_dir = raw_dest / "maps" / "mp" / "bots"
+    if raw_bots_dir.is_dir():
+        for existing in sorted(raw_bots_dir.glob("*.gsc")):
+            rel_p = existing.relative_to(storage_root).as_posix()
+            legacy_raw_scripts.append(existing)
+            to_backup.append((existing, rel_p, "removed_legacy_raw_script"))
+
+    stale_scripts: list[Path] = []
+    for sub in (mod_dir / "scripts" / "mp", mod_dir / "maps" / "mp" / "bots"):
+        if sub.is_dir():
+            for existing in sorted(sub.glob("*.gsc")):
+                rel_p = existing.relative_to(storage_root).as_posix()
+                if rel_p not in planned_rel:
+                    stale_scripts.append(existing)
+                    to_backup.append((existing, rel_p, "removed_stale"))
+
+    manifest_path: Path | None = None
+    if to_backup:
+        stamp = datetime.datetime.now().strftime("%Y%m%d-%H%M%S")
+        bdir = storage_root / f"bw_t4_backup_{stamp}"
+        bdir.mkdir(parents=True, exist_ok=True)
+        entries = []
+        for src_p, rel_key, action in to_backup:
+            b_out = bdir / rel_key
+            b_out.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(src_p, b_out)
+            src_sha = launch_t4_lan.sha256_file(src_p)
+            bak_sha = launch_t4_lan.sha256_file(b_out)
+            if src_sha != bak_sha:
+                raise SystemExit(f"REFUSING T4 install: backup hash mismatch on {rel_key}")
+            entries.append({"rel": rel_key, "action": action, "sha256": src_sha, "bytes": src_p.stat().st_size})
+        manifest_path = bdir / "rollback_manifest.json"
+        manifest_path.write_text(
+            json.dumps({"timestamp": stamp, "storage_root": str(storage_root), "files": entries}, indent=2) + "\n",
+            encoding="utf-8",
+            newline="\n",
+        )
+        print(f"T4 backup: {len(entries)} file(s) saved -> {manifest_path}")
+
+    for leg_raw in legacy_raw_scripts:
+        leg_raw.unlink(missing_ok=True)
+        print(f"T4 retired legacy global raw script: {leg_raw}")
+    if raw_bots_dir.is_dir():
+        try:
+            raw_bots_dir.rmdir()
+            print(f"T4 removed empty legacy dir: {raw_bots_dir}")
+        except OSError:
+            pass
+
+    for stale in stale_scripts:
+        stale.unlink(missing_ok=True)
+        print(f"T4 cleaned stale mod script: {stale.name}")
+
+    removed_legacy_dirs: set[Path] = set()
+    for legacy_file, legacy_dir in legacy_mod_files:
+        legacy_file.unlink(missing_ok=True)
+        removed_legacy_dirs.add(legacy_dir)
+        print(f"T4 retired legacy mod file: {legacy_file}")
+    for legacy_dir in sorted(removed_legacy_dirs):
+        try:
+            legacy_dir.rmdir()
+            print(f"T4 removed empty legacy mod dir: {legacy_dir}")
+        except OSError:
+            pass
+
+    stage_t4_bundle(t4_root, storage_root, dry_run=False)
+    return manifest_path
+
+
+def preflight_t4_playtest(
+    storage_root: Path,
+    *,
+    plugins_dir: Path | None = None,
+    nav_dir: Path | None = None,
+    src_root: Path | None = None,
+    strict: bool = True,
+) -> bool:
+    """Run read-only Phase 7 T4 playtest bundle preflight (mod.ff + raw + botchat + DLL hashes + 23-map nav)."""
+    sys.path.insert(0, str(T4_ROOT))
+    import launch_t4_lan
+
+    ref_dlls = (HERE.parent / "tools" / "plugin" / "games" / "t4").resolve()
+    if plugins_dir is not None:
+        plug_dir = plugins_dir.resolve()
+    elif (
+        storage_root.name.lower() == "t4"
+        and storage_root.parent.name.lower() == "storage"
+        and (storage_root.parents[1] / "plugins").is_dir()
+    ):
+        # Target is a live or sandbox <Plutonium>/storage/t4 tree: compare its sibling plugins/ against pinned ref DLLs.
+        plug_dir = (storage_root.parents[1] / "plugins").resolve()
+    else:
+        # Target is an offline repo staging dir (e.g. botwarfare/dist/t4): inspect repo build DLLs without self-comparing.
+        plug_dir = ref_dlls
+
+    nav_root = nav_dir or launch_t4_lan.DEFAULT_NAV_DATA_DIR
+    compare_ref = ref_dlls if (ref_dlls.is_dir() and plug_dir != ref_dlls) else None
+    ok, lines = launch_t4_lan.run_preflight(
+        storage_root,
+        plug_dir,
+        nav_root,
+        plugin_ref_dir=compare_ref,
+        src_root=src_root,
+    )
+    if compare_ref is None and plug_dir == ref_dlls:
+        lines.append("NOTE: offline repo-bundle preflight only (live Plutonium plugins/ checked via launch_t4_lan.py --preflight after dispatch install).")
+    for ln in lines:
+        print(ln)
+    if strict and not ok:
+        raise SystemExit("T4 playtest preflight failed")
+    return ok
+
+
+def selftest_t4() -> None:
+    """Exercise T4 builtin check, menu lint, check_t4, dry-run, and raw staging in temporary trees."""
+    builtin_script = HERE / "tools" / "t4_builtin_check.py"
+    rb = subprocess.run([sys.executable, str(builtin_script), "--selftest"])
+    if rb.returncode:
+        raise SystemExit("T4 selftest: botwarfare/tools/t4_builtin_check.py --selftest failed")
+
+    lint_script = HERE.parent / "tools" / "t4_menu_lint.py"
+    r = subprocess.run([sys.executable, str(lint_script), "--selftest"])
+    if r.returncode:
+        raise SystemExit("T4 selftest: tools/t4_menu_lint.py --selftest failed")
+
+    work = Path(tempfile.mkdtemp(prefix="botwarfare-t4-selftest-"))
+    try:
+        t4_root = work / "t4_src"
+        gsc = t4_root / "src" / "scripts" / "mp" / "bw_t4_smoke.gsc"
+        gsc.parent.mkdir(parents=True, exist_ok=True)
+        gsc.write_text("init()\n{\n    level.bw_t4_smoke = 1;\n}\n", encoding="utf-8", newline="\n")
+
+        menu = t4_root / "ui_mp" / "scriptmenus" / "bw_smoke.menu"
+        menu.parent.mkdir(parents=True, exist_ok=True)
+        menu.write_text(
+            '#include "ui/menudef.h"\n'
+            "{\n"
+            "    menuDef\n"
+            "    {\n"
+            '        name "bw_smoke"\n'
+            "        rect 0 0 640 480\n"
+            "        itemDef\n"
+            "        {\n"
+            '            name "btn"\n'
+            "            type ITEM_TYPE_BUTTON\n"
+            "            rect 20 20 120 20\n"
+            "            visible 1\n"
+            '            action { play "mouse_click"; scriptMenuResponse "bw_ping"; }\n'
+            "        }\n"
+            "    }\n"
+            "}\n",
+            encoding="ascii",
+            newline="\n",
+        )
+
+        botchat = t4_root / "botchat.t4.txt"
+        botchat.write_text("[general]\nHold the line!\n", encoding="ascii", newline="\n")
+
+        botcal = t4_root / "raw" / "botcal.dat"
+        botcal.parent.mkdir(parents=True, exist_ok=True)
+        botcal.write_text(
+            "/*\nBOTCAL-DATA 1\nstamp waw-stock v1 [relative/flat] (t4)\ncontract 2\n"
+            "row mp40 1.000 1.000 1.000 1.000 1.000 1.000 1.000 1.000 1.000\n"
+            "BOTCAL-DATA END\n*/\n",
+            encoding="ascii",
+            newline="\n",
+        )
+
+        lobby_menu = t4_root / "ui_mp" / "bw_lobby_settings.menu"
+        lobby_menu.write_text(
+            '#include "ui/menudef.h"\n'
+            "{\n"
+            "    menuDef\n"
+            "    {\n"
+            '        name "bw_lobby_settings"\n'
+            "        rect 0 0 640 480\n"
+            "        itemDef\n"
+            "        {\n"
+            '            name "fill"\n'
+            "            type ITEM_TYPE_MULTI\n"
+            "            rect 76 112 488 23 HORIZONTAL_ALIGN_LEFT VERTICAL_ALIGN_TOP\n"
+            '            dvar "bots_manage_fill"\n'
+            '            dvarFloatList { "Off" 0 "18" 18 "64" 64 }\n'
+            "            visible 1\n"
+            '            action { play "mouse_click"; }\n'
+            "        }\n"
+            "    }\n"
+            "}\n",
+            encoding="ascii",
+            newline="\n",
+        )
+        mod_txt = t4_root / "ui_mp" / "mod.txt"
+        mod_txt.write_text('{\n    loadMenu { "ui_mp/bw_lobby_settings.menu" }\n}\n', encoding="ascii", newline="\n")
+
+        n_gsc, n_menu = check_t4(t4_root)
+        if (n_gsc, n_menu) != (1, 3):
+            raise SystemExit(f"T4 selftest: expected (1, 3) checked files, got {(n_gsc, n_menu)}")
+
+        dest = work / "storage_t4"
+        stage_t4_bundle(t4_root, dest, dry_run=True)
+        if dest.exists():
+            raise SystemExit("T4 selftest: --dry-run created destination directory")
+
+        stage_t4_bundle(t4_root, dest, dry_run=False)
+        staged_gsc = dest / "mods" / T4_MOD_NAME / "scripts" / "mp" / "bw_t4_smoke.gsc"
+        unwanted_raw_gsc = dest / "raw" / "scripts" / "mp" / "bw_t4_smoke.gsc"
+        staged_chat = dest / "raw" / "botchat.t4.txt"
+        staged_cal = dest / "raw" / "botcal.dat"
+        staged_ff = dest / "mods" / T4_MOD_NAME / "mod.ff"
+        staged_desc = dest / "mods" / T4_MOD_NAME / "description.txt"
+        if not staged_gsc.is_file() or staged_gsc.read_bytes() != gsc.read_bytes():
+            raise SystemExit("T4 selftest: staged mod-scoped GSC missing or byte mismatch")
+        if unwanted_raw_gsc.exists():
+            raise SystemExit("T4 selftest: MP GSC must NOT be staged into global storage/t4/raw/")
+        if not staged_chat.is_file() or staged_chat.read_bytes() != botchat.read_bytes():
+            raise SystemExit("T4 selftest: staged botchat.t4.txt missing or byte mismatch")
+        if not staged_cal.is_file() or staged_cal.read_bytes() != botcal.read_bytes():
+            raise SystemExit("T4 selftest: staged botcal.dat missing or byte mismatch")
+        if not staged_ff.is_file() or staged_ff.read_bytes()[:8] != b"IWffu100":
+            raise SystemExit("T4 selftest: unified staging did not emit a valid IWffu100 mod.ff")
+        if not staged_desc.is_file() or staged_desc.read_bytes() != T4_MOD_DESCRIPTION.encode("ascii"):
+            raise SystemExit("T4 selftest: unified staging did not emit exact ASCII BWR description.txt")
+
+        # Test install_t4_safe: hash-verified backup manifest + stale mod scripts + legacy global raw/ BW cleanup
+        # + legacy mp_botwarfare retirement + strict preservation of owner SP/Zombies & non-BW MP scripts!
+        stale_gsc = dest / "mods" / T4_MOD_NAME / "scripts" / "mp" / "old_stale_test.gsc"
+        stale_gsc.write_text("init(){}\n", encoding="ascii", newline="\n")
+        legacy_raw_entry = dest / "raw" / "scripts" / "mp" / "botwarfare.gsc"
+        legacy_raw_entry.parent.mkdir(parents=True, exist_ok=True)
+        legacy_raw_entry.write_text("init(){}\n", encoding="ascii", newline="\n")
+        legacy_raw_bot = dest / "raw" / "maps" / "mp" / "bots" / "_bot.gsc"
+        legacy_raw_bot.parent.mkdir(parents=True, exist_ok=True)
+        legacy_raw_bot.write_text("init(){}\n", encoding="ascii", newline="\n")
+        owner_sp = dest / "raw" / "scripts" / "sp" / "owner_zombies_mod.gsc"
+        owner_sp.parent.mkdir(parents=True, exist_ok=True)
+        owner_sp.write_text("main(){ /* zombies */ }\n", encoding="ascii", newline="\n")
+        owner_mp = dest / "raw" / "scripts" / "mp" / "owner_custom_hud.gsc"
+        owner_mp.write_text("init(){ /* custom */ }\n", encoding="ascii", newline="\n")
+        legacy_dir = dest / "mods" / "mp_botwarfare"
+        legacy_dir.mkdir(parents=True, exist_ok=True)
+        legacy_ff = legacy_dir / "mod.ff"
+        legacy_ff.write_bytes(b"IWffu100LEGACY")
+        man_path = install_t4_safe(t4_root, dest, dry_run=False, check_running=False)
+        if man_path is None or not man_path.is_file():
+            raise SystemExit("T4 selftest: install_t4_safe did not write rollback_manifest.json")
+        if stale_gsc.exists():
+            raise SystemExit("T4 selftest: install_t4_safe did not remove stale mod scripts/mp/*.gsc")
+        if legacy_raw_entry.exists() or legacy_raw_bot.exists():
+            raise SystemExit("T4 selftest: install_t4_safe did not retire legacy global raw/ BW scripts")
+        if not owner_sp.is_file() or not owner_mp.is_file():
+            raise SystemExit("T4 selftest: install_t4_safe touched non-BW owner SP/MP scripts!")
+        if legacy_ff.exists() or legacy_dir.exists():
+            raise SystemExit("T4 selftest: install_t4_safe did not retire legacy mods/mp_botwarfare")
+        man_txt = man_path.read_text(encoding="utf-8")
+        if "old_stale_test.gsc" not in man_txt:
+            raise SystemExit("T4 selftest: rollback_manifest.json missing removed stale script record")
+        if "raw/scripts/mp/botwarfare.gsc" not in man_txt or "removed_legacy_raw_script" not in man_txt:
+            raise SystemExit("T4 selftest: rollback_manifest.json missing removed_legacy_raw_script record")
+        if "raw/maps/mp/bots/_bot.gsc" not in man_txt:
+            raise SystemExit("T4 selftest: rollback_manifest.json missing raw/maps/mp/bots/_bot.gsc record")
+        if "mods/mp_botwarfare/mod.ff" not in man_txt or "removed_legacy_mod" not in man_txt:
+            raise SystemExit("T4 selftest: rollback_manifest.json missing removed_legacy_mod record")
+
+        # Test standalone --pack-ui-ff dry-run and real OAT mod.ff compile
+        ff_out = work / "standalone" / "mods" / T4_MOD_NAME / "mod.ff"
+        pack_t4_ui_ff(t4_root, ff_out, dry_run=True)
+        if ff_out.exists():
+            raise SystemExit("T4 selftest: --pack-ui-ff --dry-run created mod.ff")
+        pack_t4_ui_ff(t4_root, ff_out, dry_run=False)
+        if not ff_out.is_file() or ff_out.read_bytes()[:8] != b"IWffu100":
+            raise SystemExit("T4 selftest: --pack-ui-ff did not emit a valid IWffu100 mod.ff")
+
+        # Known-bad menu must fail check_t4
+        menu.write_text(
+            menu.read_text(encoding="ascii").replace('"bw_ping"', '"back"'),
+            encoding="ascii",
+            newline="\n",
+        )
+        try:
+            check_t4(t4_root)
+        except SystemExit:
+            pass
+        else:
+            raise SystemExit("T4 selftest: check_t4 accepted colliding scriptMenuResponse 'back'")
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    launch_helper = T4_ROOT / "launch_t4_lan.py"
+    if launch_helper.is_file():
+        lr = subprocess.run([sys.executable, str(launch_helper), "--selftest"])
+        if lr.returncode:
+            raise SystemExit("T4 selftest: launch_t4_lan.py --selftest failed")
+    print("T4 build/staging selftest: OK")
+
+
+def run_t4(args: argparse.Namespace) -> None:
+    """Handle `--game t4` check, dry-run, staging, and selftest without touching IW5."""
+    iw5_only = [
+        flag for flag, active in (
+            ("--shorten", args.shorten),
+            ("--install-menu-probes", args.install_menu_probes),
+            ("--remove-menu-probes", args.remove_menu_probes),
+            ("--install-menu", args.install_menu),
+            ("--remove-menu", args.remove_menu),
+            ("--names", args.names),
+            ("--weapons", args.weapons is not None),
+            ("--tables", args.tables is not None),
+            ("--nativecut", args.nativecut is not None),
+            ("--ships", args.ships is not None),
+        ) if active
+    ]
+    if iw5_only:
+        raise SystemExit(f"--game t4 does not use IW5-only option(s): {', '.join(iw5_only)}")
+
+    if args.selftest:
+        selftest_t4()
+        return
+
+    t4_root = args.t4_root or T4_ROOT
+    storage_root = args.dest or (storage_dir_t4() if args.install else T4_DIST_ROOT)
+
+    if args.check or args.install or args.pack_ui_ff:
+        check_t4(t4_root)
+
+    if args.check and not args.install and not args.dry_run and not args.preflight and not args.pack_ui_ff and args.dest is None:
+        return
+
+    if args.install and not args.dry_run:
+        dirty = src_dirty(t4_root)
+        if dirty is None and not args.force_dirty:
+            raise SystemExit("REFUSING T4 install: git could not describe T4 source tree; pass --force-dirty to override")
+        if dirty and not args.force_dirty:
+            raise SystemExit(
+                f"REFUSING T4 install: {len(dirty)} uncommitted path(s) under {t4_root}:\n"
+                + "\n".join("  " + ln for ln in dirty[:20])
+                + "\nCommit them first or pass --force-dirty."
+            )
+
+    if args.preflight and args.dry_run:
+        stage_t4_bundle(t4_root, storage_root, dry_run=True)
+        preflight_t4_playtest(storage_root, src_root=t4_root, strict=False)
+        return
+
+    if args.preflight and not args.install:
+        if (
+            not (storage_root / "mods" / T4_MOD_NAME / "mod.ff").is_file()
+            or not (storage_root / "mods" / T4_MOD_NAME / "description.txt").is_file()
+            or not (storage_root / "mods" / T4_MOD_NAME / "scripts" / "mp" / "botwarfare.gsc").is_file()
+            or not (storage_root / "mods" / T4_MOD_NAME / "maps" / "mp" / "bots" / "_bot.gsc").is_file()
+            or not (storage_root / "raw" / "botcal.dat").is_file()
+        ):
+            stage_t4_bundle(t4_root, storage_root, dry_run=False)
+        preflight_t4_playtest(storage_root, src_root=t4_root, strict=True)
+        return
+
+    if args.install:
+        install_t4_safe(t4_root, storage_root, dry_run=args.dry_run)
+        if not args.dry_run:
+            preflight_t4_playtest(storage_root, src_root=t4_root, strict=True)
+    else:
+        stage_t4_bundle(t4_root, storage_root, dry_run=args.dry_run)
+    if args.dry_run:
+        ref_dlls = HERE.parent / "tools" / "plugin" / "games" / "t4"
+        sys.path.insert(0, str(T4_ROOT))
+        import launch_t4_lan
+        hashes, pl_probs = launch_t4_lan.verify_plugins_preflight(ref_dlls)
+        nav_info = launch_t4_lan.verify_nav_23maps(launch_t4_lan.DEFAULT_NAV_DATA_DIR)
+        dll_str = ", ".join(f"{k}={v[:12]}" for k, v in sorted(hashes.items())) if hashes else "none"
+        print(f"T4 preflight (read-only): plugins({dll_str}, probs={len(pl_probs)}) | nav({nav_info['present_count']}/{nav_info['total']} maps, {len(nav_info['tank_bvt1_present'])}/4 .bvt1)")
+    if args.install and not args.dry_run:
+        print("T4 note: launch with `-lan +set fs_game mods/mp_bwr +set modStats 0` (or Start WAW Bot Warfare (LAN).bat) to load menus + scripts without resetting profile stats.")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
+    ap.add_argument("--game", choices=("iw5", "t4"), default="iw5",
+                    help="target game (default: iw5; t4 checks/stages raw scripts & .menu files)")
+    ap.add_argument("--dry-run", action="store_true",
+                    help="for --game t4: print staging plan without writing files")
+    ap.add_argument("--t4-root", type=Path, default=None,
+                    help="for --game t4: override source root (default: botwarfare/games/t4)")
+    ap.add_argument("--pack-ui-ff", action="store_true",
+                    help="for --game t4: compile ui_mp/*.menu into menu-only dist/t4/mods/mp_bwr/mod.ff via OAT Linker")
+    ap.add_argument("--preflight", action="store_true",
+                    help="for --game t4: verify staged mod.ff + raw GSCs + botchat.t4.txt + botcal.dat + T4 DLL hashes + 23-map nav")
     mode = ap.add_mutually_exclusive_group()
     mode.add_argument("--install", action="store_true", help="copy the IWD into Plutonium storage")
     mode.add_argument("--install-menu-probes", action="store_true",
@@ -1027,6 +1755,12 @@ def main() -> None:
                          "default for --shorten (SHIPPED_NATIVECUT); none: the bodies are packed, the default without "
                          "it and the lab twin's parity build. cut needs --shorten")
     args = ap.parse_args()
+
+    if args.game == "t4":
+        run_t4(args)
+        return
+    if args.dry_run or args.t4_root is not None or args.pack_ui_ff or args.preflight:
+        raise SystemExit("--dry-run, --t4-root, --pack-ui-ff, and --preflight are only valid with --game t4")
 
     global WEAPONS, TABLES, NATIVECUT
     WEAPONS = shipped_weapons(args.shorten, args.weapons)

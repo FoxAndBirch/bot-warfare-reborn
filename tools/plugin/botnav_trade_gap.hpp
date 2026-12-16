@@ -37,6 +37,8 @@
 //   clear(bot)              death, spawn and disconnect. clear_all() at a round or map change.
 #include <algorithm>
 #include <array>
+#include "hal/game_traits.hpp"
+
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -44,7 +46,7 @@
 
 namespace botgap {
 
-constexpr int kMaxBots = 18;
+constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::size_t kMaxPts = 96;
 
 // Spacing and pace thresholds
@@ -405,7 +407,7 @@ struct Plan {
     Out out{};
     detail::Bot b{};
     std::uint32_t last_id = 0u;
-    std::uint32_t touched = 0u;    // bit i: pairs[i] is set, the bot's pair with bot i. The others mean nothing
+    std::uint64_t touched = 0ull;  // bit i: pairs[i] is set, the bot's pair with bot i. The others mean nothing
     Counters c{};                  // the caller's counters after this step
     Work work{};
     std::array<detail::Pair, static_cast<std::size_t>(kMaxBots)> pairs{};
@@ -532,12 +534,66 @@ public:
         if (stuck) end_led(s, End::kStuck, in.now_ms);
 #endif
 
-        // The pair with the one directly ahead
+        // The pair with the one directly ahead.
+        // Spec 3 Pillar A (64p): when kMaxBots > 18 and > 4 nearby mates exist, cap compare() calls to the
+        // nearest 4 teammates within 450 u in the bot's forward hemisphere (dot >= -0.15) so trailing
+        // teammates at a 32v32 spawn never blind spacing to the teammate directly ahead.
+        int cand_ids[kMaxBots];
+        int n_cand = 0;
+        if constexpr (kMaxBots > 18) {
+            constexpr float kNearCapU = 450.0f;
+            float fwd_x = 0.0f, fwd_y = 0.0f;
+            bool has_fwd = false;
+            const Path& my_path = path_of(s, bot);
+            if (my_path.n >= 2u) {
+                const V3 p0 = my_path.at(b.along);
+                const float next_u = std::min(my_path.length(), b.along + 48.0f);
+                const V3 p1 = (next_u > b.along + 1.0f) ? my_path.at(next_u) : my_path.p[my_path.n - 1u];
+                const float dx = p1.x - p0.x, dy = p1.y - p0.y;
+                const float l = std::sqrt(dx * dx + dy * dy);
+                if (l > 1e-3f) {
+                    fwd_x = dx / l;
+                    fwd_y = dy / l;
+                    has_fwd = true;
+                }
+            }
+            struct NearMate { int id; float dist; };
+            NearMate near_list[kMaxBots];
+            int n_near = 0;
+            for (int i = 0; i < kMaxBots; ++i) {
+                if (i == bot || !mate(b, bot_of(s, i), in.now_ms)) continue;
+                const Bot& ob = bot_of(s, i);
+                const float d = flat(b.in.pos, ob.in.pos);
+                if (d > kNearCapU) continue;
+                if (has_fwd && d > 1e-3f) {
+                    const float dot_f = ((ob.in.pos.x - b.in.pos.x) * fwd_x +
+                                         (ob.in.pos.y - b.in.pos.y) * fwd_y) / d;
+                    if (dot_f < -0.15f) continue;
+                }
+                near_list[n_near++] = NearMate{i, d};
+            }
+            for (int a = 1; a < n_near; ++a) {
+                const NearMate key = near_list[a];
+                int k = a;
+                while (k > 0 && key.dist < near_list[k - 1].dist) {
+                    near_list[k] = near_list[k - 1];
+                    --k;
+                }
+                near_list[k] = key;
+            }
+            const int take = (n_near < 4) ? n_near : 4;
+            for (int a = 0; a < take; ++a) cand_ids[n_cand++] = near_list[a].id;
+        } else {
+            for (int i = 0; i < kMaxBots; ++i) {
+                if (i != bot && mate(b, bot_of(s, i), in.now_ms)) cand_ids[n_cand++] = i;
+            }
+        }
+
         Pair* pair = nullptr;
         int ahead = -1;
         float gap = 0.0f;
-        for (int i = 0; i < kMaxBots; ++i) {
-            if (i == bot || !mate(b, bot_of(s, i), in.now_ms)) continue;
+        for (int ci = 0; ci < n_cand; ++ci) {
+            const int i = cand_ids[ci];
             ++s.work[kWorkMates];
             Pair& p = touch(s, i);
             compare(s, i, p, in.now_ms);
@@ -646,7 +702,7 @@ public:
         }
 #ifndef GAP_MUTANT_PLANS_FORGET_PAIRS
         for (int i = 0; i < kMaxBots; ++i) {
-            if (((s.touched >> i) & 1u) != 0u) pair_of(s.bot, i) = s.pairs[idx(i)];
+            if (((s.touched >> i) & 1ull) != 0ull) pair_of(s.bot, i) = s.pairs[idx(i)];
         }
 #endif
         last_id_ = s.last_id;
@@ -747,15 +803,15 @@ private:
         return Way{path_of(s, i), b.on, b.along};
     }
     const Pair& look(const Plan& s, int i) const noexcept {
-        if (((s.touched >> i) & 1u) != 0u) return s.pairs[idx(i)];
+        if (((s.touched >> i) & 1ull) != 0ull) return s.pairs[idx(i)];
         return s.cleared ? detail::kNoPair : pairs_[pair_index(s.bot, i)];
     }
     // The bot's pair with bot i, to change. It's copied the first time.
     Pair& touch(Plan& s, int i) const noexcept {
         Pair& p = s.pairs[idx(i)];
-        if (((s.touched >> i) & 1u) == 0u) {
+        if (((s.touched >> i) & 1ull) == 0ull) {
             p = s.cleared ? detail::kNoPair : pairs_[pair_index(s.bot, i)];
-            s.touched |= 1u << i;
+            s.touched |= 1ull << i;
         }
         return p;
     }

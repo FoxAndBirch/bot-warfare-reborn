@@ -652,10 +652,16 @@ bool AreaFile::parse(const std::vector<std::uint8_t>& b, std::string* why) {
         if (a.stance > 3) return fail(why, at + "stance");
         // flags bits 0-1: the support class (0 unknown, 1 stop-safe, 2 conditional, 3 transit-only);
         // bit 2 (v4): NO-STAND, a set-down SETTLES area: routed through, never a Q5 answer;
-        // bits 2-7 are reserved for tags (places), refused until a format carries them
+        // bits 3-4 (T4 v4+): water-tier tags (Spec 4); remaining high bits reserved.
+#ifdef BOTNAV_GAME_T4
+        if (h.version >= 4 ? (a.flags & 0xE0) : (a.flags & 0xFC))
+            return fail(why, at + (h.version >= 4 ? "flags bits 5-7 are reserved for tags, not in this format"
+                                                   : "flags bits 2-7 are reserved for tags, not in this format"));
+#else
         if (h.version >= 4 ? (a.flags & 0xF8) : (a.flags & 0xFC))
             return fail(why, at + (h.version >= 4 ? "flags bits 3-7 are reserved for tags, not in this format"
                                                    : "flags bits 2-7 are reserved for tags, not in this format"));
+#endif
         if (v5) {
             if ((a.blocked_by | a.needs) & ~full) return fail(why, at + "a mask bit past the groups");
             if (seen_needs && a.needs == 0) return fail(why, at + "a needs-0 area after a needs area (needs-0 areas come first)");
@@ -922,16 +928,44 @@ struct PlanBudget {
     long long used_us = 0;
     int plans = 0, deferred = 0;
     long long total_deferred = 0, frames_deferring = 0;
+    std::uint64_t prev_deferred_mask = 0ull;
+    std::uint64_t cur_deferred_mask = 0ull;
+    int rr_cursor = 0;
     bool tick(std::int64_t now, Ended* ended) {
         if (now == frame) return false;
         const bool report = deferred > 0;
         if (report) { ++frames_deferring; if (ended) *ended = Ended{frame, used_us, plans, deferred}; }
+        prev_deferred_mask = cur_deferred_mask;
+        cur_deferred_mask = 0ull;
         frame = now; used_us = 0; plans = 0; deferred = 0;
         return report;
     }
     bool allow() const { return used_us < budget_us; }
     void spent(long long us) { used_us += us; ++plans; }
     void defer() { ++deferred; ++total_deferred; }
+    void defer_slot(int slot) {
+        defer();
+        if (slot >= 0 && slot < 64) {
+            cur_deferred_mask |= (1ull << static_cast<unsigned>(slot));
+            rr_cursor = slot;
+        }
+    }
+    // Deferred-first round-robin order over [0..n-1] (Spec 3 Pillar D.1: zero high-slot starvation).
+    int build_rr_order(int n, int* out) const {
+        if (n <= 0 || !out) return 0;
+        if (n > 64) n = 64;
+        const int start = ((rr_cursor % n) + n) % n;
+        int w = 0;
+        for (int k = 0; k < n; ++k) {
+            const int s = (start + k) % n;
+            if ((prev_deferred_mask & (1ull << static_cast<unsigned>(s))) != 0ull) out[w++] = s;
+        }
+        for (int k = 0; k < n; ++k) {
+            const int s = (start + k) % n;
+            if ((prev_deferred_mask & (1ull << static_cast<unsigned>(s))) == 0ull) out[w++] = s;
+        }
+        return w;
+    }
 };
 
 // Why Q3 moved on from a target (the print names the rule, so 16 u / 48 u are tuned per rule).
