@@ -747,6 +747,46 @@ inline bool pid_alive(uint32_t pid) {
     return w == WAIT_TIMEOUT;
 }
 
+inline bool get_process_creation_ft(HANDLE h, uint64_t* out_ft) {
+    if (!h || !out_ft) return false;
+    FILETIME created = {}, exited = {}, kern = {}, user = {};
+    if (!GetProcessTimes(h, &created, &exited, &kern, &user)) return false;
+    ULARGE_INTEGER pc;
+    pc.LowPart = created.dwLowDateTime;
+    pc.HighPart = created.dwHighDateTime;
+    *out_ft = pc.QuadPart;
+    return true;
+}
+
+inline uint64_t get_current_process_creation_ft() {
+    uint64_t ft = 0;
+    get_process_creation_ft(GetCurrentProcess(), &ft);
+    return ft;
+}
+
+inline uint64_t get_pid_creation_ft(uint32_t pid) {
+    if (pid == 0) return 0;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!h) return 0;
+    uint64_t ft = 0;
+    get_process_creation_ft(h, &ft);
+    CloseHandle(h);
+    return ft;
+}
+
+inline std::string get_process_image_basename_lower(HANDLE h) {
+    if (!h) return {};
+    wchar_t buf[MAX_PATH * 4] = {};
+    DWORD sz = static_cast<DWORD>(sizeof(buf) / sizeof(buf[0]));
+    if (!QueryFullProcessImageNameW(h, 0, buf, &sz) || sz == 0) return {};
+    std::string ascii;
+    ascii.reserve(sz);
+    for (DWORD i = 0; i < sz; ++i) {
+        ascii.push_back(buf[i] < 0x80 ? static_cast<char>(buf[i]) : '?');
+    }
+    return exe_basename_lower(ascii);
+}
+
 inline bool wait_pid_exit(uint32_t pid, uint32_t wait_ms) {
     if (pid == 0) return true;
     HANDLE h = OpenProcess(SYNCHRONIZE, FALSE, pid);

@@ -318,6 +318,7 @@ config_schema( phase, context )
         config_entry( "bots_social_hunt_streak", 5, "int", "boot", "_menu", "none", context );
         config_entry( "bots_route_spread", 50, "int", "boot", "_menu", "none", context );
         config_entry( "bots_battlefront_v1", 3, "int", "boot", "_bot_episode", "none", context );
+        config_entry( "bots_obj_tactics", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_remote_cold_speed", 60, "int", "boot", "_bot_internal", "none", context );
         config_entry( "bots_remote_cold_shot_ms", 500, "int", "boot", "_bot_internal", "none", context );
         config_entry( "bots_remote_cold_notice_ms", 1000, "int", "boot", "_bot_internal", "none", context );

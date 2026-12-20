@@ -281,11 +281,6 @@ inline bool does_smoke_block_watched_lane(
 #endif
     if (!world_clear) return false;
 
-    // Geometry-clear first: never report smoke blocking a lane already blocked by a wall.
-#ifndef SMOKE_MUTANT_BLOCKS_THROUGH_WALL
-    if (!world_clear(bot_eye, post_pt, user)) return false;
-#endif
-
     const float dx = post_pt.x - bot_eye.x;
     const float dy = post_pt.y - bot_eye.y;
     const float dz = post_pt.z - bot_eye.z;
@@ -342,6 +337,12 @@ inline bool does_smoke_block_watched_lane(
     // Ensure the smoke actually intersects strictly before post_pt (t_lo < 1.0).
 #ifndef SMOKE_MUTANT_BLOCKS_BEHIND_POST
     if (t_lo >= 1.0f) return false;
+#endif
+
+    // Geometry-clear AFTER cheap circle/Z intersection (h-1220-132902-49cb): eliminates cross-map wall rays
+    // while still refusing to report smoke blocking a lane already blocked by a wall!
+#ifndef SMOKE_MUTANT_BLOCKS_THROUGH_WALL
+    if (!world_clear(bot_eye, post_pt, user)) return false;
 #endif
 
     // Check SOLID_WORLD reachability from smoke origin (+40u) to the lane intersection midpoint.

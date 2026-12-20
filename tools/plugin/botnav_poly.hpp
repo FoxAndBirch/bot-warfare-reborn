@@ -1624,10 +1624,11 @@ public:
         return out;
     }
 
-    // Multi-story-safe downward-only fallback floor snap (fixes +34 u Care Package crate-top paralysis across all 59 maps):
+    // Multi-story-safe downward-only fallback floor snap (fixes +34 u Care Package crate-top paralysis across all 59 maps,
+    // plus >18 u floating/crate-top objective triggers up to radius <= 48 u):
     // runs normal strict project(pos, radius) first; ONLY when !out.ok, searches strictly BELOW pos.z
-    // (0 < pos.z - c.z <= max_drop, radius <= 32 u), picking nearest in XY, tie-breaking smallest drop (highest floor
-    // directly beneath the crate — never snapping upward to an upper story or deeper than max_drop).
+    // (0 < pos.z - c.z <= max_drop, radius <= 48 u), picking nearest in XY, tie-breaking smallest drop (highest floor
+    // directly beneath the trigger/crate — never snapping upward to an upper story or deeper than max_drop).
     Projection project_down_fallback(const V3& pos, double radius = 32.0, double max_drop = 56.0) const {
         Projection out = project(pos, radius);
 #ifdef POLY_MUTANT_NO_DOWN_FALLBACK
@@ -1636,7 +1637,7 @@ public:
 #else
         if (out.ok || !(max_drop > 0.0) || addr_.empty() || !(f.h.cell > 0.0f)) return out;
         if (radius < 0.0) radius = 0.0;
-        if (radius > 32.0) radius = 32.0;
+        if (radius > 48.0) radius = 48.0;
 #ifdef POLY_MUTANT_FALLBACK_SNAPS_TOO_DEEP
         max_drop = 200.0;
 #endif

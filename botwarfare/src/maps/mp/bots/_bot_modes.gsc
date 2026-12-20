@@ -828,6 +828,34 @@ modes_obj_pos( obj )
     return undefined;
 }
 
+// Cached ground-snap for floating/sunken capture origins (koth HQ, grnd Dropzone).
+// At most 1-2 traces per spawn location; 0 per-tick cost on subsequent frames.
+modes_ground_pos( pos )
+{
+    if ( !isdefined( pos ) ) return undefined;
+    if ( !isdefined( level.bot_ground_pos_cache ) )
+        level.bot_ground_pos_cache = [];
+    key = "" + int( pos[ 0 ] ) + "_" + int( pos[ 1 ] ) + "_" + int( pos[ 2 ] );
+    if ( isdefined( level.bot_ground_pos_cache[ key ] ) )
+        return level.bot_ground_pos_cache[ key ];
+    out = pos;
+    tr = bullettrace( pos, pos - ( 0, 0, 320 ), false, undefined );
+    if ( isdefined( tr ) && isdefined( tr[ "fraction" ] ) )
+    {
+        if ( tr[ "fraction" ] > 0 && tr[ "fraction" ] < 1 && isdefined( tr[ "position" ] ) )
+            out = tr[ "position" ];
+        else if ( tr[ "fraction" ] == 0 )
+        {
+            tr2 = bullettrace( pos + ( 0, 0, 40 ), pos - ( 0, 0, 16 ), false, undefined );
+            if ( isdefined( tr2 ) && isdefined( tr2[ "fraction" ] ) &&
+                 tr2[ "fraction" ] > 0 && tr2[ "fraction" ] < 1 && isdefined( tr2[ "position" ] ) )
+                out = tr2[ "position" ];
+        }
+    }
+    level.bot_ground_pos_cache[ key ] = out;
+    return out;
+}
+
 // Per-site Demolition remaining bomb timer in ms (ui_bombtimer_a / ui_bombtimer_b + z.waittime).
 modes_dd_site_bleft( z, fallback )
 {
@@ -1046,6 +1074,10 @@ modes_push_objectives( gt, planted, bleft, push_belief )
             if ( push_belief ) belief_obj_push( 0, [] );
             return;
         }
+        // Anchor trace start Z to actual radio prop height (+24 u) when below floating trigger so overhead decks are not hit.
+        if ( isdefined( ro.visuals ) && ro.visuals.size > 0 && isdefined( ro.visuals[ 0 ] ) && isdefined( ro.visuals[ 0 ].origin ) )
+            rp = ( rp[ 0 ], rp[ 1 ], min( rp[ 2 ], ro.visuals[ 0 ].origin[ 2 ] + 24 ) );
+        rp = modes_ground_pos( rp );
         if ( push_belief )
         {
             hq = [];
@@ -1184,9 +1216,10 @@ modes_push_objectives( gt, planted, bleft, push_belief )
         b_pts = [];
         if ( isdefined( level.grnd_zone ) && isdefined( level.grnd_zone.origin ) )
         {
+            gp = modes_ground_pos( level.grnd_zone.origin );
             // Stock grnd.gsc scoring circle radius is 300 u.
-            [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, level.grnd_zone.origin, 290, 0, 0, 0, 0.90, -1, 0, 0, 1, 5 );
-            if ( push_belief ) b_pts[ 0 ] = level.grnd_zone.origin;
+            [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, gp, 290, 0, 0, 0, 0.90, -1, 0, 0, 1, 5 );
+            if ( push_belief ) b_pts[ 0 ] = gp;
         }
         else
             [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 5, z3, 0, 0, 0, 0, 0.5, -1, 0, 0, 0, 0 );
@@ -1225,7 +1258,19 @@ modes_push_objectives( gt, planted, bleft, push_belief )
         np = modes_obj_pos( level.nukesite );
         if ( isdefined( np ) && isdefined( level.nukesite.interactteam ) && level.nukesite.interactteam != "none" )
         {
-            [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, np, 96, 0, 0, 0, 0.95, -1, 0, 0, 1, 6 );
+            // Stock gtnw.gsc is a continuous 0..100 teamscore hill-hold (flips ownerteam at 1/100); keep own=0 so scorers hold through 100%.
+            prog = max( getteamscore( "axis" ), getteamscore( "allies" ) ) / 100.0;
+            if ( prog < 0.0 ) prog = 0.0;
+            else if ( prog > 1.0 ) prog = 1.0;
+            oflags = 0;
+            if ( ( isdefined( level.nukesite.numtouching ) &&
+                   isdefined( level.nukesite.numtouching[ "axis" ] ) && level.nukesite.numtouching[ "axis" ] > 0 &&
+                   isdefined( level.nukesite.numtouching[ "allies" ] ) && level.nukesite.numtouching[ "allies" ] > 0 ) ||
+                 ( isdefined( level.nukesite.touchlist ) &&
+                   isdefined( level.nukesite.touchlist[ "axis" ] ) && level.nukesite.touchlist[ "axis" ].size > 0 &&
+                   isdefined( level.nukesite.touchlist[ "allies" ] ) && level.nukesite.touchlist[ "allies" ].size > 0 ) )
+                oflags += 1;
+            [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, np, 96, 0, prog, oflags, 0.95, -1, 0, 0, 1, 6 );
             if ( push_belief ) b_pts[ 0 ] = np;
         }
         else
@@ -1240,7 +1285,21 @@ modes_push_objectives( gt, planted, bleft, push_belief )
         ap = modes_obj_pos( level.arenaflag );
         if ( isdefined( ap ) && isdefined( level.arenaflag.interactteam ) && level.arenaflag.interactteam != "none" )
         {
-            [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, ap, 80, 0, 0, 0, 0.95, -1, 0, 0, 1, 4 );
+            own_s = "neutral";
+            if ( isdefined( level.arenaflag.ownerteam ) ) own_s = level.arenaflag.ownerteam;
+            own = modes_team_id( own_s );
+            prog = 0.0;
+            if ( isdefined( level.arenaflag.curprogress ) && isdefined( level.arenaflag.usetime ) && level.arenaflag.usetime > 0 )
+                prog = level.arenaflag.curprogress / level.arenaflag.usetime;
+            oflags = 0;
+            if ( ( isdefined( level.arenaflag.numtouching ) &&
+                   isdefined( level.arenaflag.numtouching[ "axis" ] ) && level.arenaflag.numtouching[ "axis" ] > 0 &&
+                   isdefined( level.arenaflag.numtouching[ "allies" ] ) && level.arenaflag.numtouching[ "allies" ] > 0 ) ||
+                 ( own != 0 &&
+                   ( ( isdefined( level.arenaflag.claimteam ) && level.arenaflag.claimteam != "none" && level.arenaflag.claimteam != own_s ) ||
+                     obj_flashing( level.arenaflag, own_s ) == 1 ) ) )
+                oflags += 1;
+            [[ level.bot_builtins[ "botnav_op_v2" ] ]]( 401 /* brain_obj_v2 */, 0, 1, ap, 80, own, prog, oflags, 0.95, -1, 0, 0, 1, 4 );
             if ( push_belief ) b_pts[ 0 ] = ap;
         }
         else

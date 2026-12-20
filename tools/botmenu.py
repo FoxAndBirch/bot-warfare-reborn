@@ -1006,8 +1006,8 @@ def ingame_lua_problems(label: str, source: str) -> list[str]:
         problems.append(f"{label}: missing BW_IGTabs table")
     else:
         got_ids = [int(m) for m in re.findall(r'\bid\s*=\s*(\d+)', tabs_body)]
-        if got_ids != list(range(8)):
-            problems.append(f"{label}: BW_IGTabs ids {got_ids} != expected 0..7")
+        if sorted(got_ids) != list(range(10)):
+            problems.append(f"{label}: BW_IGTabs ids {got_ids} != expected set 0..9")
     rows_body = _extract_lua_table_body(source, "BW_IGTabRows")
     if rows_body is None:
         problems.append(f"{label}: missing BW_IGTabRows table")
@@ -1349,7 +1349,7 @@ menu_flip( dvar, now )
         'BW_IGMenuName = "bots_ingame"\n'
         'BW_IGMenu = menu\n'
         'BW_IGTabs = {\n'
-        + "".join(f'    {{ id = {i}, name = "T{i}" }},\n' for i in range(8))
+        + "".join(f'    {{ id = {i}, name = "T{i}" }},\n' for i in range(10))
         + '}\n'
         'BW_IGTabRows = {\n    { { gsc_row = 0, kind = "toggle", label = "X" } },\n}\n'
         'local a = "bwig_ready"; local b = "bwig_close"; local c = "bw_ig_open"\n',

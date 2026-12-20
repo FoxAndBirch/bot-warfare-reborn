@@ -976,34 +976,65 @@ inline PackReportResult pack_playtest_report(const PackReportOptions& opts) {
         std::sort(bbox_files.begin(), bbox_files.end());
     }
 
+    // Stream each trace line by line. Reading a whole file and then copying it into an istringstream held two extra
+    // full copies of a long match's trace (11 min ~ 225 MB raw) in this 32-bit process.
     std::vector<std::string> raw_lines;
     std::string full_scrubbed_trace;
+    bool build_full_gz = opts.write_full_trace_gz;
+    if (build_full_gz) {
+        uint64_t total = 0;
+        bool size_ok = true;
+        for (const auto& bf : bbox_files) {
+            std::error_code sec;
+            const uint64_t sz = fs::file_size(bf, sec);
+            if (sec) {
+                size_ok = false;
+                break;
+            }
+            total += sz;
+        }
+        if (size_ok && total > 0 && total < (1ull << 30)) {
+            try {
+                full_scrubbed_trace.reserve(static_cast<size_t>(total));
+            } catch (...) {
+            }
+        }
+    }
     for (const auto& bf : bbox_files) {
-        std::string content;
-        if (!read_file_text(bf, &content)) continue;
-        std::istringstream ss(content);
+        std::ifstream in(bf, std::ios::binary);
+        if (!in) continue;
         std::string line;
-        while (std::getline(ss, line)) {
+        while (std::getline(in, line)) {
             if (!line.empty() && line.back() == '\r') line.pop_back();
             if (line.empty()) continue;
             raw_lines.push_back(line);
-            if (opts.write_full_trace_gz) {
-                full_scrubbed_trace += scrub_privacy_text(line, opts.extra_usernames);
-                full_scrubbed_trace.push_back('\n');
+            if (build_full_gz) {
+                try {
+                    full_scrubbed_trace += scrub_privacy_text(line, opts.extra_usernames);
+                    full_scrubbed_trace.push_back('\n');
+                } catch (...) {
+                    build_full_gz = false;
+                    std::string().swap(full_scrubbed_trace);
+                }
             }
         }
     }
 
-    // Save full-match gzipped trace locally for deep inspection (Sec 5)
-    if (opts.write_full_trace_gz && !full_scrubbed_trace.empty()) {
-        const std::vector<uint8_t> gz = gzip_compress(full_scrubbed_trace.data(), full_scrubbed_trace.size());
-        const fs::path gz_path = out_dir / (stem + ".bbox.jsonl.gz");
-        std::ofstream gz_out(gz_path, std::ios::binary | std::ios::trunc);
-        if (gz_out) {
-            gz_out.write(reinterpret_cast<const char*>(gz.data()), static_cast<std::streamsize>(gz.size()));
-            if (gz_out.good()) res.full_trace_gz_path = gz_path;
+    // Save full-match gzipped trace locally for deep inspection (Sec 5); isolate failures so the sliced ZIP still builds.
+    if (build_full_gz && !full_scrubbed_trace.empty()) {
+        try {
+            const std::vector<uint8_t> gz = gzip_compress(full_scrubbed_trace.data(), full_scrubbed_trace.size());
+            const fs::path gz_path = out_dir / (stem + ".bbox.jsonl.gz");
+            std::ofstream gz_out(gz_path, std::ios::binary | std::ios::trunc);
+            if (gz_out) {
+                gz_out.write(reinterpret_cast<const char*>(gz.data()), static_cast<std::streamsize>(gz.size()));
+                if (gz_out.good()) res.full_trace_gz_path = gz_path;
+            }
+        } catch (...) {
         }
     }
+    // Release the large scrubbed buffer before slicing and ZIP assembly.
+    std::string().swap(full_scrubbed_trace);
 
     const std::string glog_scrubbed = scrub_privacy_text(tail_bounded(opts.glog_text, 256 * 1024), opts.extra_usernames);
     const std::string nav_scrubbed = scrub_privacy_text(tail_bounded(opts.botnav_log_text, 256 * 1024), opts.extra_usernames);

@@ -14,6 +14,8 @@
 //
 // Engine-free. The glue makes the traces and passes them in as functions, so each is only run if it's needed. The
 // list costs no trace, so it's asked before the full test, which costs at least two more.
+#include "hal/game_traits.hpp"
+
 #include <cmath>
 #include <cstdint>
 
@@ -126,15 +128,27 @@ constexpr First classify_first(const TraceHit& h, bool visual_truth) noexcept {
     if (h.fault) return First::kFault;
     if (h.start_solid) return First::kInSolid;
     if (h.fraction < 1.0f) {
-        const bool seen_through =
-            h.is_glass || (h.contents & (kContentsMesh | kContentsFoliage)) != 0u;
-        if (!seen_through) {
+        if constexpr (botnav::hal::GameTraits::kHasLiveGlass) {
+            const bool seen_through =
+                h.is_glass || (h.contents & (kContentsMesh | kContentsFoliage)) != 0u;
+            if (!seen_through) {
 #ifdef SPOT_MUTANT_CLIPSHOT_IS_SOLID
-            (void)visual_truth;
-            return First::kPlainSolid;
+                (void)visual_truth;
+                return First::kPlainSolid;
 #else
-            if (!visual_truth || (h.contents & (kVisualSolidBits | kContentsGlass)) != 0u) return First::kPlainSolid;
+                if (!visual_truth || (h.contents & (kVisualSolidBits | kContentsGlass)) != 0u) return First::kPlainSolid;
 #endif
+            }
+        } else {
+            const bool seen_through = (h.contents & kContentsFoliage) != 0u;
+            if (!seen_through) {
+#ifdef SPOT_MUTANT_CLIPSHOT_IS_SOLID
+                (void)visual_truth;
+                return First::kPlainSolid;
+#else
+                if (!visual_truth || (h.contents & kVisualSolidBits) != 0u) return First::kPlainSolid;
+#endif
+            }
         }
     }
     return First::kOther;
@@ -166,8 +180,10 @@ Seen hide_line_visual(const Point3f& a, const Point3f& b, bool use_list, BulletF
     Point3f from = a;
 
     while (h.fraction < 1.0f) {
-        const bool is_glass = h.is_glass;
-        const bool is_mesh_or_foliage = (h.contents & (kContentsMesh | kContentsFoliage)) != 0u;
+        const bool is_glass = botnav::hal::GameTraits::kHasLiveGlass ? h.is_glass : false;
+        const bool is_mesh_or_foliage = botnav::hal::GameTraits::kHasLiveGlass
+            ? ((h.contents & (kContentsMesh | kContentsFoliage)) != 0u)
+            : ((h.contents & kContentsFoliage) != 0u);
 
         if (!is_glass && !is_mesh_or_foliage) {
             // Bare clipshot / weapon-clip hit lacking kVisualSolidBits: re-check with sight(0x801803).
@@ -289,13 +305,16 @@ SightBulletHit bullet_skip_sight_from(const SightBulletHit& first,
     for (int k = 0; k < max_skips && !t.fault && !t.all_solid && t.fraction < 1.0f; ++k) {
         if (t.start_solid && !prev_was_glass) break;
 #ifdef SPOT_MUTANT_SIGHT_USES_CONTENTS_GLASS
-        const bool glass = t.is_glass_surface || ((t.contents & kContentsGlass) != 0u);
+        const bool glass = botnav::hal::GameTraits::kHasLiveGlass
+            ? (t.is_glass_surface || ((t.contents & kContentsGlass) != 0u)) : false;
 #elif defined(SPOT_MUTANT_SIGHT_GLASS_EARLY_CLEAR)
         const bool glass = false;
 #else
-        const bool glass = t.is_glass_surface;
+        const bool glass = botnav::hal::GameTraits::kHasLiveGlass ? t.is_glass_surface : false;
 #endif
-        const bool skip_cf = (skip_contents_mask != 0u) && ((t.contents & skip_contents_mask) != 0u);
+        const bool skip_cf = botnav::hal::GameTraits::kHasLiveGlass
+            ? ((skip_contents_mask != 0u) && ((t.contents & skip_contents_mask) != 0u))
+            : (((skip_contents_mask & ~kContentsMesh) != 0u) && ((t.contents & (skip_contents_mask & ~kContentsMesh)) != 0u));
         if (!glass && !skip_cf) break;
         if (skip_cf && out_skipped_contents) *out_skipped_contents |= t.contents;
 
@@ -329,11 +348,17 @@ SightBulletHit bullet_skip_sight_from(const SightBulletHit& first,
     // IW5 0x50CFB0 1-hop start_solid-inside-glass rule (verified 85/85 across Highrise/Terminal/Skidrow/Arkaden):
     // When adv lands inside a thick/oblique open glass brush, 0x50CFB0 already traces to b against all other
     // geometry and returns fraction==1, all_solid==0, start_solid==1, contents==prev_glass_cf (0x10 set, 0x1 clear).
-    if (!t.fault && !(t.fraction < 1.0f) && !t.all_solid && t.start_solid &&
-        prev_was_glass && (t.contents & kContentsGlass) != 0u &&
-        (t.contents & 1u) == 0u && t.contents == prev_glass_cf) {
-        t.start_solid = false;
+    if constexpr (botnav::hal::GameTraits::kHasLiveGlass) {
+        if (!t.fault && !(t.fraction < 1.0f) && !t.all_solid && t.start_solid &&
+            prev_was_glass && (t.contents & kContentsGlass) != 0u &&
+            (t.contents & 1u) == 0u && t.contents == prev_glass_cf) {
+            t.start_solid = false;
+        }
+    } else {
+        (void)prev_glass_cf;
     }
+#else
+    (void)prev_glass_cf;
 #endif
     if (!t.fault && t.fraction < 1.0f) {
         t.fraction = static_cast<float>((done + (len - done) * static_cast<double>(t.fraction)) / len);

@@ -49,6 +49,9 @@ constexpr std::int32_t kProne = 2;
 // crouched corner-ambush combat persistence.
 constexpr std::int32_t kAmbushCrouchCombatMs = 2200;
 constexpr float kAmbushCrouchMinDistU = 110.0f;
+// arrived INTENT_OBJECTIVE combat crouch persistence (bots_obj_tactics=1): shorter hold & wider close-fight unlock.
+constexpr std::int32_t kObjAmbushCrouchCombatMs = 1500;
+constexpr float kObjAmbushCrouchMinDistU = 150.0f;
 
 // standstill prone ambush thresholds (active only when bots_ambush_prone == 1).
 constexpr float kProneLegBackU = 48.0f;
@@ -230,6 +233,10 @@ struct AmbushCrouchIn {
     std::uint32_t goal_seq = 0u;
     bool has_target = false;
     float enemy_dist_u = 9999.0f;
+    // Optional per-intent overrides (default preserves 2200 ms / 110 u for HOLDOUT/ANTICIPATE;
+    // arrived INTENT_OBJECTIVE passes 1500 ms / 150 u when bots_obj_tactics is active).
+    std::int32_t max_combat_ms = kAmbushCrouchCombatMs;
+    float min_enemy_dist_u = kAmbushCrouchMinDistU;
 };
 
 class AmbushCrouchTable {
@@ -254,16 +261,20 @@ public:
             s.broken = false;
         }
         const std::int32_t elapsed = in.now_ms - s.combat_start_ms;
+        const std::int32_t limit_ms = (in.max_combat_ms > 0) ? in.max_combat_ms : kAmbushCrouchCombatMs;
+        const float min_dist = (in.min_enemy_dist_u > 0.0f) ? in.min_enemy_dist_u : kAmbushCrouchMinDistU;
 #ifdef ARRIVAL_MUTANT_CROUCH_COMBAT_NEVER_EXPIRES
         const bool expired = false;
         (void)elapsed;
+        (void)limit_ms;
 #else
-        const bool expired = (elapsed < 0) || (elapsed >= kAmbushCrouchCombatMs);
+        const bool expired = (elapsed < 0) || (elapsed >= limit_ms);
 #endif
 #ifdef ARRIVAL_MUTANT_CROUCH_COMBAT_IGNORES_CLOSE
         const bool too_close = false;
+        (void)min_dist;
 #else
-        const bool too_close = (in.enemy_dist_u < kAmbushCrouchMinDistU);
+        const bool too_close = (in.enemy_dist_u < min_dist);
 #endif
         if (s.broken || expired || too_close) {
             s.broken = true;
@@ -351,6 +362,12 @@ struct AmbushProneIn {
     bool has_incoming_hit = false;
     std::int32_t incoming_hit_ms = -100000;
     float incoming_hit_yaw_deg = 0.0f;
+    // Live aim yaw (in.viewangles.y) for 55-deg off-arc enemy/hit wake-up while s.watch_yaw_deg
+    // remains the entry yaw used as the +/-50-deg sector-scanner clamp center!
+    bool has_live_aim_yaw = false;
+    float live_aim_yaw_deg = 0.0f;
+    // Stay kPending for 1 tick on arrived && !arrived_prev while objective sector-scan populates focus_pt.
+    bool defer_missing_watch = false;
 };
 
 struct AmbushProneOut {
@@ -395,9 +412,10 @@ public:
             return false;
         }
 #endif
+        const float wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : s.watch_yaw_deg;
         if (!in.alive || in.remote || !in.on_ground || in.busy || in.vantage_active ||
             !in.arrived || in.goal_stance != kProne ||
-            wake_up_triggered(in, s.watch_yaw_deg, s.entered_ms)) {
+            wake_up_triggered(in, wake_yaw, s.entered_ms)) {
             s.holding = false;
             s.eval = Eval::kWokeUp;
             s.wake_ms = in.now_ms;
@@ -459,7 +477,8 @@ public:
             return out;
         }
         if (s.eval == Eval::kEligible && s.holding) {
-            if (wake_up_triggered(in, s.watch_yaw_deg, s.entered_ms)) {
+            const float wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : s.watch_yaw_deg;
+            if (wake_up_triggered(in, wake_yaw, s.entered_ms)) {
                 s.holding = false;
                 s.eval = Eval::kWokeUp;
                 out.woke_up = true;
@@ -478,12 +497,18 @@ public:
         }
         // Eval::kPending: first arrival tick for this goal_seq.
         const std::int32_t pre_hit_floor = in.now_ms - kProneRecentHitWindowMs;
-        if (wake_up_triggered(in, in.watch_yaw_deg, pre_hit_floor)) {
+        const float init_wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : in.watch_yaw_deg;
+        if (wake_up_triggered(in, init_wake_yaw, pre_hit_floor)) {
             s.eval = Eval::kWokeUp;
             out.woke_up = true;
             return out;
         }
         if (!in.has_watch || in.watch_dist_2d < kProneMinWatchDistU) {
+            if (in.defer_missing_watch && !s.deferred_once) {
+                s.deferred_once = true;
+                out.downgraded_to_crouch = true;
+                return out;
+            }
             s.eval = Eval::kDowngraded;
             out.downgraded_to_crouch = true;
             return out;
@@ -538,6 +563,7 @@ private:
         std::uint32_t goal_seq = 0u;
         Eval eval = Eval::kPending;
         bool holding = false;
+        bool deferred_once = false;
         float watch_yaw_deg = 0.0f;
         std::int32_t entered_ms = 0;
         std::int32_t wake_ms = -100000;

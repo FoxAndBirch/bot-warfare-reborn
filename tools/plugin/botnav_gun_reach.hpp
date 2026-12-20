@@ -151,7 +151,10 @@ inline const botnav::weapondata::Row* find_base_row(const botnav::weapondata::Ta
                                                     bool* out_akimbo_token) noexcept {
     if (out_akimbo_token) *out_akimbo_token = false;
     if (raw_name.empty()) return nullptr;
-
+#ifdef BOTNAV_GAME_T4
+    if (!table) return nullptr;
+    return botnav::weapondata::find_row(*table, std::string(raw_name));
+#else
     // Extract first two '_' tokens ("iw5", "<gun>") without allocating a vector of strings.
     std::string_view t0{}, t1{};
     std::size_t pos = 0u;
@@ -177,6 +180,7 @@ inline const botnav::weapondata::Row* find_base_row(const botnav::weapondata::Ta
         }
     }
     return nullptr;
+#endif
 }
 
 inline std::uint64_t fnv1a_bytes(const void* data, std::size_t len,
@@ -226,7 +230,7 @@ inline ReachBreakdown evaluate_window_reach(const botnav::weapondata::Table* tab
     const botnav::weapondata::Row* row = detail::find_base_row(table, raw_weapon_name, &akimbo_token);
 
     std::string raw_str(raw_weapon_name);
-#ifndef GUN_REACH_MUTANT_IGNORE_LIVE_SILENCED
+#if !defined(BOTNAV_GAME_T4) && !defined(GUN_REACH_MUTANT_IGNORE_LIVE_SILENCED)
     if (live.valid && live.is_silenced && !raw_str.empty() && raw_str.find("silencer") == std::string::npos) {
         raw_str += "_silencer";
     }
@@ -342,8 +346,30 @@ inline ReachBreakdown evaluate_window_reach(const botnav::weapondata::Table* tab
 #endif
     } else {
         lethal_reach = live.valid ? detail::fallback_lethal_reach_for_class(live.weap_class) : 1000.0f;
+#ifdef BOTNAV_GAME_T4
+        // WaW botcal.dat stores per-weapon cal_range in row->v[0] and two_shot_range in row->v[17]
+        // (without IW5's dry-gun times[] table): honor both directly so silencers, bipods, sawoff,
+        // bolt-action rifles (two_shot_range=4000), and Weapon Lab mods scale reach automatically.
+        if (has_row && row_twoshot > 0.0f) {
+            if (row_twoshot >= 1800.0f) {
+                lethal_reach = is_scoped_sniper ? kMaxWindowRangeU : std::max(lethal_reach, 2600.0f);
+            } else {
+                lethal_reach = std::max(lethal_reach, detail::clampf(row_twoshot * 1.8f, kMinWindowRangeU, 2400.0f));
+            }
+        }
+        bool row_has_range_scale = false;
+        if (has_row && row->v[0].f > 0.0f && std::isfinite(row->v[0].f)) {
+            const float cal_r = detail::clampf(row->v[0].f, 0.25f, 2.5f);
+            lethal_reach *= cal_r;
+            row_has_range_scale = (cal_r < 0.95f);
+        }
+#ifndef GUN_REACH_MUTANT_IGNORE_LIVE_SILENCED
+        if (live.valid && live.is_silenced && !row_has_range_scale) lethal_reach *= 0.90f;
+#endif
+#else
 #ifndef GUN_REACH_MUTANT_IGNORE_LIVE_SILENCED
         if (live.valid && live.is_silenced) lethal_reach *= 0.90f;
+#endif
 #endif
     }
 
@@ -403,6 +429,15 @@ inline ReachBreakdown evaluate_window_reach(const botnav::weapondata::Table* tab
 
         const float base_ctrl = 1920.0f / (1.0f + 7.5f * err + 18.0f * err * err);
         control_reach = detail::clampf(base_ctrl * zoom_mult * ttk_eff_mult, 360.0f, 2400.0f);
+#ifdef BOTNAV_GAME_T4
+        // WaW iron-sight bolt-action rifles (kar98k/mosin/springfield/type99: row_twoshot >= 1800,
+        // non-scoped 50 deg FOV) fully re-center ViewKick between bolt cycles, so optical precision
+        // rather than sustained full-auto spray governs their window reach.
+        if (has_row && row_twoshot >= 1800.0f && ft >= 0.25f) {
+            const float bolt_iron_floor = detail::clampf(1350.0f * zoom_mult, 1200.0f, 1850.0f);
+            control_reach = std::max(control_reach, bolt_iron_floor);
+        }
+#endif
 
         // Heavy flat-TTK long-barrel sustained-fire weapons (LMGs: steady 3-shot profile to 2500 u,
         // moderate cadence >= 0.068 s, high centerSpeed >= 1500) hold long lanes even when full-auto kick is high.

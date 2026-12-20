@@ -3185,7 +3185,7 @@ BodyStateOut BodyPlanner::plan_bot(int bot_ent, const PlannerIn& in,
 
     const float speed2d = std::sqrt(in.velocity.x * in.velocity.x + in.velocity.y * in.velocity.y);
     const bool moving_any = (speed2d > 35.0f);  // covers careful pace=2 walking AND sprint !
-    const bool sprinting = (in.pm_flags & 0x4000u) != 0u;
+    const bool sprinting = (in.pm_flags & botnav::hal::GameTraits::PmFlags::kSprinting) != 0u;
 
     const bool mantle_look = in.mantle_look_active && in.has_corridor_look;
     bool have_look = false;

@@ -139,10 +139,11 @@ def build_all() -> bool:
         return False
 
     # 2. bwded-host.exe (x86 session host, /Brepro, /PDBALTPATH:%_PDB%)
+    # /LARGEADDRESSAWARE: 4 GB instead of 2 GB on 64-bit Windows, so packing a long match's playtest report has room.
     rc, out = run_cmd([
         str(CL), "/nologo", "/std:c++20", "/EHsc", "/MT", "/W3", "/O2",
         "/D_CRT_SECURE_NO_WARNINGS", "/Brepro", "bwded_host.cpp",
-        "/link", "/MACHINE:X86", "/Brepro", "/PDBALTPATH:%_PDB%", "/OUT:bwded-host.exe",
+        "/link", "/MACHINE:X86", "/LARGEADDRESSAWARE", "/Brepro", "/PDBALTPATH:%_PDB%", "/OUT:bwded-host.exe",
     ], HERE, env)
     if out:
         print(out)

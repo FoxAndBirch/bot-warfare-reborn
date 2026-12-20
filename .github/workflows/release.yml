@@ -151,7 +151,7 @@ jobs:
           # 3. bwded.dll, bwded-host.exe, and bwr-updater.exe
           cl.exe /nologo /std:c++20 /EHa /MT /W3 /O2 /LD /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwded_shim.cpp /link /DLL /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/lan_ded/bwded.dll
           if ($LASTEXITCODE -ne 0) { throw "bwded.dll build failed." }
-          cl.exe /nologo /std:c++20 /EHsc /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwded_host.cpp /link /MACHINE:X86 /Brepro /PDBALTPATH:%_PDB% /OUT:tools/lan_ded/bwded-host.exe
+          cl.exe /nologo /std:c++20 /EHsc /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwded_host.cpp /link /MACHINE:X86 /LARGEADDRESSAWARE /Brepro /PDBALTPATH:%_PDB% /OUT:tools/lan_ded/bwded-host.exe
           if ($LASTEXITCODE -ne 0) { throw "bwded-host.exe build failed." }
           cl.exe /nologo /std:c++20 /EHsc /MT /W3 /O2 /D_CRT_SECURE_NO_WARNINGS /Brepro /Fo:build/obj/ @incLanDed tools/lan_ded/bwr_updater.cpp /link /MACHINE:X86 /SUBSYSTEM:WINDOWS /Brepro /PDBALTPATH:%_PDB% /MANIFEST:EMBED "/MANIFESTUAC:level='asInvoker' uiAccess='false'" winhttp.lib bcrypt.lib shell32.lib user32.lib gdi32.lib comctl32.lib advapi32.lib /OUT:tools/lan_ded/bwr-updater.exe
           if ($LASTEXITCODE -ne 0) { throw "bwr-updater.exe build failed." }

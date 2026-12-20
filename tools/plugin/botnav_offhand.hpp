@@ -398,7 +398,8 @@ struct OffhandSolveIn {
     Vec3f              eye{};
     Vec3f              vel{};
     Vec3f              target{};
-    float              sky_exposure = 0.0f;       // > 0.30 unlocks high lob arc
+    float              sky_exposure = 0.0f;       // > 0.30 unlocks high lob arc (thrower zone)
+    float              target_sky_exposure = 1.0f; // > 0.30 required on target zone too (default 1.0f = backward compat)
     float              skill_cook_margin_s = 0.55f;  // Frag cook buffer above flight_t (0.35-0.50 Sweat, 0.65-0.90 normal)
     bool               friendly_fire_on = false;  // false = Core (FF 0), true = Hardcore / Reflected FF
     DoorwayOpening     doorway{};                 // optional .btz doorway opening for Concussion/Flash
@@ -427,7 +428,34 @@ struct OffhandSolveOut {
     Vec3f       launch_vel{};
     uint32_t    traces_used = 0u;
     uint32_t    wall_banks_tested = 0u;
+    bool        hold_until_release = false;  // True when doorway/roof-transition/close-lethal throw must pause walk-in
 };
+
+// Shared IW5 + T4 effective sky exposure (min of thrower zone & target zone; Rev 2 Fix 3)
+inline float effective_sky_exposure(const OffhandSolveIn& in) noexcept {
+    return std::fminf(in.sky_exposure, in.target_sky_exposure);
+}
+
+// Shared IW5 + T4 doorway / roof-transition / close-lethal threshold-hold rule (Rev 2 Fix 2):
+// Halts walk-in during putaway + pin-pull so the thrower doesn't walk under a low roof or into own blast.
+// Leaves mid/long open-field Stun/Flash throws and all Smoke/Throwback throws free to move.
+inline bool should_hold_offhand_threshold(const OffhandSolveIn& in) noexcept {
+    if (in.def.kind == OFFHAND_NONE || in.def.kind == OFFHAND_SMOKE || in.def.kind == OFFHAND_THROWBACK) {
+        return false;
+    }
+    if (in.doorway.valid) return true;
+    if (in.sky_exposure > kSkyExposureHighArc && in.target_sky_exposure <= kSkyExposureHighArc) {
+        return true;
+    }
+    if (in.def.is_secondary_slot == 0u) {
+        const float dx = in.target.x - in.eye.x;
+        const float dy = in.target.y - in.eye.y;
+        const float dz = in.target.z - in.eye.z;
+        const float d = std::sqrtf(dx * dx + dy * dy + dz * dz);
+        if (d < (in.def.blast_radius_u + 160.0f)) return true;
+    }
+    return false;
+}
 
 struct OffhandStats {
     uint64_t solves_requested = 0;
@@ -833,10 +861,26 @@ inline void step_offhand_3ms(const OffhandCmd& cmd, OffhandExecState& st,
             const int32_t safe_release_ms =
                 (cmd.release_fuse_ms > kFragEmergencyDumpMs) ? cmd.release_fuse_ms : kFragEmergencyDumpMs;
             const bool emergency_fuse = (ps.grenade_time_left_ms <= kFragEmergencyDumpMs);
-            const bool release_now = (cmd.cancel_requested != 0u) || emergency_fuse ||
-                                     (ps.grenade_time_left_ms <= safe_release_ms);
+            // Rev 2 Fix 4 (State-18 alignment wait): when an emergency dump is requested with plenty of
+            // fuse (> 850 ms) and live view is still > 20 deg off the safe dump angle, hold slot_btn HIGH
+            // while slew_offhand_view_3ms finishes turning away from the wall. Unconditionally releases
+            // once within 20 deg OR <= 850 ms (hard safety floor remains kFragEmergencyDumpMs = 550 ms).
+            bool dump_wait_align = false;
+            if (cmd.cancel_requested != 0u && has_cur_view &&
+                ps.grenade_time_left_ms > (kFragEmergencyDumpMs + 300) &&
+                std::isfinite(cur_pitch) && std::isfinite(cur_yaw) &&
+                std::isfinite(cmd.aim_pitch) && std::isfinite(cmd.aim_yaw)) {
+                const float dp = std::fabsf(fastmove::clampf(cmd.aim_pitch, -85.0f, 85.0f) -
+                                            fastmove::clampf(cur_pitch, -85.0f, 85.0f));
+                const float dy = std::fabsf(fastmove::angle_clamp_180(
+                    fastmove::angle_clamp_180(cmd.aim_yaw) - fastmove::angle_clamp_180(cur_yaw)));
+                dump_wait_align = (dp > 20.0f) || (dy > 20.0f);
+            }
+            const bool dump_release = (cmd.cancel_requested != 0u) && !dump_wait_align;
+            const bool normal_cook_done = (cmd.cancel_requested == 0u) && (ps.grenade_time_left_ms <= safe_release_ms);
+            const bool release_now = emergency_fuse || dump_release || normal_cook_done;
             //  Latch emergency_dumps strictly ONCE on the HIGH->LOW release edge!
-            if (release_now && (emergency_fuse || (cmd.cancel_requested != 0u)) && st.prev_emitted_slot != 0u) {
+            if (release_now && (emergency_fuse || dump_release) && st.prev_emitted_slot != 0u) {
                 ++st.emergency_dumps;
             }
 #endif
@@ -991,6 +1035,192 @@ inline void slew_offhand_view_3ms(float cur_pitch, float cur_yaw,
 #endif
 }
 
+namespace detail {
+
+struct ParabolicDumpResult {
+    bool     safe = false;
+    float    aim_pitch = 0.0f;
+    float    aim_yaw = 0.0f;
+    float    best_clear_dist = 0.0f;
+    Vec3f    det_pos{};
+    uint32_t traces_used = 0u;
+};
+
+// Shared ceiling-aware 2-chord parabolic fan search (Rev 2 Fix 1 + Catch #2 & #6):
+//   - Launches with real compute_iw5_launch_velocity(cand_pitch, cand_yaw, vel, def) (honoring +120 u/s spd_up!).
+//   - Starts at cand_pitch = 0.0 deg (+9.0 u apex above eye) across 5 yaw offsets {0, +45, -45, +105, -105}.
+//   - Early-outs at 2 traces when 0.0 deg is completely clear with zero FF penalty.
+//   - Retries at +8.0 deg (0.0 u rise above eye) when either Chord 1 or Chord 2 hits overhead / vertical lintel
+//     (h.normal.z < -0.35f || h.pos.z > eye.z + 0.5f) within blast_radius_u + kSelfBlastPadU, capped <= max_traces (12).
+//   - Exempts forward-rolling floor skips (normal.z >= 0.70, non-sticky, non-ground-det, clear_dist >= 120 u)
+//     from the -2000 wall-rebound penalty, and subtracts 0.5 * |offset_deg| so smaller turns win ties.
+inline ParabolicDumpResult solve_parabolic_dump_fan(
+    const Vec3f& eye, const Vec3f& vel, const OffhandWeaponDef& def,
+    float base_yaw_deg, float min_safe_clear_u,
+    bool friendly_fire_on, const Vec3f* allies, uint32_t ally_count,
+    const OffhandTraceCallbacks& cb, uint32_t max_traces = 12u) noexcept {
+    static constexpr float kOffsetsDeg[5] = {0.0f, 45.0f, -45.0f, 105.0f, -105.0f};
+    ParabolicDumpResult res{};
+    float best_score = -1e9f;
+    res.aim_pitch = 0.0f;
+    res.aim_yaw = detail::wrap_180(base_yaw_deg);
+    res.det_pos = eye;
+
+    const float blast_r = (def.blast_radius_u > 32.0f) ? def.blast_radius_u : 256.0f;
+    const float probe_dist = blast_r + 180.0f;
+    const float overhead_thresh_u = blast_r + kSelfBlastPadU;
+
+    auto eval_one = [&](float cand_pitch, float cand_yaw, float offset_deg,
+                        float& out_score, float& out_clear, Vec3f& out_pos,
+                        bool& out_hit, bool& out_overhead, bool& out_ff) noexcept -> bool {
+        out_hit = false;
+        out_overhead = false;
+        out_ff = false;
+        const Vec3f v_launch = compute_iw5_launch_velocity(cand_pitch, cand_yaw, vel, def);
+        const float vh = std::sqrtf(v_launch.x * v_launch.x + v_launch.y * v_launch.y);
+        const float t_probe = fastmove::clampf((vh > 10.0f) ? (probe_dist / vh) : 0.45f, 0.20f, 0.75f);
+        const float t_mid = 0.5f * t_probe;
+        const Vec3f p_mid{
+            eye.x + v_launch.x * t_mid,
+            eye.y + v_launch.y * t_mid,
+            eye.z + v_launch.z * t_mid - 0.5f * kGravityU * t_mid * t_mid,
+        };
+        const Vec3f p_end{
+            eye.x + v_launch.x * t_probe,
+            eye.y + v_launch.y * t_probe,
+            eye.z + v_launch.z * t_probe - 0.5f * kGravityU * t_probe * t_probe,
+        };
+
+        float clear_d = detail::dist3(eye, p_end);
+        Vec3f est_pos = p_end;
+        Vec3f hit_n{0.0f, 0.0f, 0.0f};
+        bool any_hit = false;
+        bool hit_over = false;
+
+        if (cb.point_trace != nullptr) {
+            if (res.traces_used >= max_traces) return false;
+            ++res.traces_used;
+            const PointTraceHit h1 = cb.point_trace(eye, p_mid, kFlightTraceMask, cb.user);
+            if (h1.startsolid) {
+                any_hit = true;
+                clear_d = 0.0f;
+                est_pos = eye;
+                hit_over = true;
+            } else if (h1.hit) {
+                any_hit = true;
+                est_pos = h1.pos;
+                clear_d = detail::dist3(eye, h1.pos);
+                hit_n = h1.normal;
+                if (clear_d < overhead_thresh_u && (h1.normal.z < -0.35f || h1.pos.z > eye.z + 0.5f)) {
+                    hit_over = true;
+                }
+            } else {
+                if (res.traces_used >= max_traces) return false;
+                ++res.traces_used;
+                const PointTraceHit h2 = cb.point_trace(p_mid, p_end, kFlightTraceMask, cb.user);
+                if (h2.startsolid) {
+                    any_hit = true;
+                    est_pos = p_mid;
+                    clear_d = detail::dist3(eye, p_mid);
+                    if (clear_d < overhead_thresh_u && p_mid.z > eye.z + 0.5f) hit_over = true;
+                } else if (h2.hit) {
+                    any_hit = true;
+                    est_pos = h2.pos;
+                    clear_d = detail::dist3(eye, h2.pos);
+                    hit_n = h2.normal;
+                    if (clear_d < overhead_thresh_u && (h2.normal.z < -0.35f || h2.pos.z > eye.z + 0.5f)) {
+                        hit_over = true;
+                    }
+                }
+            }
+        }
+
+        const bool floor_skip_ok = any_hit && (hit_n.z >= kGroundNormalMinZ) &&
+                                   (def.stickiness == 0u) && (def.detonate_on_ground == 0u) &&
+                                   (clear_d >= 120.0f);
+        float score = clear_d - 0.5f * std::fabsf(offset_deg);
+        if (hit_over && clear_d < 220.0f) {
+            score -= 2500.0f;
+        }
+        if (clear_d < min_safe_clear_u && !floor_skip_ok) {
+            score -= 2000.0f;
+        }
+        bool ff_hit = false;
+        if (friendly_fire_on && allies != nullptr) {
+            const uint32_t na = (ally_count < kMaxAlliesCheck) ? ally_count : kMaxAlliesCheck;
+            for (uint32_t ai = 0u; ai < na; ++ai) {
+                if (detail::dist3(allies[ai], est_pos) < blast_r) {
+                    score -= 1500.0f;
+                    ff_hit = true;
+                }
+            }
+        }
+        out_score = score;
+        out_clear = clear_d;
+        out_pos = est_pos;
+        out_hit = any_hit;
+        out_overhead = hit_over;
+        out_ff = ff_hit;
+        return true;
+    };
+
+    // Two-pass search (<= max_traces = 12):
+    //   Pass 1: probe 0.0 deg across ALL 5 yaws first (early-out at 2 traces on clear 0.0 deg) so
+    //           ordinary vertical corner walls on forward/diagonal yaws NEVER starve +/-105 deg exits!
+    //   Pass 2: only if Pass 1 found no safe clear 0.0 deg direction, retry overhead/lintel-flagged
+    //           yaws at +8.0 deg downward (0.0 u rise above eye) within remaining trace budget.
+    bool  pass1_over[5]{};
+    float pass1_yaw[5]{};
+    for (int i = 0; i < 5; ++i) {
+        if (cb.point_trace != nullptr && res.traces_used >= max_traces) break;
+        const float cand_yaw = detail::wrap_180(base_yaw_deg + kOffsetsDeg[i]);
+        pass1_yaw[i] = cand_yaw;
+        float s0 = -1e9f, c0 = 0.0f;
+        Vec3f p0 = eye;
+        bool hit0 = false, over0 = false, ff0 = false;
+        if (!eval_one(0.0f, cand_yaw, kOffsetsDeg[i], s0, c0, p0, hit0, over0, ff0)) break;
+        pass1_over[i] = over0;
+
+        if (s0 > best_score) {
+            best_score = s0;
+            res.aim_pitch = 0.0f;
+            res.aim_yaw = cand_yaw;
+            res.best_clear_dist = c0;
+            res.det_pos = p0;
+        }
+        // Fast early-out: completely clear 0.0 deg arc with zero FF penalty (2 traces on yaw 0!)
+        if (!hit0 && !ff0 && c0 >= min_safe_clear_u) {
+            res.safe = true;
+            return res;
+        }
+    }
+
+    for (int i = 0; i < 5; ++i) {
+        if (!pass1_over[i]) continue;
+        if (cb.point_trace != nullptr && res.traces_used + 2u > max_traces) break;
+        float s8 = -1e9f, c8 = 0.0f;
+        Vec3f p8 = eye;
+        bool hit8 = false, over8 = false, ff8 = false;
+        if (eval_one(8.0f, pass1_yaw[i], kOffsetsDeg[i], s8, c8, p8, hit8, over8, ff8)) {
+            if (s8 > best_score) {
+                best_score = s8;
+                res.aim_pitch = 8.0f;
+                res.aim_yaw = pass1_yaw[i];
+                res.best_clear_dist = c8;
+                res.det_pos = p8;
+            }
+            if (!hit8 && !ff8 && c8 >= min_safe_clear_u) {
+                res.safe = true;
+                return res;
+            }
+        }
+    }
+    res.safe = (best_score > 0.0f);
+    return res;
+}
+
+}  // namespace detail
+
 // ---- 5. 50 ms Offhand Trajectory Solver, Anchor Lock & Mid-Throw Interrupt Manager ----
 class OffhandSolver {
 public:
@@ -1017,6 +1247,15 @@ public:
 
     uint32_t tick_solves_used() const noexcept { return tick_solves_used_; }
     const OffhandStats& stats() const noexcept { return stats_; }
+
+    // Query active emergency-dumped detonation point for hazard sync (Rev 2 Fix 1, Catch #1)
+    bool get_active_dump_hazard(int bot_ent, Vec3f& out_det_pos) const noexcept {
+        if (bot_ent < 0 || bot_ent >= static_cast<int>(kMaxSlots)) return false;
+        const auto& s = slots_[static_cast<std::size_t>(bot_ent)];
+        if (!s.locked || !s.emergency_dumped) return false;
+        out_det_pos = s.det_pos;
+        return true;
+    }
 
     // Solve candidate throw with global <= 2 bot solves/tick cap and strict early-out!
     OffhandSolveOut solve_throw(int bot_ent, const OffhandSolveIn& in,
@@ -1141,10 +1380,38 @@ public:
             }
         }
 
-        // Cooking Frag in State 18: cannot pocket -> force immediate release!
-        //  If close_enemy_interrupt fired while !path_blocked, KEEP the already-verified
-        // clear original arc (do NOT overwrite with a dump ray into hallway walls!). Only call select_emergency_dump_aim
-        // when path_blocked == true!
+        // Anchor yaw derived from locked anchor_target (never mutated io_cmd.aim_yaw!) so multi-tick
+        // ws 16-17 pre-steer inside an enclosed room never drifts or oscillates across ticks.
+        const float anchor_yaw = (detail::dist2d(eye, s.anchor_target) >= 1.0f)
+                                     ? detail::yaw_deg_of(s.anchor_target.x - eye.x, s.anchor_target.y - eye.y)
+                                     : io_cmd.aim_yaw;
+
+        // Rev 2 Fix 4: Cookable Frag in ws 16/17 (putaway / pin-pull):
+        //   - When path_blocked: non-latching pre-steer preview toward safe parabolic dump angle so
+        //     slew_offhand_view_3ms starts turning away from the wall BEFORE State 18! Does NOT latch
+        //     s.emergency_dumped or cancel_requested (if blocker clears before ws 18, normal anchor resumes).
+        //   - When close_enemy_interrupt && !path_blocked: keep updating locked-anchor aim (never freeze view!).
+        if (s.def.cook_off_hold != 0u &&
+            (ps.weapon_state == kWeapStateOffhandInit || ps.weapon_state == kWeapStateOffhandPrep)) {
+#ifndef OFFHAND_MUTANT_NO_WS17_PRESTEER
+            if (path_blocked) {
+                float dump_pitch = 0.0f;
+                float dump_yaw = anchor_yaw;
+                select_emergency_dump_aim(eye, vel, s.def, anchor_yaw,
+                                          friendly_fire_on, allies, ally_count, cb,
+                                          dump_pitch, dump_yaw, nullptr);
+                io_cmd.aim_pitch = dump_pitch;
+                io_cmd.aim_yaw = dump_yaw;
+            } else {
+                io_cmd.aim_pitch = pitch;
+                io_cmd.aim_yaw = yaw;
+            }
+#endif
+            return;
+        }
+
+        // Cooking Frag in State 18: cannot pocket -> force release (aligned via State-18 alignment wait)!
+        // If close_enemy_interrupt fired while !path_blocked, KEEP the already-verified clear original arc!
         if (s.def.cook_off_hold != 0u && ps.weapon_state == kWeapStateOffhandHold) {
             if (!s.emergency_dumped) {
 #ifdef OFFHAND_MUTANT_DUMP_OVERWRITES_CLEAR_ARC
@@ -1153,13 +1420,15 @@ public:
                 const bool need_dump_steer = path_blocked;
 #endif
                 if (need_dump_steer) {
-                    float dump_yaw = io_cmd.aim_yaw;
-                    float dump_pitch = -15.0f;
-                    select_emergency_dump_aim(eye, io_cmd.aim_yaw, s.def.blast_radius_u,
+                    float dump_yaw = anchor_yaw;
+                    float dump_pitch = 0.0f;
+                    Vec3f dump_det = s.det_pos;
+                    select_emergency_dump_aim(eye, vel, s.def, anchor_yaw,
                                               friendly_fire_on, allies, ally_count, cb,
-                                              dump_pitch, dump_yaw);
+                                              dump_pitch, dump_yaw, &dump_det);
                     io_cmd.aim_pitch = dump_pitch;
                     io_cmd.aim_yaw = dump_yaw;
+                    s.det_pos = dump_det;
                 } else {
                     io_cmd.aim_pitch = pitch;
                     io_cmd.aim_yaw = yaw;
@@ -1167,20 +1436,22 @@ public:
                 s.emergency_dumped = true;
                 ++stats_.emergency_dumps_issued;
             }
-            io_cmd.cancel_requested = 1u;  // Forces immediate State-18 release before ps+0x34 <= 550 ms!
+            io_cmd.cancel_requested = 1u;  // Releases once aligned <= 20 deg or <= 850 ms (hard floor 550 ms)!
         } else if constexpr (kOffhandBtnCancel == 0u) {
             // T4 commit-and-throw guard for post-pin throws (State 16/17/18/19):
             // NEVER emit 0x200000 (+handbrake) or unlock view early. If path_blocked mid-windup,
-            // steer to a safe emergency dump angle so Molotovs/Stickies never hit our own face.
+            // steer to a safe parabolic emergency dump angle and sync s.det_pos.
             if (!s.emergency_dumped) {
                 if (path_blocked) {
-                    float dump_yaw = io_cmd.aim_yaw;
-                    float dump_pitch = -15.0f;
-                    select_emergency_dump_aim(eye, io_cmd.aim_yaw, s.def.blast_radius_u,
+                    float dump_yaw = anchor_yaw;
+                    float dump_pitch = 0.0f;
+                    Vec3f dump_det = s.det_pos;
+                    select_emergency_dump_aim(eye, vel, s.def, anchor_yaw,
                                               friendly_fire_on, allies, ally_count, cb,
-                                              dump_pitch, dump_yaw);
+                                              dump_pitch, dump_yaw, &dump_det);
                     io_cmd.aim_pitch = dump_pitch;
                     io_cmd.aim_yaw = dump_yaw;
+                    s.det_pos = dump_det;
                     s.emergency_dumped = true;
                     ++stats_.emergency_dumps_issued;
                 } else {
@@ -1194,23 +1465,28 @@ public:
         }
     }
 
-    // Scan 5-ray +-105 deg fan for the safest open dump direction away from self & allies (0 EV_GRENADE_SUICIDE!)
-    bool select_emergency_dump_aim(const Vec3f& eye, float base_yaw_deg, float blast_radius_u,
+    // Ceiling-aware 2-chord parabolic emergency dump fan (Rev 2 Fix 1, Catch #2):
+    // Replaces hardcoded upward -15 deg straight ray (+82.5 u ceiling slam) with 0.0 / +8.0 deg
+    // parabolic trajectories honoring projectileSpeedUp, returning out_det_pos for hazard sync.
+    bool select_emergency_dump_aim(const Vec3f& eye, const Vec3f& vel,
+                                   const OffhandWeaponDef& def,
+                                   float base_yaw_deg,
                                    bool friendly_fire_on, const Vec3f* allies, uint32_t ally_count,
                                    const OffhandTraceCallbacks& cb,
-                                   float& out_pitch_deg, float& out_yaw_deg) noexcept {
-        static constexpr float kOffsetsDeg[5] = {
-            0.0f, 45.0f, -45.0f, 105.0f, -105.0f,
-        };
+                                   float& out_pitch_deg, float& out_yaw_deg,
+                                   Vec3f* out_det_pos = nullptr) noexcept {
+#ifdef OFFHAND_MUTANT_DUMP_UPWARD_CEILING
+        (void)vel;
+        static constexpr float kOffsetsDeg[5] = {0.0f, 45.0f, -45.0f, 105.0f, -105.0f};
         float best_score = -1e9f;
         float best_yaw = base_yaw_deg;
-        const float probe_dist = blast_radius_u + 180.0f;
-
+        Vec3f best_pos = eye;
+        const float blast_r = (def.blast_radius_u > 32.0f) ? def.blast_radius_u : 256.0f;
+        const float probe_dist = blast_r + 180.0f;
         for (int i = 0; i < 5; ++i) {
             const float cand_yaw = detail::wrap_180(base_yaw_deg + kOffsetsDeg[i]);
             const Vec3f dir = detail::forward_from_angles(-15.0f, cand_yaw);
             const Vec3f end_pt = detail::add3(eye, detail::scale3(dir, probe_dist));
-
             float clear_dist = probe_dist;
             Vec3f est_pos = end_pt;
             if (cb.point_trace != nullptr) {
@@ -1224,25 +1500,47 @@ public:
                     est_pos = h.pos;
                 }
             }
-
             float score = clear_dist;
-            if (clear_dist < blast_radius_u + kSelfBlastPadU) {
-                score -= 2000.0f;  // Heavily penalize self-harm dump angles!
-            }
+            if (clear_dist < blast_r + kSelfBlastPadU) score -= 2000.0f;
             if (friendly_fire_on && allies != nullptr) {
                 for (uint32_t ai = 0; ai < ally_count && ai < kMaxAlliesCheck; ++ai) {
-                    const float da = detail::dist3(allies[ai], est_pos);
-                    if (da < blast_radius_u) score -= 1500.0f;
+                    if (detail::dist3(allies[ai], est_pos) < blast_r) score -= 1500.0f;
                 }
             }
             if (score > best_score) {
                 best_score = score;
                 best_yaw = cand_yaw;
+                best_pos = est_pos;
             }
         }
         out_pitch_deg = -15.0f;
         out_yaw_deg = best_yaw;
+        if (out_det_pos) *out_det_pos = best_pos;
         return best_score > 0.0f;
+#else
+        const float blast_r = (def.blast_radius_u > 32.0f) ? def.blast_radius_u : 256.0f;
+        const detail::ParabolicDumpResult pr = detail::solve_parabolic_dump_fan(
+            eye, vel, def, base_yaw_deg, blast_r + kSelfBlastPadU,
+            friendly_fire_on, allies, ally_count, cb, 12u);
+        stats_.traces_issued += pr.traces_used;
+        out_pitch_deg = pr.aim_pitch;
+        out_yaw_deg = pr.aim_yaw;
+        if (out_det_pos) *out_det_pos = pr.det_pos;
+        return pr.safe;
+#endif
+    }
+
+    // Legacy signature thin wrapper (100% backward compatible for concurrent callers & existing hosts)
+    bool select_emergency_dump_aim(const Vec3f& eye, float base_yaw_deg, float blast_radius_u,
+                                   bool friendly_fire_on, const Vec3f* allies, uint32_t ally_count,
+                                   const OffhandTraceCallbacks& cb,
+                                   float& out_pitch_deg, float& out_yaw_deg) noexcept {
+        OffhandWeaponDef def = make_iw5_frag_def();
+        if (blast_radius_u > 32.0f) def.blast_radius_u = blast_radius_u;
+        return select_emergency_dump_aim(
+            eye, Vec3f{0.0f, 0.0f, 0.0f}, def, base_yaw_deg,
+            friendly_fire_on, allies, ally_count, cb,
+            out_pitch_deg, out_yaw_deg, nullptr);
     }
 
 private:
@@ -1261,6 +1559,7 @@ private:
         (void)bot_ent;
         out.accepted = true;
         out.reject = SOLVE_OK;
+        out.hold_until_release = should_hold_offhand_threshold(in);
         // Compute Frag State-18 cook target: release when ps+0x34 <= (flight_t + cook_margin_s)
         if (in.def.cook_off_hold != 0u) {
             float cook_margin_s = in.skill_cook_margin_s;
@@ -1346,10 +1645,16 @@ private:
         };
 
 #ifndef OFFHAND_MUTANT_ALLOW_WALL_IN_FACE
+        // Rev 2 Fix 2 (Catch #3): coordinate pin-pull forward walk projection with threshold hold.
+        // Threshold-held throws brake within 0.15 s (no false SOLVE_REJ_SELF_HARM on 320-443 u doorway Frags),
+        // while moving open-field cookable Frags project 0.65 s of walk-in!
+        const bool will_hold = should_hold_offhand_threshold(in);
+        const float pin_pull_proj_s =
+            will_hold ? 0.15f : ((in.def.cook_off_hold != 0u) ? 0.65f : kSelfWalkProjS);
         const Vec3f self_proj{
-            in.eye.x + in.vel.x * kSelfWalkProjS,
-            in.eye.y + in.vel.y * kSelfWalkProjS,
-            in.eye.z + in.vel.z * kSelfWalkProjS,
+            in.eye.x + in.vel.x * pin_pull_proj_s,
+            in.eye.y + in.vel.y * pin_pull_proj_s,
+            in.eye.z + in.vel.z * pin_pull_proj_s,
         };
         const float d_now = detail::dist3(in.eye, det_pos);
         const float d_proj = detail::dist3(self_proj, det_pos);
@@ -1789,7 +2094,7 @@ OffhandSolveOut OffhandSolver::solve_throw(int bot_ent, const OffhandSolveIn& in
         return false;
     };
 
-    if (is_tactical_flash_conc && in.sky_exposure <= kSkyExposureHighArc && run_wall_banks()) {
+    if (is_tactical_flash_conc && effective_sky_exposure(in) <= kSkyExposureHighArc && run_wall_banks()) {
         return finalize_accept(bot_ent, in, out);
     }
 
@@ -1809,8 +2114,8 @@ OffhandSolveOut OffhandSolver::solve_throw(int bot_ent, const OffhandSolveIn& in
         }
     }
 
-    // Candidate 4: High lob arc when sky_exposure > 0.30 (Frag/Semtex/Smoke/EMP; tacticals skip if fuse too short)
-    if (in.sky_exposure > kSkyExposureHighArc && trace_budget_ok(out.traces_used)) {
+    // Candidate 4: High lob arc when effective_sky_exposure > 0.30 (both thrower AND target zone unroofed!)
+    if (effective_sky_exposure(in) > kSkyExposureHighArc && trace_budget_ok(out.traces_used)) {
         if (try_arc_candidate(in, in.target, 0.0f, true, ARC_HIGH_LOB, cb, out, last_rej)) {
             return finalize_accept(bot_ent, in, out);
         }
@@ -2170,6 +2475,7 @@ inline ThrowbackOut evaluate_throwback(const ThrowbackIn& in,
         }
     }
 
+#ifdef OFFHAND_MUTANT_THROWBACK_UPWARD_CEILING
     static constexpr float kFanDeg[5] = {0.0f, 45.0f, -45.0f, 105.0f, -105.0f};
     const float probe_d = 440.0f;
     const float blast_r = (in.missile.blast_radius_u > 32.0f) ? in.missile.blast_radius_u : 256.0f;
@@ -2223,6 +2529,27 @@ inline ThrowbackOut evaluate_throwback(const ThrowbackIn& in,
     out.aim_yaw = best_yaw;
     out.fuse_left_ms = in.ps.throwback_time_ms;
     return out;
+#else
+    // Rev 2 Fix 1 (Catch #6): reuse ceiling-aware 2-chord parabolic solver (0.0 / +8.0 deg)
+    // instead of hardcoded -18 deg straight ray (+105.3 u apex ceiling slam!).
+    OffhandWeaponDef tb_def = make_iw5_frag_def();
+    if (in.missile.blast_radius_u > 32.0f) tb_def.blast_radius_u = in.missile.blast_radius_u;
+    const detail::ParabolicDumpResult pr = detail::solve_parabolic_dump_fan(
+        in.eye, Vec3f{0.0f, 0.0f, 0.0f}, tb_def, base_yaw, kThrowbackMinClearU,
+        in.friendly_fire_on, in.allies, in.ally_count, trace_cb, 12u);
+
+    if (pr.best_clear_dist < kThrowbackMinClearU || !pr.safe) {
+        out.reject = TB_REJ_NO_SAFE_DIR;
+        return out;
+    }
+
+    out.should_throwback = true;
+    out.reject = TB_OK;
+    out.aim_pitch = pr.aim_pitch;
+    out.aim_yaw = pr.aim_yaw;
+    out.fuse_left_ms = in.ps.throwback_time_ms;
+    return out;
+#endif
 }
 
 // Helper to populate BotBodySlot::offhand_cmd directly from an accepted ThrowbackOut

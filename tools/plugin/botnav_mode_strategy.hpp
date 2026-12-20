@@ -402,7 +402,8 @@ struct WakeupTracker {
             !prev.ctf_own_flag_home && cur.ctf_own_flag_home) {
             bits |= WAKE_CTF_HOME_RETURNED;
         }
-        if ((cur.mode == MODE_KOTH || cur.mode == MODE_GRND
+        if ((cur.mode == MODE_KOTH || cur.mode == MODE_GRND ||
+             cur.mode == MODE_GTNW || cur.mode == MODE_ARENA
 #ifdef BOTNAV_GAME_T4
              || cur.mode == MODE_TWAR
 #endif
@@ -918,6 +919,20 @@ struct HillOut {
     float      anti_semtex_spread_u = 160.0f;
 };
 
+inline int koth_cap_limit(bool enemy_holds_hill, int team_size, bool battlefront_v1) noexcept {
+    if (battlefront_v1 && enemy_holds_hill) {
+#ifdef BRAIN_MUTANT_KOTH_ENEMY_CAP_STARVED
+        return (team_size >= 6) ? 3 : 2;
+#else
+        int lim = team_size / 2;
+        if (lim < 2) lim = 2;
+        if (lim > 5) lim = 5;
+        return lim;
+#endif
+    }
+    return (team_size >= 6) ? 3 : 2;
+}
+
 inline HillOut eval_hill_control(const HillInput& in) noexcept {
     HillOut out{};
 #ifndef MODE_STRAT_MUTANT_ACTIVE_WHEN_OFF
@@ -970,7 +985,10 @@ inline HillOut eval_hill_control(const HillInput& in) noexcept {
 #else
     if (in.can_respawn && !in.team_holds_hill &&
         ((in.mode == MODE_KOTH && in.enemy_holds_hill) || in.mode == MODE_DD)) {
-        if (in.mode == MODE_KOTH && in.team_rank >= 3u) {
+        const uint8_t breach_cap = in.battlefront_v1
+            ? static_cast<uint8_t>(koth_cap_limit(true, static_cast<int>(in.alive_teammates), true))
+            : 3u;
+        if (in.mode == MODE_KOTH && in.team_rank >= breach_cap) {
             out.action = HILL_OUTER_SLAYER;
             out.prefer_explosives = false;
             return out;

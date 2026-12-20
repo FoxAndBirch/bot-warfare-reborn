@@ -138,7 +138,7 @@ struct MenuDials {
     int steps_level = 100;         // bots_senses_steps_level (default 100; lower hears farther)
     int steps_quiet = 50;          // bots_senses_steps_quiet (default 50; 0 = Dead Silence silent)
     int steps_mask = 200;          // bots_senses_steps_mask (default 200 -> 0.50x under gunfire/blast)
-    int steps_mask_ms = 300;       // bots_senses_steps_mask_ms (default 300; min 300, blast min 600)
+    int steps_mask_ms = 300;       // bots_senses_steps_mask_ms (default 300; 0 = off, blast min 600)
     int gunfire_range = 2200;      // bots_senses_gunfire (default 2200)
     int silenced_range = 800;      // bots_senses_silenced (default 800 -> 520 u local ear; 0 = off)
     int nearmiss_range = 150;      // bots_senses_nearmiss (default 150 -> near-miss look radius)
@@ -182,7 +182,7 @@ struct MenuDials {
 #ifdef EAR_MUTANT_IGNORE_MASK_WINDOW_MS
         return kMaskShotMinMs;
 #else
-        return (steps_mask_ms < kMaskShotMinMs) ? kMaskShotMinMs : steps_mask_ms;
+        return (steps_mask_ms <= 0) ? 0 : steps_mask_ms;
 #endif
     }
 
@@ -274,7 +274,7 @@ public:
             const std::int32_t age = now_ms - ev.ms;
             if (age < 0) continue;
             const std::int32_t win = ev.is_explosion ? blast_win : shot_win;
-            if (age > win) continue;
+            if (win <= 0 || age > win) continue;
             const float dx = ev.origin.x - listener_origin.x;
             const float dy = ev.origin.y - listener_origin.y;
             const float dz = ev.origin.z - listener_origin.z;

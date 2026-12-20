@@ -69,7 +69,7 @@ enum class Type : std::uint8_t {
     BeliefDamage, BeliefClearKillboxes, BrainLivingCfg, BrainBuddyMeta, BeliefThreatCue,
     BrainSkillProfile, BrainPreset, BrainModeCtx, BrainCarrierPing, BrainHumanCtx,
     BrainNadeTempo, BrainUtilCtx, BrainOrdHitmarker, BrainVantageMask, BrainChokeCommit, GapEchelon,
-    BrainFloorProject, MoverPointStance, MoverAbortLink,
+    BrainFloorProject, BrainZoneOfPos, MoverPointStance, MoverAbortLink,
     BrainRouteSpread, BrainPlayObj, BrainClearRoute, BeliefStepSlice, BeliefWriteProb,
     Count
 };
@@ -94,7 +94,7 @@ constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNa
     "belief_damage", "belief_clear_killboxes", "brain_living_cfg", "brain_buddy_meta", "belief_threat_cue",
     "brain_skill_profile", "brain_preset", "brain_mode_ctx", "brain_carrier_ping", "brain_human_ctx",
     "brain_nade_tempo", "brain_util_ctx", "brain_ord_hitmarker", "brain_vantage_mask", "brain_choke_commit",
-    "gap_echelon", "brain_floor_project", "mover_point_stance", "mover_abort_link",
+    "gap_echelon", "brain_floor_project", "brain_zone_of_pos", "mover_point_stance", "mover_abort_link",
     "brain_route_spread", "brain_play_obj", "brain_clear_route", "belief_step_slice", "belief_write_prob"};
 
 using BrainVec = botbrain::Vec3f;
@@ -208,6 +208,7 @@ struct BrainDecide { std::int32_t ent = -1; botbrain::BotBrainIn in{}; };
 // Files from before sky guns have no sky, and no such line.
 struct Shot { bool hold = false, fire = false, sky = false; BrainVec from{}, to{}; std::uint8_t answer = 0; };
 struct BrainFloorProject { BrainVec in_pt{}; bool ok = false; BrainVec out_pt{}; };
+struct BrainZoneOfPos { BrainVec in_pt{}; std::uint8_t zone_id = botbrain::kNoZone; };
 struct BrainDecision { std::int32_t ent = -1; botbrain::BrainDecisionOut out{}; };
 struct BrainRoute { std::int32_t ent = -1; std::uint8_t role = 0; std::uint64_t checksum = 0; };
 struct BrainDrives { std::int32_t ent = -1, now_ms = 0; botbrain::BotDrivesView view{}; };
@@ -486,6 +487,9 @@ template <class V> constexpr void fields(V& v, BrainVantageMask& m) {
 }
 template <class V> constexpr void fields(V& v, BrainFloorProject& m) {
     v("in_pt", m.in_pt); v("ok", m.ok); v("out_pt", m.out_pt);
+}
+template <class V> constexpr void fields(V& v, BrainZoneOfPos& m) {
+    v("in_pt", m.in_pt); v("zone_id", m.zone_id);
 }
 template <class V> constexpr void fields(V& v, botbrain::ChokeReactOut& m) {
     v("kind", m.kind); v("death_zone", m.death_zone); v("from_zone", m.from_zone);
@@ -965,6 +969,8 @@ public:
         rec_->put(Type::Switch, Switch{"floor_project", floor_project_on()});
         rec_->put(Type::Switch, Switch{"battlefront_v1_core", battlefront_core_on()});
         rec_->put(Type::Switch, Switch{"battlefront_v1_flush", battlefront_flush_on()});
+        rec_->put(Type::Switch, Switch{"obj_tactics", obj_tactics_on()});
+        rec_->put(Type::Switch, Switch{"obj_tactics_zone", obj_tactics_on() && zone_of_pos_.fn != nullptr});
     }
 
     void on_map_init(const botnav::btz::BtzGraph* graph, const botnav::belief::BeliefEngine* belief,
@@ -1211,6 +1217,13 @@ public:
         note_switch("battlefront_v1_core", battlefront_core_on());
         note_switch("battlefront_v1_flush", battlefront_flush_on());
     }
+    void set_obj_tactics(bool v, botbrain::BrainEngine::ZoneOfPosFn zfn = nullptr, void* zuser = nullptr) noexcept {
+        fresh_ = false;
+        zone_of_pos_ = ZoneOfPos{this, zfn, zuser};
+        Base::set_obj_tactics(v, zfn ? &RecBrain::ask_zone_of_pos : nullptr, &zone_of_pos_);
+        note_switch("obj_tactics", obj_tactics_on());
+        note_switch("obj_tactics_zone", obj_tactics_on() && zfn != nullptr);
+    }
 #ifdef BOTNAV_GAME_T4
     void set_play_obj_mode(int mode) noexcept {
         fresh_ = false;
@@ -1334,6 +1347,11 @@ private:
         botbrain::BrainEngine::FloorProjectFn fn = nullptr;
         void* user = nullptr;
     };
+    struct ZoneOfPos {
+        RecBrain* self = nullptr;
+        botbrain::BrainEngine::ZoneOfPosFn fn = nullptr;
+        void* user = nullptr;
+    };
     static bool ask_floor_project(const botbrain::Vec3f& in_pt, botbrain::Vec3f& out_pt, void* user) noexcept {
         const FloorProj& fp = *static_cast<const FloorProj*>(user);
         const bool ok = fp.fn(in_pt, out_pt, fp.user);
@@ -1341,6 +1359,14 @@ private:
             fp.self->rec_->put(Type::BrainFloorProject, BrainFloorProject{in_pt, ok, ok ? out_pt : BrainVec{}});
         }
         return ok;
+    }
+    static std::uint8_t ask_zone_of_pos(const botbrain::Vec3f& in_pt, void* user) noexcept {
+        const ZoneOfPos& zp = *static_cast<const ZoneOfPos*>(user);
+        const std::uint8_t zi = zp.fn(in_pt, zp.user);
+        if (zp.self->on()) {
+            zp.self->rec_->put(Type::BrainZoneOfPos, BrainZoneOfPos{in_pt, zi});
+        }
+        return zi;
     }
     static botbrain::ShotLine ask(const botbrain::Vec3f& from, const botbrain::Vec3f& to, void* user) {
         const Line& l = *static_cast<const Line*>(user);
@@ -1375,6 +1401,7 @@ private:
     mutable std::array<bool, botbrain::kMaxBots> had_action_{};  // the last poll_action answer had an action
     Line retreat_{}, hold_{}, fire_{}, sky_{}, sky_shadow_{};
     FloorProj floor_proj_{};
+    ZoneOfPos zone_of_pos_{};
 };
 
 // ------------------------------------------------------------------------------------------------ The belief

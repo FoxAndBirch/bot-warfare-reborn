@@ -98,17 +98,27 @@ bool graceful_stop_server(uint32_t server_pid, uint32_t graceful_wait_ms = 2500,
     return kill_pid(server_pid, kill_wait_ms);
 }
 
+void log_host_problem(const SessionLayout& l, const std::string& msg) {
+    try {
+        std::error_code ec;
+        fs::create_directories(l.logs_keep_root, ec);
+        write_file_atomic(l.logs_keep_root / "last_start_problem.txt", timestamp_dir() + " " + msg + "\n");
+    } catch (...) {
+    }
+}
+
 // Cleans up first, so the popup's "failed" comes when the files are already out.
 int fail_before_server(const SessionLayout& l, const SessionRequest& req, const SessionMarker& marker,
                        const char* stage, std::string what, bool claim_no_server = true) {
-    const TakeOutReport rep = take_out(l, marker, l.logs_keep_root / timestamp_dir());
+    const bool keep_rec = request_has_newer_session_with_recipe(l.request_file, req.nonce, marker.recipe_name);
+    const TakeOutReport rep = take_out(l, marker, l.logs_keep_root / timestamp_dir(), 10, 200, keep_rec);
     if (!rep.errors.empty()) what += ". Cleanup problem: " + rep.errors.front();
     write_status(l, "failed", stage, claim_no_server ? no_server(what) : what, req.port, 0, req.nonce);
     return 1;
 }
 
-int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
-                const std::vector<std::string>* test_server_argv = nullptr) {
+int run_session_body(const fs::path& root, int port, uint32_t cli_game_pid,
+                     const std::vector<std::string>* test_server_argv, std::string* active_nonce_out = nullptr) {
     // Load request.json from storage/iw5/bwded/request.json
     const fs::path req_path = root / "storage" / "iw5" / "bwded" / "request.json";
     SessionRequest req;
@@ -118,6 +128,7 @@ int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
         write_status(fallback, "failed", "Request error", no_server(err), port, 0);
         return 1;
     }
+    if (active_nonce_out) *active_nonce_out = req.nonce;
     if (port > 0) req.port = port;
     if (cli_game_pid != 0) req.game_pid = cli_game_pid;
     if (req.recipe_name.empty()) {
@@ -129,11 +140,48 @@ int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
     apply_host_ini_overrides(host_cfg, &req);
     write_status(l, "staging", "Checking session files...", "", req.port, 0, req.nonce);
 
-    // Sweep any stale dead-host marker first
+    // Sweep any stale marker first - automatically, the player never cleans up by hand. If the last match's helper is
+    // still closing (packing a playtest report, waiting for its server), give it 30 s on a single verified handle
+    // (image name + creation time, zero PID-recycling TOCTOU), then end it: its kill-on-close job takes its server too.
     if (fs::exists(l.marker)) {
+        SessionMarker old;
+        if (read_marker(l.marker, &old) && old.host_pid != 0 && old.host_pid != GetCurrentProcessId()) {
+            HANDLE old_h = open_verified_session_process(
+                old.host_pid, old.host_start_ft, l.marker, SessionPidKind::kHost, PROCESS_TERMINATE);
+            if (old_h) {
+                write_status(l, "staging", "Waiting for the last bot match to close...", "", req.port, 0, req.nonce);
+                const auto wait_until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+                while (WaitForSingleObject(old_h, 0) == WAIT_TIMEOUT &&
+                       std::chrono::steady_clock::now() < wait_until) {
+                    SessionRequest live_req;
+                    if (parse_request_file(req_path, &live_req, nullptr) && request_stops_session(live_req, req.nonce)) {
+                        CloseHandle(old_h);
+                        write_status(l, "failed", "Cancelled", no_server("cancelled by user"), req.port, 0, req.nonce);
+                        return 1;
+                    }
+                    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+                }
+                if (WaitForSingleObject(old_h, 0) == WAIT_TIMEOUT) {
+                    kill_verified_handle(old_h, 5000);
+                }
+                CloseHandle(old_h);
+            }
+        }
+    }
+    if (fs::exists(l.marker)) {
+        // A few passes: a file can stay locked for a moment (server exiting, antivirus scan).
         std::string sweep_msg;
-        if (!sweep_root(root, &sweep_msg)) {
-            write_status(l, "failed", "Previous session still active", sweep_msg, req.port, 0, req.nonce);
+        bool swept = false;
+        for (int pass = 0; pass < 3 && !swept; ++pass) {
+            if (pass > 0) std::this_thread::sleep_for(std::chrono::seconds(1));
+            swept = sweep_root(root, &sweep_msg, 10, 200, req.recipe_name);
+        }
+        if (!swept) {
+            // The popup is for the player. The technical reason goes to a file for bug reports.
+            log_host_problem(l, sweep_msg);
+            write_status(l, "failed", "Previous session still active",
+                         "The last bot match is still closing. Press Start again in a few seconds",
+                         req.port, 0, req.nonce);
             return 1;
         }
     }
@@ -170,6 +218,7 @@ int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
         return fail_before_server(l, req, marker, "Could not start server", err, never_created);
     }
     marker.server_pid = server_pid;
+    marker.server_start_ft = get_pid_creation_ft(server_pid);
     marker.steps.push_back("spawned server pid " + std::to_string(server_pid));
     write_marker(l, marker);
 
@@ -218,9 +267,16 @@ int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
         kill_pid(server_pid, 5000);
         if (job) CloseHandle(job);
         if (!host_cfg.blackbox_keep_dir.empty()) {
-            archive_blackbox_session(l, host_cfg.blackbox_keep_dir, req.map_name);
+            try {
+                archive_blackbox_session(l, host_cfg.blackbox_keep_dir, req.map_name);
+            } catch (const std::exception& e) {
+                log_host_problem(l, std::string("archive_blackbox_session failed: ") + e.what());
+            } catch (...) {
+                log_host_problem(l, "archive_blackbox_session failed: unknown exception");
+            }
         }
-        take_out(l, marker, l.logs_keep_root / timestamp_dir());
+        const bool keep_rec = request_has_newer_session_with_recipe(req_path, req.nonce, marker.recipe_name);
+        take_out(l, marker, l.logs_keep_root / timestamp_dir(), 10, 200, keep_rec);
         prune_old_log_dirs(l.logs_keep_root);
         // Report "failed" AFTER take_out() completes so the shim never sees "failed" while staged files remain.
         write_status(l, "failed", "Server boot failed", err, req.port, 0, req.nonce);
@@ -250,23 +306,41 @@ int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
     }
     if (job) CloseHandle(job);
 
+    // Optional extras. They must never stop the clean-up below: an uncaught exception here (bad_alloc while packing a
+    // long match's playtest trace in this 32-bit process) aborted the host and left the session staged (2026-12-19).
     if (req.playtest_feedback) {
-        PackReportOptions ropts;
-        ropts.trace_dir = l.trace_dir;
-        ropts.demo_path = find_recent_theater_demo(l.storage, fs::path(req.game_dir), session_start_ft);
-        ropts.map_name = req.map_name;
-        ropts.gametype = req.gametype;
-        ropts.fs_game = req.fs_game;
-        ropts.glog_text = read_session_glog(l);
-        ropts.botnav_log_text = read_botnav_logs(l, server_pid);
-        ropts.bot_dvars = req.bot_dvars;
-        pack_playtest_report(ropts);
+        try {
+            PackReportOptions ropts;
+            ropts.trace_dir = l.trace_dir;
+            ropts.demo_path = find_recent_theater_demo(l.storage, fs::path(req.game_dir), session_start_ft);
+            ropts.map_name = req.map_name;
+            ropts.gametype = req.gametype;
+            ropts.fs_game = req.fs_game;
+            ropts.glog_text = read_session_glog(l);
+            ropts.botnav_log_text = read_botnav_logs(l, server_pid);
+            ropts.bot_dvars = req.bot_dvars;
+            const PackReportResult pr = pack_playtest_report(ropts);
+            if (!pr.ok && !pr.error.empty()) {
+                log_host_problem(l, "pack_playtest_report failed: " + pr.error);
+            }
+        } catch (const std::exception& e) {
+            log_host_problem(l, std::string("pack_playtest_report exception: ") + e.what());
+        } catch (...) {
+            log_host_problem(l, "pack_playtest_report exception: unknown");
+        }
     }
     if (!host_cfg.blackbox_keep_dir.empty()) {
-        archive_blackbox_session(l, host_cfg.blackbox_keep_dir, req.map_name);
+        try {
+            archive_blackbox_session(l, host_cfg.blackbox_keep_dir, req.map_name);
+        } catch (const std::exception& e) {
+            log_host_problem(l, std::string("archive_blackbox_session exception: ") + e.what());
+        } catch (...) {
+            log_host_problem(l, "archive_blackbox_session exception: unknown");
+        }
     }
 
-    const TakeOutReport rep = take_out(l, marker, l.logs_keep_root / timestamp_dir());
+    const bool keep_rec = request_has_newer_session_with_recipe(req_path, req.nonce, marker.recipe_name);
+    const TakeOutReport rep = take_out(l, marker, l.logs_keep_root / timestamp_dir(), 10, 200, keep_rec);
     prune_old_log_dirs(l.logs_keep_root);
     if (!rep.errors.empty()) {
         write_status(l, "failed", "Cleanup had errors", rep.errors.front(), req.port, 0, req.nonce);
@@ -279,6 +353,52 @@ int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
     }
     write_status(l, "clean", "Session cleaned up", "", req.port, 0, req.nonce);
     return 0;
+}
+
+// Last line of defence: whatever throws inside a session, the staged files still come out (sweep_root accepts this
+// process's own marker) and the popup gets a plain answer instead of a stuck "Starting...".
+int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
+                const std::vector<std::string>* test_server_argv = nullptr) {
+    std::string what;
+    std::string my_nonce;
+    try {
+        return run_session_body(root, port, cli_game_pid, test_server_argv, &my_nonce);
+    } catch (const std::exception& e) {
+        what = e.what();
+    } catch (...) {
+        what = "unknown exception";
+    }
+    const fs::path req_path = root / "storage" / "iw5" / "bwded" / "request.json";
+    SessionRequest live_req;
+    const bool has_live_req = parse_request_file(req_path, &live_req, nullptr);
+    const bool newer_active = has_live_req && !live_req.stop_requested && !live_req.nonce.empty() &&
+                              !my_nonce.empty() && live_req.nonce != my_nonce;
+    const std::string keep_recipe_name = newer_active
+        ? (live_req.recipe_name.empty() ? ("bw_session_" + std::to_string(live_req.port)) : live_req.recipe_name)
+        : std::string();
+
+    bool swept = false;
+    std::string sweep_msg;
+    try {
+        swept = sweep_root(root, &sweep_msg, 10, 200, keep_recipe_name);
+    } catch (...) {
+        sweep_msg = "sweep threw";
+    }
+    try {
+        const int p = port > 0 ? port : live_req.port;
+        const SessionLayout l = make_layout(root, p, live_req.map_name.empty() ? "mp_dome" : live_req.map_name,
+                                            "bw_session_" + std::to_string(p), live_req.fs_game);
+        log_host_problem(l, "host exception: " + what + "; " + sweep_msg);
+        if (!newer_active) {
+            const std::string msg = swept
+                ? "The bot server helper hit an error and cleaned up. Press Start again"
+                : "The bot server helper hit an error. Press Start again in a few seconds";
+            write_status(l, "failed", "Bot server helper error", msg, p, 0,
+                         my_nonce.empty() ? live_req.nonce : my_nonce);
+        }
+    } catch (...) {
+    }
+    return 1;
 }
 
 int run_fake_server(int sleep_ms, const fs::path& ready_root, int port, const std::string& map_name,
@@ -642,15 +762,27 @@ int run_selftest() {
         check("c5-queue-lock-refused", !ok && err.find("queue.lock") != std::string::npos, err);
     }
 
-    // Case 6: bots_manage_fill = 18 clamped to 17 (F4 catch) + tick defaults/overrides
+    // Case 6: bots_manage_fill clamping (mode 0 Total Players allows 18 -> 17 bots + human;
+    // mode 1 Fixed Bots clamps 18 -> 17) + tick defaults/overrides
     {
         SessionRequest req;
         req.port = 27500; req.map_name = "mp_paris"; req.gametype = "war"; req.recipe_name = "bw_session_27500";
         req.bot_dvars["bots_manage_fill"] = "18";
-        bool clamped = false;
-        const std::string cfg_notick = render_session_cfg(req, /*has_tick=*/false, &clamped);
-        check("c6-fill-18-clamped-17",
-              clamped && cfg_notick.find("set bots_manage_fill \"17\"") != std::string::npos &&
+        bool clamped_total = false;
+        const std::string cfg_total18 = render_session_cfg(req, /*has_tick=*/false, &clamped_total);
+
+        req.bot_dvars["bots_manage_fill"] = "19";
+        bool clamped_total19 = false;
+        const std::string cfg_total19 = render_session_cfg(req, /*has_tick=*/false, &clamped_total19);
+
+        req.bot_dvars["bots_manage_fill_mode"] = "1";
+        req.bot_dvars["bots_manage_fill"] = "18";
+        bool clamped_fixed = false;
+        const std::string cfg_notick = render_session_cfg(req, /*has_tick=*/false, &clamped_fixed);
+        check("c6-fill-18-mode-aware-clamp",
+              !clamped_total && cfg_total18.find("set bots_manage_fill \"18\"") != std::string::npos &&
+              clamped_total19 && cfg_total19.find("set bots_manage_fill \"18\"") != std::string::npos &&
+              clamped_fixed && cfg_notick.find("set bots_manage_fill \"17\"") != std::string::npos &&
               cfg_notick.find("bots_step_ms") == std::string::npos);
 
         const std::string cfg_tick = render_session_cfg(req, /*has_tick=*/true);
@@ -665,7 +797,7 @@ int run_selftest() {
               cfg_override.find("set bots_step_ms \"3\"") == std::string::npos);
     }
 
-    // Case 7: Modified recipe sha256 left untouched on take_out
+    // Case 7: Modified recipe left in place on take_out, and it does NOT block (no error, marker removed)
     {
         const fs::path r = tmp / "c7";
         make_fake_root(r);
@@ -678,9 +810,60 @@ int run_selftest() {
         stage_session(l, req, mf, &mark, &err);
         write_file_atomic(l.recipe, "user-edited-recipe");
         const TakeOutReport rep = take_out(l, mark, {}, 2, 10);
-        check("c7-modified-recipe-preserved",
-              !rep.errors.empty() && fs::exists(l.recipe) && fs::exists(l.marker),
+        std::string txt;
+        read_file_text(l.recipe, &txt);
+        check("c7-modified-recipe-preserved-not-blocking",
+              rep.errors.empty() && txt == "user-edited-recipe" && !fs::exists(l.marker),
               rep.errors.empty() ? "" : rep.errors.front());
+    }
+
+    // Case 7b: stale marker whose recipe has the SAME bytes as the new click's: the sweep for the new session must
+    // keep the new session's recipe (keep_recipe_name), not delete it as the old session's.
+    {
+        const fs::path r = tmp / "c7b";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        write_file_atomic(l.recipe, "same-rules");
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, req, &mf, &err);
+        stage_session(l, req, mf, &mark, &err);
+        mark.host_pid = 999999;  // dead host
+        mark.server_pid = 0;
+        write_marker(l, mark);
+        std::string msg;
+        const bool ok = sweep_root(r, &msg, 2, 10, "bw_session_27500");
+        check("c7b-sweep-keeps-new-sessions-recipe",
+              ok && fs::exists(l.recipe) && !fs::exists(l.marker) && !fs::exists(l.dll) && !fs::exists(l.script), msg);
+    }
+
+    // Case 7c: player edited bots.txt after staging: sweep completes, his edit stays, his old file is kept aside,
+    // and the next session can back up again (no leftover bots.txt.bwded-bak).
+    {
+        const fs::path r = tmp / "c7c";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        req.random_names = true;
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        write_file_atomic(l.bots_txt, "Alice\nBob\n");
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, req, &mf, &err);
+        const bool staged = stage_session(l, req, mf, &mark, &err);
+        write_file_atomic(l.bots_txt, "Edited\n");
+        const TakeOutReport rep = take_out(l, mark, {}, 2, 10);
+        std::string now_txt, aside_txt;
+        read_file_text(l.bots_txt, &now_txt);
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(l.storage, ec)) {
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind("bots.txt.bwded-bak.", 0) == 0) read_file_text(e.path(), &aside_txt);
+        }
+        check("c7c-edited-bots-txt-not-blocking",
+              staged && rep.errors.empty() && now_txt == "Edited\n" && aside_txt == "Alice\nBob\n" &&
+              !fs::exists(l.bots_txt_bak) && !fs::exists(l.marker),
+              rep.errors.empty() ? err : rep.errors.front());
     }
 
     // Case 8: Locked adapter prevents botnav.dll deletion (I17)
@@ -802,10 +985,10 @@ int run_selftest() {
         return false;
     };
 
-    auto root_has_zero_staged = [&](const SessionLayout& l) -> bool {
+    auto root_has_zero_staged = [&](const SessionLayout& l, bool allow_recipe = false) -> bool {
         return !fs::exists(l.script) && !fs::exists(l.hold_script) && !fs::exists(l.dll) && !fs::exists(l.dll_held) &&
                !fs::exists(l.tick_dll) && !fs::exists(l.tick_dll_held) && !fs::exists(l.marker) &&
-               !fs::exists(l.cfg) && !fs::exists(l.recipe) && !fs::exists(l.data_dir) &&
+               !fs::exists(l.cfg) && (allow_recipe || !fs::exists(l.recipe)) && !fs::exists(l.data_dir) &&
                !fs::exists(l.nav_switch) && !fs::exists(l.tick_dir) && !fs::exists(l.bots_txt_bak);
     };
 
@@ -1025,6 +1208,233 @@ int run_selftest() {
         check("c27-popup-text", text == "FAILED: Damaged file: data/mp_courtyard_ss.bnm1. No server was started." &&
               sanitize_cfg_value(text) == text && text.find("normal match") == std::string::npos,
               text + " (" + std::to_string(text.size()) + " characters)");
+    }
+
+    // Case 13b (2026-12-19 owner bug): the last session's host died without cleaning up, then the player clicks Start.
+    // The shim saves the new rules over admin/bw_session_<port>.dsr BEFORE the host sweeps. The old build refused
+    // forever with "sweep incomplete: recipe sha256 mismatch". Now the sweep passes and the session goes on to boot
+    // (the fake server exits at once, so it fails later with "exited during boot" - past the sweep).
+    {
+        const fs::path r = tmp / "c13b";
+        make_fake_root(r);
+        const int p = 27500;
+        SessionRequest old_req;
+        old_req.port = p; old_req.map_name = "mp_paris"; old_req.gametype = "dom";
+        old_req.recipe_name = "bw_session_27500";
+        const SessionLayout l = make_layout(r, p, "mp_paris", "bw_session_27500");
+        write_file_atomic(l.recipe, "old-match-rules");
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, old_req, &mf, &err);
+        stage_session(l, old_req, mf, &mark, &err);
+        mark.host_pid = 999999;  // the crashed host
+        mark.server_pid = 0;
+        write_marker(l, mark);
+        write_click(r, p, "mp_paris", "n13b", false);  // new rules saved over the recipe, then request.json
+        const std::vector<std::string> fake_argv = {self_exe, "--fake-server", "150"};
+        const int rc = run_session(r, p, 0, &fake_argv);
+        std::string st_txt; JsonVal st_j;
+        read_file_text(l.status_file, &st_txt);
+        json_parse(st_txt, &st_j);
+        const std::string e = st_j.str_or("error");
+        check("c13b-stale-marker-plus-new-recipe-does-not-brick",
+              rc != 0 && e.find("exited during boot") != std::string::npos &&
+              e.find("sweep") == std::string::npos && root_has_zero_staged(l),
+              e);
+    }
+
+    // Case 13c: damaged marker -> set aside, every staged file still comes out, no refusal.
+    {
+        const fs::path r = tmp / "c13c";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, req, &mf, &err);
+        stage_session(l, req, mf, &mark, &err);
+        write_file_atomic(l.marker, "{\"port\": 27500, \"steps\": [\"plac");  // torn write
+        std::string msg;
+        const bool ok = sweep_root(r, &msg, 2, 10);
+        check("c13c-unreadable-marker-recovers",
+              ok && !fs::exists(l.marker) && !fs::exists(l.dll) && !fs::exists(l.script) &&
+              !fs::exists(l.data_dir) && root_has_zero_staged(l), msg);
+    }
+
+    // Case 13d: recycled pids (legacy marker without *_start_ft). The marker names a host and a server pid that now
+    // belong to a process started AFTER the marker was written. The sweep must neither refuse nor kill that process.
+    {
+        const fs::path r = tmp / "c13d";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, req, &mf, &err);
+        stage_session(l, req, mf, &mark, &err);
+        uint32_t stranger = 0;
+        std::string sp_err;
+        spawn_hidden({self_exe, "--fake-server", "8000"}, r, nullptr, &stranger, &sp_err);
+        mark.host_pid = stranger;
+        mark.host_start_ft = 0;
+        mark.server_pid = stranger;
+        mark.server_start_ft = 0;
+        write_marker(l, mark);
+        std::error_code ec;
+        fs::last_write_time(l.marker, fs::file_time_type::clock::now() - std::chrono::seconds(30), ec);
+        std::string msg;
+        const bool ok = sweep_root(r, &msg, 2, 10);
+        const bool stranger_alive = pid_alive(stranger);
+        if (stranger != 0) kill_pid(stranger, 3000);
+        check("c13d-recycled-pid-not-waited-not-killed",
+              stranger != 0 && ok && stranger_alive && !fs::exists(l.marker) && root_has_zero_staged(l),
+              msg + (ec ? " (mtime: " + ec.message() + ")" : ""));
+    }
+
+    // Case 13e: a bots.txt backup left by an older session must pass preflight AND stage_session without blocking.
+    {
+        const fs::path r = tmp / "c13e";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        req.random_names = true;
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        write_file_atomic(l.bots_txt, "Alice\n");
+        write_file_atomic(l.bots_txt_bak, "OlderBackup\n");
+        Manifest mf; SessionMarker mark; std::string err;
+        const bool pre_ok = preflight(l, req, &mf, &err);
+        const bool staged = pre_ok && stage_session(l, req, mf, &mark, &err);
+        const TakeOutReport rep = staged ? take_out(l, mark, {}, 2, 10) : TakeOutReport{};
+        std::string now_txt, older_txt;
+        read_file_text(l.bots_txt, &now_txt);
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(l.storage, ec)) {
+            if (e.path().filename().string().rfind("bots.txt.bwded-bak.", 0) == 0) read_file_text(e.path(), &older_txt);
+        }
+        check("c13e-stale-bots-backup-not-blocking",
+              pre_ok && staged && rep.errors.empty() && now_txt == "Alice\n" && older_txt == "OlderBackup\n" &&
+              !fs::exists(l.bots_txt_bak),
+              !pre_ok ? ("preflight: " + err) : (staged ? (rep.errors.empty() ? "" : rep.errors.front()) : err));
+    }
+
+    // Case 13f: exact start_ft guard + image-name check. Even if marker mtime is in the future (clock jump or fast
+    // PID reuse within 1 s), a mismatched creation FILETIME is never treated as our session and never killed.
+    {
+        const fs::path r = tmp / "c13f";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, req, &mf, &err);
+        stage_session(l, req, mf, &mark, &err);
+        uint32_t stranger = 0;
+        std::string sp_err;
+        spawn_hidden({self_exe, "--fake-server", "8000"}, r, nullptr, &stranger, &sp_err);
+        const uint64_t real_ft = get_pid_creation_ft(stranger);
+        mark.host_pid = stranger;
+        mark.host_start_ft = (real_ft > 1000) ? (real_ft - 1000) : 1;
+        mark.server_pid = stranger;
+        mark.server_start_ft = (real_ft > 2000) ? (real_ft - 2000) : 2;
+        write_marker(l, mark);
+        std::error_code ec;
+        fs::last_write_time(l.marker, fs::file_time_type::clock::now() + std::chrono::seconds(60), ec);
+        std::string msg;
+        const bool ok = sweep_root(r, &msg, 2, 10);
+        const bool stranger_alive = pid_alive(stranger);
+        if (stranger != 0) kill_pid(stranger, 3000);
+        const bool img_ok = image_matches_session_kind("bwded-host.exe", SessionPidKind::kHost) &&
+                            !image_matches_session_kind("chrome.exe", SessionPidKind::kHost) &&
+                            !image_matches_session_kind("plutonium-bootstrapper-win32.exe", SessionPidKind::kHost) &&
+                            image_matches_session_kind("plutonium-bootstrapper-win32.exe", SessionPidKind::kServer) &&
+                            !image_matches_session_kind("chrome.exe", SessionPidKind::kServer);
+        check("c13f-exact-start-ft-and-image-guard",
+              stranger != 0 && real_ft != 0 && ok && stranger_alive && img_ok &&
+              !fs::exists(l.marker) && root_has_zero_staged(l), msg);
+    }
+
+    // Case 13g: unreadable marker + locked botnav.dll + non-27500 port + leftover bots.txt.bwded-bak.
+    // Pass 1 fails on locked DLL and MUST keep the marker on disk; Pass 2 after unlock sweeps port 27501 files,
+    // moves bots.txt.bwded-bak aside, moves the unreadable marker aside, and preflight on 27501 passes.
+    {
+        const fs::path r = tmp / "c13g";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27501; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27501";
+        req.random_names = true;
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        write_file_atomic(l.bots_txt, "OwnerBot\n");
+        Manifest mf; SessionMarker mark; std::string err;
+        const bool p0 = preflight(l, req, &mf, &err);
+        const bool s0 = p0 && stage_session(l, req, mf, &mark, &err);
+        write_file_atomic(l.marker, "{\"port\": 27501, \"broken");
+        HANDLE lock_h = CreateFileW(l.dll.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+        std::string msg1, msg2;
+        const bool ok1 = sweep_root(r, &msg1, 1, 10);
+        const bool marker_kept_on_fail = fs::exists(l.marker);
+        if (lock_h != INVALID_HANDLE_VALUE) CloseHandle(lock_h);
+        const bool ok2 = sweep_root(r, &msg2, 2, 10);
+        Manifest mf2; std::string err2;
+        const bool pre_after = preflight(l, req, &mf2, &err2);
+        std::string bak_aside;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(l.storage, ec)) {
+            if (e.path().filename().string().rfind("bots.txt.bwded-bak.", 0) == 0) read_file_text(e.path(), &bak_aside);
+        }
+        check("c13g-unreadable-marker-retry-port27501-and-bak",
+              p0 && s0 && lock_h != INVALID_HANDLE_VALUE && !ok1 && marker_kept_on_fail &&
+              ok2 && !fs::exists(l.marker) && !fs::exists(l.nav_switch) && !fs::exists(l.cfg) &&
+              !fs::exists(l.bots_txt_bak) && bak_aside == "OwnerBot\n" && pre_after,
+              !pre_after ? ("preflight2: " + err2) : (msg1 + " / " + msg2));
+    }
+
+    // Case 13h: changed session_<port>.cfg header is preserved aside rather than blocking preflight forever.
+    {
+        const fs::path r = tmp / "c13h";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, req, &mf, &err);
+        stage_session(l, req, mf, &mark, &err);
+        write_file_atomic(l.cfg, "// user custom cfg\nset sv_hostname \"mine\"\n");
+        const TakeOutReport rep = take_out(l, mark, {}, 2, 10);
+        Manifest mf2; std::string err2;
+        const bool pre_after = preflight(l, req, &mf2, &err2);
+        std::string saved_cfg;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(l.session_dir, ec)) {
+            if (e.path().filename().string().rfind("session_27500.cfg.changed.", 0) == 0) {
+                read_file_text(e.path(), &saved_cfg);
+            }
+        }
+        check("c13h-changed-session-cfg-moved-aside-not-blocking",
+              rep.errors.empty() && !fs::exists(l.marker) && !fs::exists(l.cfg) &&
+              saved_cfg.find("user custom cfg") != std::string::npos && pre_after,
+              !pre_after ? ("preflight2: " + err2) : (rep.errors.empty() ? "" : rep.errors.front()));
+    }
+
+    // Case 13i: a still-closing older host does not delete an identical recipe saved by a newer active session.
+    {
+        const fs::path r = tmp / "c13i";
+        make_fake_root(r);
+        SessionRequest req;
+        req.port = 27500; req.map_name = "mp_paris"; req.gametype = "dom"; req.recipe_name = "bw_session_27500";
+        const SessionLayout l = make_layout(r, req.port, req.map_name, req.recipe_name);
+        write_file_atomic(l.recipe, "identical-rules");
+        Manifest mf; SessionMarker mark; std::string err;
+        preflight(l, req, &mf, &err);
+        stage_session(l, req, mf, &mark, &err);
+        write_test_req(r, 27500, "new-session-2", 0, false);
+        const bool newer_same = request_has_newer_session_with_recipe(l.request_file, "old-session-1", "bw_session_27500");
+        const bool same_nonce = request_has_newer_session_with_recipe(l.request_file, "new-session-2", "bw_session_27500");
+        const TakeOutReport rep = take_out(l, mark, {}, 2, 10, newer_same);
+        write_test_req(r, 27500, "new-session-2", 0, true);
+        const bool stopped_req = request_has_newer_session_with_recipe(l.request_file, "old-session-1", "bw_session_27500");
+        check("c13i-closing-host-keeps-newer-sessions-identical-recipe",
+              newer_same && !same_nonce && !stopped_req && rep.errors.empty() &&
+              fs::exists(l.recipe) && !fs::exists(l.marker),
+              rep.errors.empty() ? "" : rep.errors.front());
     }
 
     // Case 13 (S2): Server killed / exits mid-boot -> failed status + 0 leftovers
@@ -1380,10 +1790,15 @@ int run_selftest() {
         const TakeOutReport rep = take_out(l, mark, {}, 2, 10);
         std::string cur_txt;
         read_file_text(l.bots_txt, &cur_txt);
+        // Never clobbered, original kept aside, and (2026-12-19) it no longer blocks every later session.
+        std::string aside_sha;
+        std::error_code ec;
+        for (const auto& e : fs::directory_iterator(l.storage, ec)) {
+            if (e.path().filename().string().rfind("bots.txt.bwded-bak.", 0) == 0) aside_sha = sha256_file(e.path());
+        }
         check("c20-s7-external-bots-txt-edit-preserved",
-              !rep.errors.empty() && cur_txt == ext_edit &&
-              fs::exists(l.bots_txt_bak) && sha256_file(l.bots_txt_bak) == orig_sha &&
-              fs::exists(l.marker),
+              rep.errors.empty() && cur_txt == ext_edit && !fs::exists(l.bots_txt_bak) && aside_sha == orig_sha &&
+              !fs::exists(l.marker),
               rep.errors.empty() ? "" : rep.errors.front());
     }
 
@@ -1718,6 +2133,40 @@ int run_selftest() {
               lines2[0] == "LobbyFirst" && lines2[1] == "LobbySecond" &&
               rep2.errors.empty() && sha256_file(l.bots_txt) == orig_sha,
               err2);
+
+        // 30c: random_names=false with 18-name custom bots.txt (incl. fox/cat handles) stages ZERO generated names
+        const std::vector<std::string> custom18 = {
+            "AlphaOne", "BravoTwo", "Charlie3", "DeltaFour", "EchoFive", "GolfSix",
+            "Hotel7", "India8", "Juliet9", "Kilo10", "Lima11", "Mike12",
+            "Oscar13", "Papa14", "Quebec15", "Romeo16", "FoxHound", "BlackCat",
+        };
+        std::set<std::string> custom18_set;
+        std::ostringstream custom18_ss;
+        for (const auto& nm : custom18) {
+            custom18_set.insert(ascii_lower(nm));
+            custom18_ss << nm << "\n";
+        }
+        write_file_atomic(l.bots_txt, custom18_ss.str());
+        const std::string custom18_sha = sha256_file(l.bots_txt);
+        SessionRequest req3 = req;
+        req3.random_names = false;
+        req3.lobby_bots = {"AlphaOne|regular|15|0", "FoxHound|veteran|42|1", "Romeo16|casual|8|0"};
+        SessionMarker mark3;
+        std::string err3;
+        const bool staged3 = preflight(l, req3, &mf, &err3) && stage_session(l, req3, mf, &mark3, &err3);
+        std::string staged_bots3;
+        read_file_text(l.bots_txt, &staged_bots3);
+        const auto lines3 = parse_bots_txt_lines(staged_bots3);
+        bool all_from_owner = (lines3.size() == 18);
+        for (const auto& nm : lines3) {
+            if (custom18_set.find(ascii_lower(nm)) == custom18_set.end()) all_from_owner = false;
+        }
+        const TakeOutReport rep3 = take_out(l, mark3, {}, 2, 10);
+        check("c30c-random-off-full-owner-pool-zero-generated",
+              staged3 && all_from_owner &&
+              lines3[0] == "AlphaOne" && lines3[1] == "FoxHound" && lines3[2] == "Romeo16" &&
+              rep3.errors.empty() && sha256_file(l.bots_txt) == custom18_sha,
+              err3);
     }
 
     // Case 31 (Custom Maps): custom maps (hyphenated mp_nuketown-v2, non-hanging unbaked map,
@@ -1894,7 +2343,8 @@ int run_selftest() {
         write_test_req(r, 27562, "n32b_newer", 0, false);
         JsonVal fail_st;
         const bool reached_failed = wait_status_state(l.status_file, "failed", 6000, &fail_st);
-        const bool clean_when_failed = reached_failed && root_has_zero_staged(l);
+        const bool clean_when_failed = reached_failed && root_has_zero_staged(l, /*allow_recipe=*/true) &&
+                                       fs::exists(l.recipe);
         host_thr.join();
         check("c32b-boot-superseded-cleans-before-failed-status",
               reached_loading && reached_failed && clean_when_failed && session_rc != 0 &&
@@ -1993,6 +2443,86 @@ int run_selftest() {
               !no_files_res.archived && !fs::exists(empty_keep) &&
               mod_res.archived && mod_res.glog_count == 1 &&
               fs::exists(mod_keep / "20261207_140102_mp_paris" / "bwded_27565.log"));
+
+        // 33d. Swept session archives .bbox.jsonl + .stuck.txt + bwded_<port>.log BEFORE take_out() removes them.
+        {
+            const fs::path sw_root = c33 / "sweep_arch_root";
+            const fs::path sw_keep = c33 / "sweep_arch_keep";
+            make_fake_root(sw_root);
+            write_file_atomic(sw_root / "plugins" / "bwded" / "host.ini",
+                "playtest_feedback=1\n"
+                "blackbox_keep_dir=" + sw_keep.generic_string() + "\n");
+            SessionRequest sw_req;
+            sw_req.port = 27568;
+            sw_req.map_name = "mp_terminal_cls";
+            sw_req.gametype = "koth";
+            sw_req.recipe_name = "bw_session_27568";
+            sw_req.playtest_feedback = true;
+            const SessionLayout sw_l = make_layout(sw_root, sw_req.port, sw_req.map_name, sw_req.recipe_name);
+            Manifest sw_mf;
+            SessionMarker sw_mark;
+            std::string sw_err;
+            const bool sw_pre = preflight(sw_l, sw_req, &sw_mf, &sw_err);
+            const bool sw_stg = sw_pre && stage_session(sw_l, sw_req, sw_mf, &sw_mark, &sw_err);
+            sw_mark.host_pid = 999999;  // dead host
+            sw_mark.server_pid = 0;
+            write_marker(sw_l, sw_mark);
+            write_file_atomic(sw_l.trace_dir / "mp_terminal_cls-1-1-001.bbox.jsonl", "{\"k\":\"head\"}\n");
+            write_file_atomic(sw_l.trace_dir / "mp_terminal_cls-1-1-001.stuck.txt", "stuck sweep sample\n");
+            write_file_atomic(sw_l.glog_path, "  0:00 InitGame\n");
+
+            std::string sw_msg;
+            const bool sw_ok = sweep_root(sw_root, &sw_msg, 2, 10);
+            bool found_bbox = false, found_stuck = false, found_glog = false;
+            if (fs::is_directory(sw_keep, ec)) {
+                for (const auto& e : fs::directory_iterator(sw_keep, ec)) {
+                    if (!e.is_directory(ec)) continue;
+                    const std::string dn = e.path().filename().string();
+                    if (dn.find("_mp_terminal_cls") == std::string::npos) continue;
+                    found_bbox = fs::is_regular_file(e.path() / "mp_terminal_cls-1-1-001.bbox.jsonl", ec);
+                    found_stuck = fs::is_regular_file(e.path() / "mp_terminal_cls-1-1-001.stuck.txt", ec);
+                    found_glog = fs::is_regular_file(e.path() / "bwded_27568.log", ec);
+                }
+            }
+            check("c33d-sweep-archives-blackbox",
+                  sw_stg && sw_ok && !fs::exists(sw_l.marker) && !fs::exists(sw_l.trace_dir) &&
+                  found_bbox && found_stuck && found_glog,
+                  sw_msg);
+        }
+
+        // 33e. Known-bad unwritable blackbox_keep_dir (regular file blocking dir creation) never blocks sweep_root().
+        {
+            const fs::path bad_root = c33 / "sweep_badkeep_root";
+            const fs::path bad_keep_file = c33 / "blocked_keep_file";
+            make_fake_root(bad_root);
+            write_file_atomic(bad_keep_file, "i am a file, not a dir\n");
+            write_file_atomic(bad_root / "plugins" / "bwded" / "host.ini",
+                "playtest_feedback=1\n"
+                "blackbox_keep_dir=" + bad_keep_file.generic_string() + "\n");
+            SessionRequest bad_req;
+            bad_req.port = 27569;
+            bad_req.map_name = "mp_dome";
+            bad_req.gametype = "dom";
+            bad_req.recipe_name = "bw_session_27569";
+            bad_req.playtest_feedback = true;
+            const SessionLayout bad_l = make_layout(bad_root, bad_req.port, bad_req.map_name, bad_req.recipe_name);
+            Manifest bad_mf;
+            SessionMarker bad_mark;
+            std::string bad_err;
+            const bool bad_pre = preflight(bad_l, bad_req, &bad_mf, &bad_err);
+            const bool bad_stg = bad_pre && stage_session(bad_l, bad_req, bad_mf, &bad_mark, &bad_err);
+            bad_mark.host_pid = 999999;
+            bad_mark.server_pid = 0;
+            write_marker(bad_l, bad_mark);
+            write_file_atomic(bad_l.trace_dir / "mp_dome-1-1-001.bbox.jsonl", "{\"k\":\"head\"}\n");
+            write_file_atomic(bad_l.glog_path, "  0:00 InitGame\n");
+
+            std::string bad_msg;
+            const bool bad_ok = sweep_root(bad_root, &bad_msg, 2, 10);
+            check("c33e-sweep-archival-error-never-bricks",
+                  bad_stg && bad_ok && !fs::exists(bad_l.marker) && !fs::exists(bad_l.trace_dir),
+                  bad_msg);
+        }
     }
 
     // Case 34: Graceful console "quit" flushes buffered stuck-log + blackbox end summary BEFORE archive & take_out;

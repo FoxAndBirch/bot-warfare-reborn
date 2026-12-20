@@ -100,6 +100,9 @@ BWR disables its local Bot Server and hides all BWR menus whenever Plutonium is 
 ### Can I play without all MW3 DLC packs or on custom maps?
 Yes. Just pick maps you have installed, and drop any community map ports you want into `storage\iw5\usermaps\`. Missing DLC maps are skipped cleanly, and unbaked custom maps load with a clear notice instead of crashing.
 
+### How do I use only my own custom bot names from `bots.txt`?
+Open **PRIVATE MATCH -> BOT WARFARE -> Lobby & Bots** and set **Bot Name Generator** to **OFF**. The lobby immediately switches to using only the names in `storage\iw5\bots.txt` (3–15 characters, one per line), and the setting is saved automatically across game restarts.
+
 ### How do I change bot count or difficulty mid-match?
 Press **`N`** (Action Slot 1) during a match to open the in-game Host Menu. Use **`W`/`S`** to move between rows, **`A`/`D`** to step values backward or forward, **`SPACE`** to trigger actions, and **`N`** to go back or close.
 

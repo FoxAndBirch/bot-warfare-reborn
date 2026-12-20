@@ -97,7 +97,9 @@ BW_ActiveRows = {}
 BW_RowSlots = {}
 BW_SidebarButtons = {}
 BW_HeaderSubItem = nil
+BW_HeaderVerItem = nil
 BW_HeaderUpdateBtn = nil
+BW_UpdateCheckPending = false
 BW_SafetyBannerBg = nil
 BW_SafetyBannerText = nil
 BW_SafetyLastArmed = nil
@@ -294,6 +296,10 @@ BW_Descriptions = {
         "Override the Private Match lobby map with a custom map installed in usermaps/.",
         "Survives Game Setup mode/recipe edits; resets if you change the stock map.",
     },
+    bw_ded_random_names = {
+        "Generate fresh random bot handles each match (blending in your bots.txt list).",
+        "Turn OFF to use ONLY names from storage/iw5/bots.txt (saved across restarts).",
+    },
     bw_ded_playtest = {
         "Record playtest diagnostics and enable !bug <note> in chat to bookmark issues.",
         "Packs <10 MB report ZIPs into %LOCALAPPDATA%/BotWarfareReborn/reports/ on match end.",
@@ -304,7 +310,7 @@ BW_Descriptions = {
     },
     bots_manage_fill = {
         "Target number of players or bots to maintain in the match (0 disables auto-fill).",
-        "Recommended: 12 for classic 6v6, or 17 for full 18-player chaos.",
+        "Recommended: 12 for classic 6v6, or 18 for full 18-player 9v9 chaos.",
     },
     bots_manage_fill_kick = {
         "Automatically kick extra bots if players join and push the lobby over the fill target.",
@@ -597,8 +603,6 @@ BW_Descriptions = {
 }
 
 BW_QuickSetupOrder = {
-    "bw_ded_enable",
-    "bw_custom_map",
     "bots_manage_fill",
     "bots_manage_fill_mode",
     "bots_skill",
@@ -611,6 +615,7 @@ BW_QuickSetupOrder = {
     "bots_sky_guns",
     "bots_banter",
     "bots_hearing_v2",
+    "bots_route_spread",
 }
 
 BW_Presets = {
@@ -748,9 +753,13 @@ BW_Presets = {
     },
 }
 
+BW_LabelOverrides = {
+    bots_personality_force = "All-Same Personality: ",
+}
+
 BW_SidebarTabs = {
-    { id = "quick", label = "Quick Setup", title = "QUICK SETUP", desc1 = "Most-used match controls in one place: dedicated server, bot count, skill,", desc2 = "lobby chemistry, personalities, teamwork, and grenade frequency." },
-    { id = "Lobby & Bots", label = "Lobby & Bots", title = "LOBBY & BOTS", desc1 = "Configure local dedicated bot server, bot headcount, fill mode,", desc2 = "auto-kick rules, and forced personality selection." },
+    { id = "quick", label = "Quick Setup", title = "QUICK SETUP", desc1 = "Most-used match controls in one place: bot count, fill mode, skill,", desc2 = "lobby chemistry, personalities, teamwork, grenades, and flank spread." },
+    { id = "Lobby & Bots", label = "Lobby & Bots", title = "LOBBY & BOTS", desc1 = "Configure bot name generator, bot headcount, fill mode,", desc2 = "auto-kick rules, spectator counting, and match start timers." },
     { id = "Teams & Difficulty", label = "Teams & Skill", title = "TEAMS & DIFFICULTY", desc1 = "Set bot team balance, custom Axis splits, human-favoring tiebreakers,", desc2 = "global difficulty (Rookie to Legend + Unc), Own-Team Level, and Bot Ranks." },
     { id = "Loadouts & Grenades", label = "Loadouts & Gear", title = "LOADOUTS & GRENADES", desc1 = "Control riot shields, launchers, underbarrel tubes, stealth perks,", desc2 = "deathstreaks, strike packages, counter-picking, and grenade tempo." },
     { id = "Killstreaks & Sky", label = "Streaks & Sky", title = "KILLSTREAKS & SKY", desc1 = "Configure bot killstreaks, piloted streaks, care packages,", desc2 = "sky-shadow indoor cover, and dedicated anti-air responses." },
@@ -758,6 +767,7 @@ BW_SidebarTabs = {
     { id = "Living Bots & Squads", label = "Living & Squads", title = "LIVING BOTS & SQUADS", desc1 = "Control Living Bots moods, antics, teabagging, grudges, weapon envy,", desc2 = "buddy pairs, human wingmen, and killstreak hunts." },
     { id = "Senses & Hearing", label = "Senses & Audio", title = "SENSES & HEARING", desc1 = "Tune 3D directional hearing, quiet corner approaches, footstep thresholds,", desc2 = "gunfire masking, gunshot hearing radii, and near-miss reactions." },
     { id = "presets", label = "Presets", title = "ONE-CLICK PRESETS", desc1 = "Instantly configure the entire lobby for Classic Casual, Sweaty Lobby,", desc2 = "Pure Chaos, or Tactical playstyles in a single click." },
+    { id = "updates", label = "Updates & Info", title = "UPDATES & INFO", desc1 = "View installed Bot Warfare Reborn & Map Data Pack versions, check GitHub", desc2 = "Releases for updates, and toggle Playtest Feedback Recording." },
 }
 
 -- Virtual setting wrappers for bwded client controls.
@@ -782,8 +792,18 @@ BW_CustomMapSetting = {
     non_archived = true,
 }
 
-BW_PlaytestSetting = {
+BW_RandomNamesSetting = {
     category = "Lobby & Bots",
+    dvar = "bw_ded_random_names",
+    label = "Bot Name Generator: ",
+    default = "1",
+    values = { "0", "1" },
+    editable = true,
+    is_random_names_toggle = true,
+}
+
+BW_PlaytestSetting = {
+    category = "updates",
     dvar = "bw_ded_playtest",
     label = "Playtest Feedback Recording: ",
     default = "0",
@@ -797,13 +817,30 @@ BW_CheckUpdateAction = {
     label = "Check for Updates Now",
     pill = "^3CHECK",
     desc1 = "Fetch the signed release manifest from GitHub Releases (check-only, zero auto-downloads).",
-    desc2 = "If a newer Mod Core or Map Data Pack is available, an UPDATE button will appear.",
+    desc2 = "If a newer Mod Core or Map Data Pack is available, an install button will appear right here.",
+}
+
+BW_InstallUpdateAction = {
+    id = "install_update",
+    label = "Install Available Update",
+    pill = "^2INSTALL",
+    desc1 = "Open the update dialog to review the GitHub release notes, file size, and URL.",
+    desc2 = "Nothing is downloaded until you confirm in the update dialog.",
+}
+
+BW_DownloadMapsAction = {
+    id = "download_maps",
+    label = "Download Map Data Pack",
+    pill = "^3GET MAPS",
+    desc1 = "Close MW3 and launch bwr-updater.exe to download the signed 66-map navigation pack.",
+    desc2 = "MW3 reopens automatically in LAN mode once the Map Data Pack finishes installing.",
 }
 
 local function bw_index_settings()
     BW_SettingsByDvar = {}
     BW_SettingsByDvar["bw_ded_enable"] = BW_DedSetting
     BW_SettingsByDvar["bw_custom_map"] = BW_CustomMapSetting
+    BW_SettingsByDvar["bw_ded_random_names"] = BW_RandomNamesSetting
     BW_SettingsByDvar["bw_ded_playtest"] = BW_PlaytestSetting
     for i = 1, #BW_Settings do
         local s = BW_Settings[i]
@@ -850,7 +887,7 @@ function BW_sync_custom_map_with_stock()
     end
 end
 
--- Reads pre-split custom map dvars published by bwded.dll (bw_usermap_1..64 & bw_usermap_label_1..64).
+-- Reads pre-split custom map dvars published by bwded.dll (bw_usermap_1..162 & bw_usermap_label_1..162).
 function BW_refresh_custom_maps()
     BW_sync_custom_map_with_stock()
 
@@ -859,7 +896,7 @@ function BW_refresh_custom_maps()
     local labels = { [""] = "Stock Lobby Map" }
     local vals = { "" }
 
-    for i = 1, 64 do
+    for i = 1, 162 do
         local id = Game.GetDvarString("bw_usermap_" .. i)
         if id == nil or id == "" then
             break
@@ -916,6 +953,17 @@ function BW_ded_enabled_value()
     return "1"
 end
 
+function BW_random_names_enabled_value()
+    local value = BW_read_dvar("bw_ded_random_names")
+    if value == nil or value == "" then
+        return "1"
+    end
+    if value == "0" or value == "false" or value == "FALSE" or value == "off" or value == "OFF" or value == "no" or value == "NO" then
+        return "0"
+    end
+    return "1"
+end
+
 function BW_playtest_enabled_value()
     local value = BW_read_dvar("bw_ded_playtest")
     if value == nil or value == "" then
@@ -933,6 +981,9 @@ function BW_value(setting)
     end
     if setting.is_custom_map then
         return BW_custom_map_value()
+    end
+    if setting.is_random_names_toggle then
+        return BW_random_names_enabled_value()
     end
     if setting.is_playtest_toggle then
         return BW_playtest_enabled_value()
@@ -1070,7 +1121,11 @@ function BW_format_value(setting, raw_val)
         if val == "0" then
             return "Off (0)"
         end
-        return val .. " Bots"
+        local fm = BW_read_dvar("bots_manage_fill_mode")
+        if fm == "1" then
+            return val .. " Bots"
+        end
+        return val .. " Players"
     end
     if setting.dvar == "bots_team_amount" then
         return val .. " Axis"
@@ -1092,6 +1147,16 @@ function BW_set_info(title, line1, line2)
     if BW_InfoDesc2Item ~= nil then
         BW_InfoDesc2Item:SetText(line2 or "")
     end
+end
+
+function BW_setting_label(setting)
+    if setting == nil then
+        return ""
+    end
+    if BW_LabelOverrides ~= nil and BW_LabelOverrides[setting.dvar] ~= nil then
+        return BW_LabelOverrides[setting.dvar]
+    end
+    return BW_clean_label(setting.label)
 end
 
 function BW_show_setting_info(setting)
@@ -1123,7 +1188,7 @@ function BW_show_setting_info(setting)
         end
         return
     end
-    local label = BW_clean_label(setting.label)
+    local label = BW_setting_label(setting)
     local def_text = BW_format_value(setting, setting.default)
     local title = "^3" .. label .. "  ^7(Default: " .. def_text .. ")"
     local desc = BW_Descriptions[setting.dvar]
@@ -1138,6 +1203,64 @@ function BW_write_dvar(dvar, value)
     BW_LocalValues[dvar] = value
     Game.SetDvar(dvar, value)
     Game.ExecuteCommand("seta " .. dvar .. ' "' .. value .. '"')
+end
+
+function BW_installed_core_str()
+    local v = Game.GetDvarString("bw_installed_core")
+    if v == nil or v == "" then
+        return "dev"
+    end
+    return v
+end
+
+function BW_installed_map_data_str()
+    local missing = (Game.GetDvarString("bw_map_data_missing") == "1")
+    local v = Game.GetDvarString("bw_installed_map_data")
+    if missing or v == nil or v == "" or v == "Missing" then
+        return "Missing"
+    end
+    return v
+end
+
+function BW_update_status_value()
+    local err = Game.GetDvarString("bw_update_error")
+    if err ~= nil and err ~= "" then
+        BW_UpdateCheckPending = false
+        return "^1Error"
+    end
+    local missing = (Game.GetDvarString("bw_map_data_missing") == "1")
+    if missing then
+        BW_UpdateCheckPending = false
+        return "^1Maps Missing"
+    end
+    if Game.GetDvarString("bw_update_available") == "1" then
+        BW_UpdateCheckPending = false
+        local lbl = Game.GetDvarString("bw_update_label")
+        if lbl ~= nil and lbl ~= "" then
+            return "^3" .. lbl
+        end
+        return "^3Available"
+    end
+    if Game.GetDvarString("bw_update_checked") == "1" then
+        BW_UpdateCheckPending = false
+        return "^2Up to date"
+    end
+    if BW_UpdateCheckPending then
+        return "^3Checking..."
+    end
+    return "^7Not checked"
+end
+
+function BW_refresh_header_version()
+    if BW_HeaderVerItem == nil then
+        return
+    end
+    local core = BW_installed_core_str()
+    if core == "dev" then
+        BW_HeaderVerItem:SetText("^7dev")
+    else
+        BW_HeaderVerItem:SetText("^2" .. core)
+    end
 end
 
 function BW_rows_for_tab(tab_id)
@@ -1160,16 +1283,86 @@ function BW_rows_for_tab(tab_id)
         end
         return rows
     end
-    if tab_id == "Lobby & Bots" then
-        rows[#rows + 1] = { kind = "setting", setting = BW_DedSetting }
-        rows[#rows + 1] = { kind = "setting", setting = BW_CustomMapSetting }
-        rows[#rows + 1] = { kind = "setting", setting = BW_PlaytestSetting }
+    if tab_id == "updates" then
+        local core = BW_installed_core_str()
+        local core_disp = "^2" .. core
+        if core == "dev" then
+            core_disp = "^7dev (local build)"
+        end
+        local md = BW_installed_map_data_str()
+        local md_disp = "^2" .. md .. " (Installed)"
+        if md == "Missing" then
+            md_disp = "^1Missing (66 maps)"
+        end
+        local err = Game.GetDvarString("bw_update_error") or ""
+        local upd_val = BW_update_status_value()
+        local upd_d1 = "Current status from GitHub Releases (check-only; nothing downloads without your confirmation)."
+        local upd_d2 = "Click Check for Updates Now to fetch the latest signed manifest."
+        if err ~= "" then
+            upd_d1 = "^1Last update check error: ^7" .. err
+            upd_d2 = "Verify plugins/bwded/bwr-updater.exe exists and try checking again."
+        elseif Game.GetDvarString("bw_map_data_missing") == "1" then
+            upd_d1 = "This install is missing the signed Map Data Pack (66 pre-baked MW3 maps)."
+            upd_d2 = "Click Download Map Data Pack below to install it automatically."
+        elseif Game.GetDvarString("bw_update_available") == "1" then
+            local sum = Game.GetDvarString("bw_update_summary") or ""
+            local sz = Game.GetDvarString("bw_update_size") or ""
+            upd_d1 = "A newer Bot Warfare Reborn release is available on GitHub Releases."
+            if sum ~= "" then
+                upd_d2 = sum
+            elseif sz ~= "" then
+                upd_d2 = "Download size: " .. sz .. ". Click Install Available Update to review."
+            else
+                upd_d2 = "Click Install Available Update below to review changelog and download."
+            end
+        elseif Game.GetDvarString("bw_update_checked") == "1" then
+            upd_d1 = "Your installed Mod Core (" .. core .. ") and Map Data Pack (" .. md .. ") are up to date."
+            upd_d2 = "You can re-check GitHub Releases at any time using Check for Updates Now."
+        end
+
+        rows[#rows + 1] = {
+            kind = "info",
+            label = "Installed Mod Version: ",
+            value = core_disp,
+            desc1 = "Installed Bot Warfare Reborn Core build read from plugins/bwded/manifest.json.",
+            desc2 = "Also shown in the menu header across Lobby, In-Game, and Next Match screens.",
+        }
+        rows[#rows + 1] = {
+            kind = "info",
+            label = "Map Data Pack: ",
+            value = md_disp,
+            desc1 = "Installed pre-baked MW3 bot navigation pack (plugins/bwded/data_manifest.json).",
+            desc2 = "Covers 66 stock, DLC, and community maps for instant smart pathfinding.",
+        }
+        rows[#rows + 1] = {
+            kind = "info",
+            label = "Update Status: ",
+            value = upd_val,
+            desc1 = upd_d1,
+            desc2 = upd_d2,
+        }
         rows[#rows + 1] = { kind = "action", action = BW_CheckUpdateAction }
+        if Game.GetDvarString("bw_map_data_missing") == "1" then
+            rows[#rows + 1] = { kind = "action", action = BW_DownloadMapsAction }
+        elseif Game.GetDvarString("bw_update_available") == "1" then
+            rows[#rows + 1] = { kind = "action", action = BW_InstallUpdateAction }
+        end
+        rows[#rows + 1] = { kind = "setting", setting = BW_PlaytestSetting }
+        return rows
+    end
+    if tab_id == "Lobby & Bots" then
+        rows[#rows + 1] = { kind = "setting", setting = BW_RandomNamesSetting }
     end
     for i = 1, #BW_Settings do
         local s = BW_Settings[i]
-        if s.category == tab_id then
+        if s.category == tab_id and not (tab_id == "Lobby & Bots" and s.dvar == "bots_personality_force") then
             rows[#rows + 1] = { kind = "setting", setting = s }
+            if tab_id == "Personalities & Chat" and s.dvar == "bots_personality" then
+                local pf = BW_SettingsByDvar["bots_personality_force"]
+                if pf ~= nil then
+                    rows[#rows + 1] = { kind = "setting", setting = pf }
+                end
+            end
         end
     end
     return rows
@@ -1212,12 +1405,36 @@ function BW_refresh_row(slot_index)
     end
     slot.label_btn:SetRect(140, y, 232, 20, 1, 1)
 
+    if entry.kind == "info" then
+        slot.mode = "info"
+        slot.label_btn:SetText("^7" .. entry.label)
+        slot.pill_btn:SetRect(0, 0, 0, 0, 1, 1)
+        slot.pill_btn:SetText("")
+        slot.pill_btn:SetBackColor(0, 0, 0, 0)
+        slot.prev_btn:SetRect(0, 0, 0, 0, 1, 1)
+        slot.prev_btn:SetText("")
+        slot.prev_btn:SetBackColor(0, 0, 0, 0)
+        slot.val_btn:SetRect(374, y + 1, 186, 18, 1, 1)
+        slot.val_btn:SetBackColor(0.10, 0.13, 0.12, 0.88)
+        slot.val_btn:SetText(entry.value or "")
+        slot.next_btn:SetRect(0, 0, 0, 0, 1, 1)
+        slot.next_btn:SetText("")
+        slot.next_btn:SetBackColor(0, 0, 0, 0)
+        return
+    end
+
     if entry.kind == "action" then
         slot.mode = "pill"
         slot.label_btn:SetText("^7" .. entry.action.label)
         slot.pill_btn:SetRect(470, y + 1, 90, 18, 1, 1)
         slot.pill_btn:SetText(entry.action.pill)
-        slot.pill_btn:SetBackColor(0.24, 0.22, 0.10, 0.92)
+        if entry.action.id == "install_update" then
+            slot.pill_btn:SetBackColor(0.15, 0.42, 0.19, 0.94)
+        elseif entry.action.id == "download_maps" then
+            slot.pill_btn:SetBackColor(0.48, 0.12, 0.10, 0.94)
+        else
+            slot.pill_btn:SetBackColor(0.24, 0.22, 0.10, 0.92)
+        end
         slot.prev_btn:SetRect(0, 0, 0, 0, 1, 1)
         slot.prev_btn:SetText("")
         slot.prev_btn:SetBackColor(0, 0, 0, 0)
@@ -1249,7 +1466,7 @@ function BW_refresh_row(slot_index)
     end
 
     local setting = entry.setting
-    slot.label_btn:SetText("^7" .. BW_clean_label(setting.label))
+    slot.label_btn:SetText("^7" .. BW_setting_label(setting))
     if BW_is_bool_pill(setting) then
         slot.mode = "pill"
         slot.pill_btn:SetRect(470, y + 1, 90, 18, 1, 1)
@@ -1316,14 +1533,14 @@ function BW_refresh_update_btn()
     local missing_maps = (armed and Game.GetDvarString("bw_map_data_missing") == "1")
     local upd_avail = (armed and Game.GetDvarString("bw_update_available") == "1")
     if missing_maps then
-        BW_HeaderUpdateBtn:SetRect(185, 4, 90, 22, 1, 1)
+        BW_HeaderUpdateBtn:SetRect(232, 4, 88, 22, 1, 1)
         BW_HeaderUpdateBtn:SetBackColor(0.48, 0.11, 0.09, 0.96)
-        BW_HeaderUpdateBtn:SetTextOffset(11, 16)
+        BW_HeaderUpdateBtn:SetTextOffset(10, 16)
         BW_HeaderUpdateBtn:SetText("^3GET MAPS")
     elseif upd_avail then
-        BW_HeaderUpdateBtn:SetRect(185, 4, 90, 22, 1, 1)
+        BW_HeaderUpdateBtn:SetRect(232, 4, 88, 22, 1, 1)
         BW_HeaderUpdateBtn:SetBackColor(0.32, 0.24, 0.08, 0.94)
-        BW_HeaderUpdateBtn:SetTextOffset(18, 16)
+        BW_HeaderUpdateBtn:SetTextOffset(17, 16)
         BW_HeaderUpdateBtn:SetText("^3UPDATE")
     else
         BW_HeaderUpdateBtn:SetRect(0, 0, 0, 0, 1, 1)
@@ -1338,17 +1555,33 @@ function BW_run_action(action)
         return
     end
     if action.id == "check_update" then
-        Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "check"')
+        BW_UpdateCheckPending = true
+        Game.ExecuteCommand('set bw_update_error ""; set bw_update_checked "0"; set bw_update_req "check"')
+        BW_refresh_all()
         BW_set_info(
             "^3Checking GitHub Releases...",
             "Fetching signed release manifest in the background (check-only, zero auto-downloads).",
-            "If an update is available, the UPDATE button will appear in the header and lobby."
+            "Hover or click any row after a moment to refresh status; UPDATE appears if a newer release is found."
         )
+    elseif action.id == "install_update" then
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
+            Game.OpenMenu("bw_update_popup")
+        end
+    elseif action.id == "download_maps" then
+        if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_map_data_missing") == "1" then
+            Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
+            BW_set_info(
+                "^3Downloading BWR Map Data Pack...",
+                "Closing MW3 and launching bwr-updater.exe to install the signed Map Data Pack.",
+                "MW3 will reopen automatically in LAN mode once the 66 pre-baked maps finish installing."
+            )
+        end
     end
 end
 
 function BW_refresh_all()
     BW_refresh_custom_maps()
+    BW_refresh_header_version()
     BW_refresh_update_btn()
     BW_ActiveRows = BW_rows_for_tab(BW_ActiveTab)
     for i = 1, #BW_SidebarTabs do
@@ -1399,7 +1632,11 @@ function BW_step_slot(slot_index, by)
     else
         BW_write_dvar(setting.dvar, value)
     end
-    BW_refresh_row(slot_index)
+    if setting.dvar == "bots_manage_fill_mode" then
+        BW_refresh_all()
+    else
+        BW_refresh_row(slot_index)
+    end
     BW_show_setting_info(setting)
 end
 
@@ -1431,6 +1668,7 @@ function BW_reset_defaults()
         BW_write_dvar(s.dvar, def)
     end
     BW_write_dvar("bw_ded_enable", "1")
+    BW_write_dvar("bw_ded_random_names", "1")
     BW_write_dvar("bw_ded_playtest", "0")
     BW_set_custom_map("")
     BW_refresh_all()
@@ -1447,11 +1685,13 @@ function BW_refresh_safety_banner()
     end
     local armed = (Game.GetDvarString("bw_ded_armed") == "1")
     local missing = (armed and Game.GetDvarString("bw_map_data_missing") == "1")
-    if armed == BW_SafetyLastArmed and missing == BW_SafetyLastMissing then
+    local ded_on = (BW_ded_enabled_value() ~= "0")
+    if armed == BW_SafetyLastArmed and missing == BW_SafetyLastMissing and ded_on == BW_SafetyLastDedOn then
         return
     end
     BW_SafetyLastArmed = armed
     BW_SafetyLastMissing = missing
+    BW_SafetyLastDedOn = ded_on
     if armed and missing then
         BW_SafetyBannerBg:SetBackColor(0.42, 0.08, 0.08, 0.96)
         BW_SafetyBannerText:SetText("")
@@ -1466,7 +1706,10 @@ function BW_refresh_safety_banner()
             BW_MapDataBannerBtn:SetBackColor(0, 0, 0, 0)
             BW_MapDataBannerBtn:SetText("")
         end
-        if armed then
+        if armed and not ded_on then
+            BW_SafetyBannerBg:SetBackColor(0.26, 0.20, 0.07, 0.92)
+            BW_SafetyBannerText:SetText("^3Bot Server disabled (bw_ded_enable 0) - run 'seta bw_ded_enable 1' or Reset to Defaults to re-enable bots.")
+        elseif armed then
             BW_SafetyBannerBg:SetBackColor(0.08, 0.17, 0.09, 0.88)
             BW_SafetyBannerText:SetText("^2Bot Server Ready (LAN)  ^7-  Press START GAME in the Private Match lobby to play with native bots.")
         else
@@ -1521,8 +1764,13 @@ function BW_build_root()
             return
         end
         BW_LocalValues = {}
+        -- Auto-heal any legacy archived bw_ded_enable=0 now that the footgun toggle is removed.
+        if BW_ded_enabled_value() == "0" then
+            BW_write_dvar("bw_ded_enable", "1")
+        end
         BW_SafetyLastArmed = nil
         BW_SafetyLastMissing = nil
+        BW_SafetyLastDedOn = nil
         BW_refresh_all()
         BW_refresh_safety_banner()
         if Game.GetDvarString("bw_ded_armed") ~= "1" then
@@ -1555,8 +1803,9 @@ function BW_build_root()
 
     -- Header bar
     BW_make_rect(screen, refs, -56, 0, 624, 30, 1, 1, 0.11, 0.13, 0.12, 0.94)
-    BW_make_text(screen, refs, -44, 0, 224, 28, UI.Fonts.HudBigFont, 0.40, 0, 23, false, "BOT WARFARE REBORN")
-    -- Compact UPDATE button in clear center header slot (x=185..275; never collides with BW_HeaderSubItem x=280..556)
+    BW_make_text(screen, refs, -44, 0, 210, 28, UI.Fonts.HudBigFont, 0.36, 0, 23, false, "BOT WARFARE REBORN")
+    BW_HeaderVerItem = BW_make_text(screen, refs, 170, 2, 56, 24, UI.Fonts.NormalFont, 0.27, 0, 19, false, "^7dev")
+    -- Compact UPDATE button in clear center header slot (x=232..320; never collides with title/ver or BW_HeaderSubItem x=326..556)
     local hdr_upd = UI.Item.new()
     hdr_upd:SetRect(0, 0, 0, 0, 1, 1)
     hdr_upd:SetType(UI.ItemType.Button)
@@ -1610,7 +1859,7 @@ function BW_build_root()
     end)
     BW_add_item(screen, refs, hdr_upd)
     BW_HeaderUpdateBtn = hdr_upd
-    BW_HeaderSubItem = BW_make_text(screen, refs, 280, 2, 276, 24, UI.Fonts.NormalFont, 0.33, 270, 19, true, "^3QUICK SETUP")
+    BW_HeaderSubItem = BW_make_text(screen, refs, 326, 2, 230, 24, UI.Fonts.NormalFont, 0.33, 224, 19, true, "^3QUICK SETUP")
 
     local sep_top = UI.Item.new()
     sep_top:SetRect(-56, 30, 624, 2, 1, 1)
@@ -1665,27 +1914,29 @@ function BW_build_root()
     BW_make_rect(screen, refs, -56, 52, 186, 318, 1, 1, 0.08, 0.10, 0.09, 0.88)
     BW_make_rect(screen, refs, 136, 52, 432, 318, 1, 1, 0.07, 0.09, 0.08, 0.86)
 
-    -- Left Sidebar navigation buttons
+    -- Left Sidebar navigation buttons (10 tabs fit cleanly in y=56..274 above divider y=312)
     BW_SidebarButtons = {}
     for i = 1, #BW_SidebarTabs do
         local tab = BW_SidebarTabs[i]
-        local y = 56 + ((i - 1) * 23)
+        local y = 56 + ((i - 1) * 21)
         if i >= 2 and i < 9 then
             y = y + 4
-        elseif i == 9 then
+        elseif i >= 9 then
             y = y + 10
         end
         local btn = UI.Item.new()
-        btn:SetRect(-52, y, 178, 20, 1, 1)
+        btn:SetRect(-52, y, 178, 19, 1, 1)
         btn:SetType(UI.ItemType.Button)
         btn:SetFont(UI.Fonts.NormalFont)
-        btn:SetTextScale(0.31)
-        btn:SetTextOffset(8, 15)
+        btn:SetTextScale(0.30)
+        btn:SetTextOffset(8, 14)
         btn:SetTextInvertX(false)
         btn:SetText("^7  " .. tab.label)
         btn:OnFocus(function(menu, b)
             b:SetMaterial("navbar_selection_bar")
             Game.PlaySound("mouse_over")
+            BW_refresh_header_version()
+            BW_refresh_update_btn()
             BW_set_info("^3" .. tab.title, tab.desc1, tab.desc2)
         end)
         btn:OnLeaveFocus(function(menu, b)
@@ -1766,6 +2017,9 @@ function BW_build_root()
         local bg = BW_make_rect(screen, refs, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0)
 
         local function focus_row()
+            if BW_ActiveTab == "updates" then
+                BW_refresh_all()
+            end
             local entry = BW_ActiveRows[idx]
             if entry == nil then
                 return
@@ -1774,6 +2028,8 @@ function BW_build_root()
                 BW_set_info("^3Preset: " .. entry.preset.label, entry.preset.desc1, entry.preset.desc2)
             elseif entry.kind == "action" then
                 BW_set_info("^3" .. entry.action.label, entry.action.desc1, entry.action.desc2)
+            elseif entry.kind == "info" then
+                BW_set_info("^3" .. entry.label, entry.desc1 or "", entry.desc2 or "")
             elseif entry.kind == "setting" then
                 BW_show_setting_info(entry.setting)
             end
@@ -1809,6 +2065,9 @@ function BW_build_root()
                 BW_apply_preset(entry.preset)
             elseif entry.kind == "action" then
                 BW_run_action(entry.action)
+            elseif entry.kind == "info" then
+                BW_refresh_all()
+                focus_row()
             else
                 BW_step_slot(idx, 1)
             end
@@ -1847,6 +2106,9 @@ function BW_build_root()
                 BW_apply_preset(entry.preset)
             elseif entry.kind == "action" then
                 BW_run_action(entry.action)
+            elseif entry.kind == "info" then
+                BW_refresh_all()
+                focus_row()
             else
                 BW_step_slot(idx, 1)
             end
@@ -1902,10 +2164,14 @@ function BW_build_root()
         val_btn:SetBackColor(0, 0, 0, 0)
         val_btn:OnFocus(function(menu, b)
             local slot = BW_RowSlots[idx]
-            if slot == nil or slot.mode ~= "stepper" then
+            if slot == nil or (slot.mode ~= "stepper" and slot.mode ~= "info") then
                 return
             end
-            b:SetBackColor(0.22, 0.30, 0.23, 0.94)
+            if slot.mode == "stepper" then
+                b:SetBackColor(0.22, 0.30, 0.23, 0.94)
+            else
+                b:SetBackColor(0.14, 0.19, 0.17, 0.92)
+            end
             Game.PlaySound("mouse_over")
             focus_row()
         end)
@@ -1913,17 +2179,24 @@ function BW_build_root()
             local slot = BW_RowSlots[idx]
             if slot ~= nil and slot.mode == "stepper" then
                 b:SetBackColor(0.12, 0.14, 0.13, 0.88)
+            elseif slot ~= nil and slot.mode == "info" then
+                b:SetBackColor(0.10, 0.13, 0.12, 0.88)
             else
                 b:SetBackColor(0, 0, 0, 0)
             end
         end)
         val_btn:OnClick(function(menu, b)
             local slot = BW_RowSlots[idx]
-            if slot == nil or slot.mode ~= "stepper" then
+            if slot == nil or (slot.mode ~= "stepper" and slot.mode ~= "info") then
                 return
             end
             Game.PlaySound("mouse_click")
-            BW_step_slot(idx, 1)
+            if slot.mode == "info" then
+                BW_refresh_all()
+                focus_row()
+            else
+                BW_step_slot(idx, 1)
+            end
         end)
         BW_add_item(screen, refs, val_btn)
 

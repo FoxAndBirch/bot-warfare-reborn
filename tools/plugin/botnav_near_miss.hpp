@@ -63,6 +63,14 @@ inline float hear_range(bool silenced, bool loud) noexcept {
     return silenced ? kHearSilencedU : (loud ? kHearLoudU : kHearU);
 }
 
+inline float hear_range(bool silenced, bool loud, float gunfire_u, float silenced_u) noexcept {
+    if (silenced) {
+        return (std::isfinite(silenced_u) && silenced_u > 0.0f) ? silenced_u : 0.0f;
+    }
+    const float base = (std::isfinite(gunfire_u) && gunfire_u > 0.0f) ? gunfire_u : 0.0f;
+    return loud ? (base * 1.3f) : base;
+}
+
 // The unit direction of view angles (pitch down is positive, as in the game)
 inline V3 forward_of(float pitch_deg, float yaw_deg) noexcept {
     const float p = pitch_deg * kDegToRad;
@@ -114,11 +122,22 @@ class Table {
 public:
     explicit Table(std::uint64_t seed = 0x6E6561726D697373ull) noexcept : rng_(seed) {}
 
+    // Live menu dial override (bots_senses_nearmiss; 0 disables near-miss snaps). Default remains kMissU (MW3-identical).
+    void set_miss_radius_u(float u) noexcept {
+        if (!std::isfinite(u) || u <= 0.0f) {
+            miss_u_ = 0.0f;
+        } else {
+            miss_u_ = (u > 500.0f) ? 500.0f : u;
+        }
+    }
+    float miss_radius_u() const noexcept { return miss_u_; }
+
     // One bullet was fired. line_clear(a, b): nothing solid from a to b. It must answer false if the trace fails or
     // starts inside something solid. Returns how many bots noticed a near miss.
     template <class ClearFn>
     int on_shot(bool on, const Shot& s, const std::array<Ear, static_cast<std::size_t>(kMaxBots)>& ears,
                 ClearFn&& line_clear, Counters& c) {
+        if (!(miss_u_ > 0.0f)) return 0;
         if (!valid(s.shooter) || !bothear::finite(s.eye) || !bothear::finite(s.dir) || !std::isfinite(s.hear_u)) {
             return 0;
         }
@@ -159,7 +178,7 @@ public:
 #endif
             const V3 at{s.eye.x + s.dir.x * along, s.eye.y + s.dir.y * along, s.eye.z + s.dir.z * along};
             const V3 off{at.x - ear.x, at.y - ear.y, at.z - ear.z};
-            if (dot(off, off) >= kMissU * kMissU) continue;
+            if (dot(off, off) >= miss_u_ * miss_u_) continue;
             ++c.near_misses;
             if (!on) continue;
 
@@ -442,6 +461,7 @@ private:
     std::array<LastShot, static_cast<std::size_t>(kMaxBots)> last_shot_{};
     std::array<SoftWarn, static_cast<std::size_t>(kMaxBots)> soft_warn_{};
     std::uint64_t rng_;
+    float miss_u_ = kMissU;
     std::int32_t frame_ms_ = -1;
     std::uint32_t frame_traces_ = 0u;
 };

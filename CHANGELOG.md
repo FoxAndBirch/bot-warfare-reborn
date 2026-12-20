@@ -4,6 +4,25 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 
 ---
 
+## v1.1.1: Objective Polish, Indoor Grenades, Foliage Vision & Menu Cleanup
+
+- **Redesigned & Decluttered Bot Menus:**
+  - Polished the Private Match Lobby, In-Game (`N` key), and End-of-Match bot menus with a cleaner Quick Setup layout, **Route & Flank Spread %** right in Quick Setup, and **All-Same Personality** organized under Personalities.
+  - Auto-heals legacy `bw_ded_enable 0` configs on menu open so returning players are never silently stuck with bots disabled.
+- **Smarter HQ & Objective Play (`bots_obj_tactics`):**
+  - Improved Headquarters attack and defense scaling, bunker forward-defense positioning, flank guards, tactical stance/sector scanning around active objectives, and accurate neutral/overtime objective state handling across **HQ**, **Demolition**, **Global Thermonuclear War**, and **Arena**.
+- **Indoor Grenade, Throwback & Doorway Polish:**
+  - Fixed bots throwing emergency-dumped and thrown-back Frag grenades upward into low indoor ceilings — dumps and throwbacks now follow ceiling-aware flat/downward arcs and finish turning away from walls before release.
+  - Bots now pause briefly outside doorways and close-range lethal throws instead of walking under roofs mid-pin-pull, while keeping open-field tactical throws mobile and preserving prone/crouch ambush holds.
+- **Foliage Vision Depth & Posture Polish:**
+  - Bots no longer get one-way X-ray vision from inside thick bushes or tall grass; deep stacked foliage conceals quiet targets, unsuppressed bolt-action shots reveal shooters cleanly, and bots blinded in thick grass rise just high enough to see over it instead of staring blindly into blades.
+- **Automatic LAN Server Recovery:**
+  - Hardened automatic LAN server cleanup and PID verification so a crashed match never leaves the local bot server stuck on the next launch.
+- **Map Data v2 Pack (Delta-Updateable via Auto-Updater):**
+  - Re-baked **Afghan** (fixed central bunker doorway, crevices, and cliff rim) plus 8 community forum maps (**Ambush**, **Carnival**, **Crash**, **Invasion**, **Karachi**, **Nuketown**, **Storm**, and **Sub Base**) with improved low-lintel doorways, 45-degree staircases, and full all-mode objective coverage. Existing players automatically receive a compact delta download via `bwr-updater.exe`.
+
+---
+
 ## v1.1.0: Smarter Objective Battlefront, Route & Flank Spread, and Updater Name Fix
 
 - **Smarter Objective Battlefront & Anti-Loop AI:**
@@ -11,6 +30,8 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
   - Added anti-loop path routing and fair counter-flush behavior so bots break out of repeated route stalemates and pressure dug-in positions naturally without unfair wallhacks.
 - **Tunable Route & Flank Spread (`bots_route_spread`, `0%-100%`, default `50%`):**
   - Added a new **Route & Flank Spread** setting to both the Private Match Lobby and the In-Game Bot Menu (`N` key) so you can dial how tightly bots push the main lanes (`0%`) versus spreading out onto side flanks (`100%`). Changes take effect live mid-match.
+- **Bot Name Generator Toggle (`bw_ded_random_names`, default `ON`):**
+  - Added a persistent **Bot Name Generator** ON/OFF toggle under **PRIVATE MATCH -> BOT WARFARE -> Lobby & Bots**. Turn it **OFF** to use only names from your `storage/iw5/bots.txt` file (saved across matches and restarts, and updates the live lobby roster immediately).
 - **Auto-Updater LAN Player Name Preservation:**
   - Fixed the auto-updater (`bwr-updater.exe`) and LAN relaunch bridge so your in-game player name is preserved automatically after an update finishes and relaunches MW3 in LAN mode.
 

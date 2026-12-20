@@ -31,6 +31,7 @@ BW_UpdLastErr = ""
 local BW_INACTIVE_MSG = "Bot Server inactive - disabled in Online mode for account safety."
 local BW_INACTIVE_DETAIL = "Launch in LAN mode for bots (or check plugins/bwded/arm_error.txt if Plutonium updated)."
 local BW_STARTING_DETAIL = "^7Safe to Alt-Tab - server keeps starting (^3ESC ^7or ^3CANCEL ^7aborts)."
+local BW_FAILED_DETAIL = "^7Press ^3CANCEL ^7to go back to the lobby. Your settings are kept."
 
 local function add_item(menu, refs, item)
     menu:AddItem(item)
@@ -87,7 +88,11 @@ local function refresh_status()
         if msg == nil or msg == "" then
             msg = "Starting bot server..."
         end
-        detail = BW_STARTING_DETAIL
+        if Game.GetDvarString("bw_ded_failed") == "1" then
+            detail = BW_FAILED_DETAIL
+        else
+            detail = BW_STARTING_DETAIL
+        end
     end
     if msg ~= BW_DedLastText then
         BW_DedLastText = msg

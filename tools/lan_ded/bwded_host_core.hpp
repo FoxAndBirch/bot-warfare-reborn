@@ -128,8 +128,28 @@ inline std::vector<fs::path> owned_targets(const SessionLayout& l) {
     return {
         l.dll, l.dll_held, l.nav_switch, l.data_dir,
         l.tick_dll, l.tick_dll_held, l.tick_dir,
-        l.script, l.hold_script, l.cfg, l.bots_txt_bak,
+        l.script, l.hold_script, l.cfg,
     };
+}
+
+inline fs::path unique_aside_path(const fs::path& p, const std::string& tag = "") {
+    std::error_code ec;
+    const std::string base = p.string() + (tag.empty() ? "." : ("." + tag + ".")) +
+                             std::to_string(GetTickCount64());
+    fs::path cand(base);
+    for (int n = 1; fs::exists(cand, ec) && n < 1000; ++n) {
+        cand = fs::path(base + "." + std::to_string(n));
+    }
+    return cand;
+}
+
+inline bool is_session_port_str(const std::string& s) {
+    if (s.empty() || s.size() > 5) return false;
+    for (unsigned char c : s) {
+        if (!std::isdigit(c)) return false;
+    }
+    const int p = std::atoi(s.c_str());
+    return p >= kMinSessionPort && p <= kMaxSessionPort;
 }
 
 inline constexpr size_t kDefaultBlackboxKeepSessions = 15;
@@ -357,10 +377,18 @@ inline bool request_stops_session(const SessionRequest& live_req, const std::str
     return false;
 }
 
-// Clamp bots_manage_fill <= 17 (F4 catch: sv_maxclients caps at 18 so 18 bots blocks the human).
+// Clamp bots_manage_fill safely for 18-slot IW5 lobbies with a human host:
+// - Fixed Bots mode (bots_manage_fill_mode == 1): <= 17 (17 bots + 1 human = 18 max).
+// - Total Players (0) / Balance Humans (4): <= 18 (18 total players = 17 bots + 1 human;
+//   _bot_lobby.gsc reserves 1 slot while humans == 0 on bw_ded_nonce servers).
 inline std::map<std::string, std::string> sanitize_and_clamp_bot_dvars(
     const std::map<std::string, std::string>& in, bool* clamped_fill = nullptr) {
     if (clamped_fill) *clamped_fill = false;
+    int fill_mode = 0;
+    if (auto mit = in.find("bots_manage_fill_mode"); mit != in.end()) {
+        try { fill_mode = std::stoi(sanitize_cfg_value(mit->second)); } catch (...) { fill_mode = 0; }
+    }
+    const int fill_cap = (fill_mode == 1) ? kMaxBotsWithHuman : (kMaxBotsWithHuman + 1);
     std::map<std::string, std::string> out;
     for (const auto& [k, v] : in) {
         if (!is_safe_dvar_name(k)) continue;
@@ -368,8 +396,8 @@ inline std::map<std::string, std::string> sanitize_and_clamp_bot_dvars(
         if (k == "bots_manage_fill") {
             try {
                 int n = std::stoi(clean);
-                if (n > kMaxBotsWithHuman) {
-                    clean = std::to_string(kMaxBotsWithHuman);
+                if (n > fill_cap) {
+                    clean = std::to_string(fill_cap);
                     if (clamped_fill) *clamped_fill = true;
                 } else if (n < 0) {
                     clean = "0";
@@ -841,7 +869,9 @@ struct SessionMarker {
     std::string recipe_sha256;
     std::string fs_game;
     uint32_t host_pid = 0;
+    uint64_t host_start_ft = 0;
     uint32_t server_pid = 0;
+    uint64_t server_start_ft = 0;
     uint32_t game_pid = 0;
     bool has_tick = false;
     bool playtest_feedback = false;
@@ -860,7 +890,9 @@ inline bool write_marker(const SessionLayout& l, const SessionMarker& m) {
     j.obj["recipe_sha256"] = JsonVal::make_str(m.recipe_sha256);
     j.obj["fs_game"] = JsonVal::make_str(m.fs_game);
     j.obj["host_pid"] = JsonVal::make_int(m.host_pid);
+    j.obj["host_start_ft"] = JsonVal::make_int(static_cast<int64_t>(m.host_start_ft));
     j.obj["server_pid"] = JsonVal::make_int(m.server_pid);
+    j.obj["server_start_ft"] = JsonVal::make_int(static_cast<int64_t>(m.server_start_ft));
     j.obj["game_pid"] = JsonVal::make_int(m.game_pid);
     j.obj["has_tick"] = JsonVal::make_bool(m.has_tick);
     j.obj["playtest_feedback"] = JsonVal::make_bool(m.playtest_feedback);
@@ -886,7 +918,11 @@ inline bool read_marker(const fs::path& marker_path, SessionMarker* out) {
     m.recipe_sha256 = j.str_or("recipe_sha256", "");
     m.fs_game = j.str_or("fs_game", "");
     m.host_pid = static_cast<uint32_t>(j.int_or("host_pid", 0));
+    const int64_t hft = j.int_or("host_start_ft", 0);
+    m.host_start_ft = hft > 0 ? static_cast<uint64_t>(hft) : 0;
     m.server_pid = static_cast<uint32_t>(j.int_or("server_pid", 0));
+    const int64_t sft = j.int_or("server_start_ft", 0);
+    m.server_start_ft = sft > 0 ? static_cast<uint64_t>(sft) : 0;
     m.game_pid = static_cast<uint32_t>(j.int_or("game_pid", 0));
     m.has_tick = j.bool_or("has_tick", false);
     m.playtest_feedback = j.bool_or("playtest_feedback", false);
@@ -913,6 +949,7 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
     marker->recipe_name = req.recipe_name;
     marker->fs_game = req.fs_game;
     marker->host_pid = GetCurrentProcessId();
+    marker->host_start_ft = get_current_process_creation_ft();
     marker->game_pid = req.game_pid;
     marker->has_tick = manifest.files.find("bottickfix.dll.bin") != manifest.files.end() &&
                        fs::is_regular_file(l.bundle_dir / "bottickfix.dll.bin", ec);
@@ -1068,6 +1105,14 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
                 if (err) *err = "failed to record bots.txt orig hash in marker";
                 return false;
             }
+            if (fs::exists(l.bots_txt_bak, ec)) {
+                // A backup left by an older session: keep it under a unique name rather than refuse to start.
+                const fs::path aside = unique_aside_path(l.bots_txt_bak);
+                if (!MoveFileExW(l.bots_txt_bak.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
+                    if (err) *err = "failed to move old bots.txt backup aside";
+                    return false;
+                }
+            }
             if (!fs::copy_file(l.bots_txt, l.bots_txt_bak, ec) || ec) {
                 if (err) *err = "failed to back up bots.txt: " + ec.message();
                 return false;
@@ -1117,13 +1162,25 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
             const bool allow_pad_fem = (femboy_fam >= 0) && (fpct > 0) &&
                                        (static_cast<int>(pad_rng() % 100ULL) < fpct);
             bool pad_fem_used = false;
+            std::vector<std::string> deferred_fem_owner;
             for (const auto& nm : owner_names) {
                 if (final_names.size() >= kDefaultRosterSize) break;
                 const bool is_fem = (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam);
-                if (is_fem && (!allow_pad_fem || pad_fem_used)) continue;
+                if (is_fem && (!allow_pad_fem || pad_fem_used)) {
+                    deferred_fem_owner.push_back(nm);
+                    continue;
+                }
                 if (used_lower.insert(ascii_lower(nm)).second) {
                     if (is_fem) pad_fem_used = true;
                     final_names.push_back(nm);
+                }
+            }
+            if (final_names.size() < 18 && femboy_pct != 0) {
+                for (const auto& nm : deferred_fem_owner) {
+                    if (final_names.size() >= 18) break;
+                    if (used_lower.insert(ascii_lower(nm)).second) {
+                        final_names.push_back(nm);
+                    }
                 }
             }
             if (final_names.size() < 18) {
@@ -1374,10 +1431,63 @@ struct TakeOutReport {
 
 // Reverse-order take-out (port of botplay.py take_out 2507-2628).
 // Adapter is ALWAYS removed first; botnav.dll is NEVER removed if adapter removal fails (I17).
+// Rule for every "not ours any more" case below: leave the file where it is, note it in rep.order, and do NOT count it
+// as an error. An error keeps the marker, and a kept marker makes every later Start Game refuse, so a file we merely
+// chose not to touch must never block the player forever (2026-12-19: the shim rewrites admin/<recipe>.dsr before the
+// host sweeps, so a recipe hash mismatch after a crashed session was a permanent "sweep incomplete" brick).
+// keep_recipe: the incoming session already saved its own rules under the same recipe name; leave that file alone.
 inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
-                              const fs::path& keep_dir, int attempts = 10, int pause_ms = 200) {
+                              const fs::path& keep_dir, int attempts = 10, int pause_ms = 200,
+                              bool keep_recipe = false, bool marker_unreadable = false) {
     TakeOutReport rep;
     std::error_code ec;
+
+    // Moves a leftover bots.txt backup aside under a unique name, so the player's names are kept and the next
+    // session can make its own backup.
+    auto set_bak_aside = [&](const char* why) {
+        const fs::path aside = unique_aside_path(l.bots_txt_bak);
+        if (MoveFileExW(l.bots_txt_bak.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH)) {
+            rep.order.push_back(std::string(why) + "; kept old backup as " + aside.filename().string());
+        } else {
+            rep.errors.push_back(std::string(why) + "; could not move bots.txt.bwded-bak aside");
+        }
+    };
+
+    auto remove_or_aside_cfg = [&](const fs::path& cfg_path, const std::string& label) {
+        if (!fs::exists(cfg_path, ec)) return;
+        std::string txt;
+        bool read_ok = false;
+        for (int i = 0; i < attempts; ++i) {
+            if (read_file_text(cfg_path, &txt)) {
+                read_ok = true;
+                break;
+            }
+            if (!fs::exists(cfg_path, ec)) {
+                read_ok = true;
+                txt.clear();
+                break;
+            }
+            if (i + 1 < attempts) std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
+        }
+        if (!read_ok) {
+            rep.errors.push_back("could not read " + label);
+            return;
+        }
+        if (!fs::exists(cfg_path, ec)) return;
+        if (txt.rfind(kCfgHeader, 0) == 0) {
+            if (remove_file_retry(cfg_path, attempts, pause_ms))
+                rep.order.push_back("removed " + label);
+            else
+                rep.errors.push_back("could not remove " + label);
+        } else {
+            // Not ours: preserve it under a unique name so it never blocks preflight on the next Start.
+            const fs::path aside = unique_aside_path(cfg_path, "changed");
+            if (MoveFileExW(cfg_path.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH))
+                rep.order.push_back("kept changed " + label + " as " + aside.filename().string());
+            else
+                rep.errors.push_back("could not move changed " + label + " aside");
+        }
+    };
 
     auto keep_copy = [&](const fs::path& src, const std::string& name) {
         if (keep_dir.empty()) return;
@@ -1421,8 +1531,9 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
         }
     }
 
-    // 3. Remove plugins/botnav/ and switch
+    // 3. Remove plugins/botnav/ and switch (plus any session-port switch when marker was unreadable)
     if (fs::exists(l.data_dir, ec)) {
+        ec.clear();
         fs::remove_all(l.data_dir, ec);
         if (ec) rep.errors.push_back("could not remove plugins/botnav/: " + ec.message());
         else rep.order.push_back("removed plugins/botnav/");
@@ -1433,9 +1544,21 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
         else
             rep.errors.push_back("could not remove " + l.nav_switch.filename().string());
     }
+    if (marker_unreadable && fs::is_directory(l.plugins, ec)) {
+        for (const auto& entry : fs::directory_iterator(l.plugins, ec)) {
+            const std::string fn = entry.path().filename().string();
+            if (fn.rfind("botnav.on.", 0) == 0 && is_session_port_str(fn.substr(10))) {
+                if (remove_file_retry(entry.path(), attempts, pause_ms))
+                    rep.order.push_back("removed " + fn);
+                else
+                    rep.errors.push_back("could not remove " + fn);
+            }
+        }
+    }
 
     // 4. Remove bottickfix dir and DLLs
     if (fs::exists(l.tick_dir, ec)) {
+        ec.clear();
         fs::remove_all(l.tick_dir, ec);
         if (ec) rep.errors.push_back("could not remove plugins/bottickfix/: " + ec.message());
         else rep.order.push_back("removed plugins/bottickfix/");
@@ -1450,20 +1573,22 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
     }
 
     // 5. Remove session cfg only if header matches kCfgHeader (never touches server.cfg)
-    if (fs::exists(l.cfg, ec)) {
-        std::string txt;
-        if (read_file_text(l.cfg, &txt) && txt.rfind(kCfgHeader, 0) == 0) {
-            if (remove_file_retry(l.cfg, attempts, pause_ms))
-                rep.order.push_back("removed " + l.sv_config);
-            else
-                rep.errors.push_back("could not remove " + l.sv_config);
-        } else {
-            rep.errors.push_back(l.sv_config + " header mismatch; left untouched");
+    remove_or_aside_cfg(l.cfg, l.sv_config);
+    if (marker_unreadable && fs::is_directory(l.session_dir, ec)) {
+        for (const auto& entry : fs::directory_iterator(l.session_dir, ec)) {
+            const std::string fn = entry.path().filename().string();
+            if (fn.rfind("session_", 0) == 0 && fn.size() > 12 &&
+                fn.substr(fn.size() - 4) == ".cfg" &&
+                is_session_port_str(fn.substr(8, fn.size() - 12))) {
+                remove_or_aside_cfg(entry.path(), "bwded/" + fn);
+            }
         }
     }
 
     // 6. Remove admin/<recipe>.dsr ONLY if sha256 matches marker.recipe_sha256
-    if (!mark.recipe_name.empty() && fs::exists(l.recipe, ec)) {
+    if (keep_recipe) {
+        rep.order.push_back("kept admin/" + l.recipe.filename().string() + " (saved by the new session)");
+    } else if (!mark.recipe_name.empty() && fs::exists(l.recipe, ec)) {
         const std::string got = sha256_file(l.recipe);
         if (!mark.recipe_sha256.empty() && got == mark.recipe_sha256) {
             if (remove_file_retry(l.recipe, attempts, pause_ms))
@@ -1471,8 +1596,8 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
             else
                 rep.errors.push_back("could not remove admin/" + l.recipe.filename().string());
         } else {
-            rep.errors.push_back("recipe sha256 mismatch on admin/" + l.recipe.filename().string() +
-                                 "; left untouched");
+            // Changed since staging (normally: the shim saved the next click's rules over it). Inert; leave it.
+            rep.order.push_back("left admin/" + l.recipe.filename().string() + " in place (changed since staging)");
         }
     }
 
@@ -1491,9 +1616,9 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
                 }
             } else if (!cur_exists || (!mark.bots_txt_gen_sha256.empty() && cur_sha == mark.bots_txt_gen_sha256)) {
                 if (!fs::is_regular_file(l.bots_txt_bak, ec)) {
-                    rep.errors.push_back("bots.txt.bwded-bak missing; cannot restore owner bots.txt");
+                    rep.order.push_back("bots.txt.bwded-bak missing; nothing to restore");
                 } else if (sha256_file(l.bots_txt_bak) != mark.bots_txt_orig_sha256) {
-                    rep.errors.push_back("bots.txt.bwded-bak sha256 mismatch; leaving files untouched");
+                    set_bak_aside("bots.txt.bwded-bak changed; bots.txt left as is");
                 } else {
                     bool moved = false;
                     for (int i = 0; i < attempts; ++i) {
@@ -1513,7 +1638,9 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
                     }
                 }
             } else {
-                rep.errors.push_back("bots.txt modified externally; leaving bots.txt and bots.txt.bwded-bak untouched");
+                // The player edited bots.txt since staging: keep his edit, and keep his old file beside it.
+                if (fs::exists(l.bots_txt_bak, ec)) set_bak_aside("bots.txt edited since staging; left as is");
+                else rep.order.push_back("bots.txt edited since staging; left as is");
             }
         } else if (mark.bots_txt_staged) {
             if (cur_exists) {
@@ -1523,9 +1650,12 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
                     else
                         rep.errors.push_back("could not remove generated bots.txt");
                 } else {
-                    rep.errors.push_back("bots.txt modified externally; leaving untouched");
+                    rep.order.push_back("bots.txt edited since staging; left as is");
                 }
             }
+        } else if (fs::exists(l.bots_txt_bak, ec)) {
+            // Leftover backup without marker metadata (e.g. unreadable marker): preserve aside so it never blocks.
+            set_bak_aside("leftover bots.txt.bwded-bak without marker details");
         }
     }
 
@@ -1539,6 +1669,7 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
         remove_file_retry(l.mod_glog_path, attempts, pause_ms);
     }
     if (fs::exists(l.trace_dir, ec)) {
+        ec.clear();
         fs::remove_all(l.trace_dir, ec);
         if (!ec) rep.order.push_back("removed playtest trace dir");
     }
@@ -1557,18 +1688,105 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
         }
     }
 
-    // 9. Remove marker LAST, only if 0 errors
+    // 9. Remove (or set aside if unreadable) marker LAST, only if 0 errors
     if (rep.errors.empty() && fs::exists(l.marker, ec)) {
-        if (remove_file_retry(l.marker, attempts, pause_ms))
-            rep.order.push_back("removed marker");
-        else
-            rep.errors.push_back("could not remove marker");
+        if (marker_unreadable) {
+            const fs::path aside = unique_aside_path(l.marker, "unreadable");
+            if (MoveFileExW(l.marker.c_str(), aside.c_str(), MOVEFILE_WRITE_THROUGH))
+                rep.order.push_back("moved unreadable marker aside as " + aside.filename().string());
+            else
+                rep.errors.push_back("could not move unreadable marker aside");
+        } else {
+            if (remove_file_retry(l.marker, attempts, pause_ms))
+                rep.order.push_back("removed marker");
+            else
+                rep.errors.push_back("could not remove marker");
+        }
     }
     return rep;
 }
 
+enum class SessionPidKind { kHost, kServer };
+
+inline bool image_matches_session_kind(const std::string& img_lower, SessionPidKind kind) {
+    if (img_lower.empty()) return false;
+    if (kind == SessionPidKind::kHost) {
+        return img_lower == "bwded-host.exe";
+    }
+    // Dedicated server is Plutonium/IW5 in production, or bwded-host.exe --fake-server in selftests.
+    return is_plutonium_game_exe(img_lower) || img_lower == "bwded-host.exe";
+}
+
+// Opens a live process ONLY if it matches both the expected executable image AND exact creation
+// time (or, for legacy markers without *_start_ft, existed when the marker was written).
+// Keeping the returned HANDLE across wait/terminate eliminates Windows PID-recycling TOCTOU.
+inline HANDLE open_verified_session_process(uint32_t pid, uint64_t expected_start_ft,
+                                            const fs::path& marker_path, SessionPidKind kind,
+                                            DWORD extra_access = 0) {
+    if (pid == 0) return nullptr;
+    const DWORD access = PROCESS_QUERY_LIMITED_INFORMATION | SYNCHRONIZE | extra_access;
+    HANDLE h = OpenProcess(access, FALSE, pid);
+    if (!h) return nullptr;
+    bool ours = false;
+    uint64_t proc_ft = 0;
+    if (WaitForSingleObject(h, 0) == WAIT_TIMEOUT &&
+        get_process_creation_ft(h, &proc_ft) &&
+        image_matches_session_kind(get_process_image_basename_lower(h), kind)) {
+        if (expected_start_ft != 0) {
+            ours = (proc_ft == expected_start_ft);
+        } else {
+            WIN32_FILE_ATTRIBUTE_DATA fad = {};
+            if (!marker_path.empty() && GetFileAttributesExW(marker_path.c_str(), GetFileExInfoStandard, &fad)) {
+                ULARGE_INTEGER mw;
+                mw.LowPart = fad.ftLastWriteTime.dwLowDateTime;
+                mw.HighPart = fad.ftLastWriteTime.dwHighDateTime;
+                ours = proc_ft <= mw.QuadPart + 10000000ULL;  // 1 s slack for legacy markers
+            }
+        }
+    }
+    if (!ours) {
+        CloseHandle(h);
+        return nullptr;
+    }
+    return h;
+}
+
+inline bool pid_is_from_session(uint32_t pid, const fs::path& marker_path,
+                                uint64_t expected_start_ft = 0,
+                                SessionPidKind kind = SessionPidKind::kHost) {
+    HANDLE h = open_verified_session_process(pid, expected_start_ft, marker_path, kind, 0);
+    if (!h) return false;
+    CloseHandle(h);
+    return true;
+}
+
+inline bool kill_verified_handle(HANDLE h, uint32_t wait_ms = 5000) {
+    if (!h) return true;
+    TerminateProcess(h, 0);
+    return WaitForSingleObject(h, wait_ms) == WAIT_OBJECT_0;
+}
+
+// True when request.json now belongs to a different, active (non-stop) session using the same recipe file.
+// Prevents a still-closing older host from deleting the recipe the incoming session just saved.
+inline bool request_has_newer_session_with_recipe(const fs::path& req_path,
+                                                  const std::string& my_nonce,
+                                                  const std::string& recipe_name) {
+    if (recipe_name.empty()) return false;
+    SessionRequest live_req;
+    if (!parse_request_file(req_path, &live_req, nullptr)) return false;
+    if (live_req.stop_requested) return false;
+    if (live_req.nonce.empty()) return false;
+    if (!my_nonce.empty() && live_req.nonce == my_nonce) return false;
+    const std::string live_recipe = live_req.recipe_name.empty()
+        ? ("bw_session_" + std::to_string(live_req.port))
+        : live_req.recipe_name;
+    return live_recipe == recipe_name;
+}
+
+// keep_recipe_name: the recipe the incoming session saved just before it started this sweep (run_session); a stale
+// marker naming the same recipe must not delete or judge it.
 inline bool sweep_root(const fs::path& root, std::string* summary, int attempts = 10,
-                       int pause_ms = 200) {
+                       int pause_ms = 200, const std::string& keep_recipe_name = "") {
     const fs::path marker_path = root / "plugins" / kMarkerName;
     std::error_code ec;
     if (!fs::exists(marker_path, ec)) {
@@ -1576,11 +1794,15 @@ inline bool sweep_root(const fs::path& root, std::string* summary, int attempts 
         return true;
     }
     SessionMarker m;
+    bool marker_unreadable = false;
     if (!read_marker(marker_path, &m)) {
-        if (summary) *summary = "unreadable marker";
-        return false;
+        // Keep the unreadable marker on disk until take_out succeeds with 0 errors, so retries still see it.
+        marker_unreadable = true;
+        m = SessionMarker{};
+        m.port = kMinSessionPort;
     }
-    if (m.host_pid != 0 && m.host_pid != GetCurrentProcessId() && pid_alive(m.host_pid)) {
+    if (m.host_pid != 0 && m.host_pid != GetCurrentProcessId() &&
+        pid_is_from_session(m.host_pid, marker_path, m.host_start_ft, SessionPidKind::kHost)) {
         if (summary) *summary = "host pid " + std::to_string(m.host_pid) + " still alive; refusing sweep";
         return false;
     }
@@ -1590,10 +1812,25 @@ inline bool sweep_root(const fs::path& root, std::string* summary, int attempts 
         if (summary) *summary = "sweep refused: " + qwhy;
         return false;
     }
-    if (m.server_pid != 0 && pid_alive(m.server_pid)) {
-        kill_pid(m.server_pid, 5000);
+    if (m.server_pid != 0) {
+        HANDLE srv_h = open_verified_session_process(
+            m.server_pid, m.server_start_ft, marker_path, SessionPidKind::kServer, PROCESS_TERMINATE);
+        if (srv_h) {
+            kill_verified_handle(srv_h, 5000);
+            CloseHandle(srv_h);
+        }
     }
-    const TakeOutReport rep = take_out(l, m, l.logs_keep_root / "sweep", attempts, pause_ms);
+    try {
+        const HostIniConfig host_cfg = read_host_ini_config(l.host_ini);
+        if (!host_cfg.blackbox_keep_dir.empty()) {
+            archive_blackbox_session(l, host_cfg.blackbox_keep_dir, m.map_name);
+        }
+    } catch (...) {
+        // Never allow blackbox archival to block or brick swept session recovery.
+    }
+    const bool keep_recipe = !keep_recipe_name.empty() && m.recipe_name == keep_recipe_name;
+    const TakeOutReport rep = take_out(l, m, l.logs_keep_root / "sweep", attempts, pause_ms,
+                                       keep_recipe, marker_unreadable);
     if (!rep.errors.empty()) {
         if (summary) *summary = "sweep incomplete: " + rep.errors.front();
         return false;

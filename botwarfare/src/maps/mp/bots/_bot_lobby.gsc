@@ -679,7 +679,9 @@ lobby_tick( state )
         lobby_create( state, view, request );
         return;
     }
-    available = view.capacity - view.humans - view.spectators;
+    reserve = 0;
+    if ( view.humans == 0 && getdvar( "bw_ded_nonce" ) != "" ) reserve = 1;
+    available = view.capacity - view.humans - view.spectators - reserve;
     target = lobby_fill_count( settings.mode, settings.amount, view.humans, view.spectators,
         settings.countSpec, settings.watch, view.axisHumans, view.alliesHumans, available );
     if ( view.bots.size < target )

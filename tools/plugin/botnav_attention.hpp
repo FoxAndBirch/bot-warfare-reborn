@@ -145,6 +145,7 @@ enum class Priority : std::uint8_t {
     kP6BrainTransitLook    = 6u,
     kP7HorizonScan         = 7u,
     kP0DamageTurn          = 8u,
+    kP5bObjSectorScan      = 9u,
 };
 
 struct FocusIn {
@@ -176,6 +177,14 @@ struct FocusIn {
     bool has_p5_quiet = false;
     Vec3f p5_quiet_pt{};
     bool p5_want_pre_ads = false;
+
+    // Workstream 2 (bots_obj_tactics): Objective Surroundings Sector Scanner.
+    // Ranks strictly below P0..P4 and active (<2.5 s) P5, above P6/P7; sets ready_max_level >= 1 (Alert).
+    // When p5b_override_stale_p5 is true (stale >2.5 s P5 with >=1 other uncovered real exit), breaks P5 briefly.
+    bool has_obj_sector_scan = false;
+    Vec3f p5b_pt{};
+    bool p5b_pre_ads = false;
+    bool p5b_override_stale_p5 = false;
 
     bool has_p6_brain_transit = false;
     Vec3f p6_pt{};
@@ -245,6 +254,10 @@ inline FocusOut select_focus(const FocusIn& in) noexcept {
         return commit(Priority::kP7HorizonScan, in.p7_pt, 0u, false, true);
     }
 #endif
+    if (in.has_obj_sector_scan && in.p5b_override_stale_p5) {
+        const std::uint8_t rmax = in.p5b_pre_ads ? 2u : 1u;
+        return commit(Priority::kP5bObjSectorScan, in.p5b_pt, rmax, in.p5b_pre_ads, true);
+    }
     const bool belief_ok = in.has_p5_belief && (in.p5_belief_prob >= kBeliefPreaimMinProb);
     if (belief_ok || in.has_p5_quiet) {
         const Vec3f& pt = belief_ok ? in.p5_belief_pt : in.p5_quiet_pt;
@@ -258,6 +271,10 @@ inline FocusOut select_focus(const FocusIn& in) noexcept {
 #else
         return commit(Priority::kP5BeliefOrQuietPreaim, pt, rmax, in.p5_want_pre_ads, true);
 #endif
+    }
+    if (in.has_obj_sector_scan) {
+        const std::uint8_t rmax = in.p5b_pre_ads ? 2u : 1u;
+        return commit(Priority::kP5bObjSectorScan, in.p5b_pt, rmax, in.p5b_pre_ads, true);
     }
     if (in.has_p6_brain_transit) {
 #ifdef ATTN_MUTANT_P6_GRANTS_ALERT
@@ -274,6 +291,193 @@ inline FocusOut select_focus(const FocusIn& in) noexcept {
         return commit(Priority::kP7HorizonScan, in.p7_pt, 0u, false, true);
 #endif
     }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Workstream 2 (bots_obj_tactics): Cached Objective Surroundings Sector Scanner
+// Pure C++20 state machine (0 per-tick rays: sectors are cached once per arrival).
+// ---------------------------------------------------------------------------
+constexpr int kObjMaxSectors = 6;
+constexpr float kObjSectorAllyDistU = 260.0f;
+constexpr float kObjSectorAllyConeDeg = 28.0f;
+constexpr float kObjSectorProneClampDeg = 50.0f;
+constexpr std::int32_t kObjSectorP5StaleMs = 2500;
+
+inline float wrap_deg_180(float deg) noexcept {
+    while (deg > 180.0f) deg -= 360.0f;
+    while (deg < -180.0f) deg += 360.0f;
+    return deg;
+}
+
+struct ObjSectorCandidate {
+    Vec3f look_pt{};
+    float yaw_deg = 0.0f;
+    float weight = 0.0f;
+    bool  is_real_exit = true;
+};
+
+struct ObjSectorSlot {
+    bool valid = false;
+    std::uint32_t goal_seq = 0u;
+    std::uint8_t zone_id = 0xFFu;
+    int count = 0;
+    ObjSectorCandidate sectors[kObjMaxSectors]{};
+    int cur_idx = 0;
+    std::int32_t hold_until_ms = 0;
+    std::int32_t p5_steady_since_ms = -100000;
+    float p5_steady_yaw_deg = 0.0f;
+    bool p5_steady_active = false;
+    std::int32_t p5_break_until_ms = 0;
+    std::int32_t p5_break_cooldown_until_ms = 0;
+
+    void clear() noexcept { *this = ObjSectorSlot{}; }
+};
+
+struct ObjSectorScanIn {
+    std::int32_t now_ms = 0;
+    int bot_ent = 0;
+    int cap_rank = 0;
+    bool prone_holding = false;
+    float prone_entry_yaw_deg = 0.0f;
+    bool has_p5_preaim = false;
+    float p5_preaim_yaw_deg = 0.0f;
+    bool weap_allows_ads = true;
+    int pace_pref = 1;
+    // Bitmask of sectors [0..slot.count-1] already covered by a living teammate within 260 u aiming +/-28 deg.
+    std::uint32_t ally_covered_mask = 0u;
+};
+
+struct ObjSectorScanOut {
+    bool active = false;
+    Vec3f look_pt{};
+    bool pre_ads = false;
+    bool override_stale_p5 = false;
+    int selected_idx = -1;
+    int uncovered_count = 0;
+};
+
+inline ObjSectorScanOut step_obj_sector_scan(ObjSectorSlot& slot, const ObjSectorScanIn& in) noexcept {
+    ObjSectorScanOut out{};
+    if (!slot.valid || slot.count <= 0) return out;
+
+    int eligible[kObjMaxSectors]{};
+    int n_elig = 0;
+    int uncovered[kObjMaxSectors]{};
+    int n_uncov = 0;
+    for (int i = 0; i < slot.count && i < kObjMaxSectors; ++i) {
+        if (in.prone_holding) {
+            const float off = std::fabs(wrap_deg_180(slot.sectors[i].yaw_deg - in.prone_entry_yaw_deg));
+            if (off > kObjSectorProneClampDeg) continue;
+        }
+        eligible[n_elig++] = i;
+        if ((in.ally_covered_mask & (1u << static_cast<unsigned>(i))) == 0u) {
+            uncovered[n_uncov++] = i;
+        }
+    }
+    if (n_elig == 0) {
+        // Fallback when prone entry yaw has no cached sector within +/-50 deg: pick closest sector to entry yaw.
+        int best_i = 0;
+        float best_off = 999.0f;
+        for (int i = 0; i < slot.count && i < kObjMaxSectors; ++i) {
+            const float off = std::fabs(wrap_deg_180(slot.sectors[i].yaw_deg - in.prone_entry_yaw_deg));
+            if (off < best_off) { best_off = off; best_i = i; }
+        }
+        eligible[n_elig++] = best_i;
+        uncovered[n_uncov++] = best_i;
+    }
+
+    const int* pool = (n_uncov > 0) ? uncovered : eligible;
+    const int n_pool = (n_uncov > 0) ? n_uncov : n_elig;
+    out.uncovered_count = n_uncov;
+
+    // Track stale P5 pre-aim duration on a single steady angle (>2.5 s)
+    if (in.has_p5_preaim) {
+        if (!slot.p5_steady_active ||
+            std::fabs(wrap_deg_180(in.p5_preaim_yaw_deg - slot.p5_steady_yaw_deg)) > 20.0f) {
+            slot.p5_steady_active = true;
+            slot.p5_steady_since_ms = in.now_ms;
+            slot.p5_steady_yaw_deg = in.p5_preaim_yaw_deg;
+        }
+    } else {
+        slot.p5_steady_active = false;
+        slot.p5_steady_since_ms = -100000;
+    }
+
+    // 1-door / fully-covered room: hold steady pre-aim on the sole sector (never look away from sole entrance!).
+    if (n_pool <= 1) {
+        const int idx = pool[0];
+        slot.cur_idx = idx;
+        slot.hold_until_ms = in.now_ms + 1800;
+        slot.p5_break_until_ms = 0;
+        out.active = true;
+        out.look_pt = slot.sectors[idx].look_pt;
+        out.pre_ads = in.weap_allows_ads;
+        out.override_stale_p5 = false;
+        out.selected_idx = idx;
+        return out;
+    }
+
+    // Multi-entrance objective (>= 2 uncovered sectors): offset start index by cap_rank % n_pool,
+    // hold each sector 1.3-2.4 s (deterministic per-bot jitter), and break stale >2.5 s P5 for 1.2-1.6 s
+    // ONLY when >= 1 other uncovered real exit exists away from P5's direction!
+    auto idx_in_pool = [&](int idx) -> int {
+        for (int p = 0; p < n_pool; ++p) {
+            if (pool[p] == idx) return p;
+        }
+        return -1;
+    };
+    const std::uint32_t jh = static_cast<std::uint32_t>(in.bot_ent * 2654435761u ^
+                                                        static_cast<std::uint32_t>(slot.cur_idx + 1) * 40503u);
+    const std::int32_t dwell_ms = 1300 + static_cast<std::int32_t>(jh % 1101u);  // 1300..2400 ms
+
+    int p_cur = idx_in_pool(slot.cur_idx);
+    if (p_cur < 0 || slot.hold_until_ms <= 0) {
+        const int start_p = ((in.cap_rank >= 0 ? in.cap_rank : 0) % n_pool);
+        slot.cur_idx = pool[start_p];
+        slot.hold_until_ms = in.now_ms + dwell_ms;
+    } else if (in.now_ms >= slot.hold_until_ms) {
+        const int next_p = (p_cur + 1) % n_pool;
+        slot.cur_idx = pool[next_p];
+        slot.hold_until_ms = in.now_ms + dwell_ms;
+    }
+
+    // Check if stale >2.5 s P5 should be broken briefly (1.2-1.6 s) to glance at another uncovered real exit
+    bool break_p5 = false;
+    if (in.has_p5_preaim) {
+        int other_real_idx = -1;
+        for (int p = 0; p < n_pool; ++p) {
+            const int si = pool[p];
+            if (!slot.sectors[si].is_real_exit) continue;
+            if (std::fabs(wrap_deg_180(slot.sectors[si].yaw_deg - in.p5_preaim_yaw_deg)) >= 32.0f) {
+                other_real_idx = si;
+                break;
+            }
+        }
+        if (other_real_idx >= 0) {
+            if (in.now_ms < slot.p5_break_until_ms) {
+                break_p5 = true;
+                if (std::fabs(wrap_deg_180(slot.sectors[slot.cur_idx].yaw_deg - in.p5_preaim_yaw_deg)) < 32.0f) {
+                    slot.cur_idx = other_real_idx;
+                }
+            } else if (slot.p5_steady_active &&
+                       (in.now_ms - slot.p5_steady_since_ms) >= kObjSectorP5StaleMs &&
+                       in.now_ms >= slot.p5_break_cooldown_until_ms) {
+                const std::int32_t brk_ms = 1200 + static_cast<std::int32_t>((jh >> 8u) % 401u);  // 1200..1600 ms
+                slot.p5_break_until_ms = in.now_ms + brk_ms;
+                slot.p5_break_cooldown_until_ms = slot.p5_break_until_ms + kObjSectorP5StaleMs;
+                slot.cur_idx = other_real_idx;
+                slot.hold_until_ms = slot.p5_break_until_ms;
+                break_p5 = true;
+            }
+        }
+    }
+
+    out.active = true;
+    out.look_pt = slot.sectors[slot.cur_idx].look_pt;
+    out.pre_ads = in.weap_allows_ads && (in.pace_pref != 1);
+    out.override_stale_p5 = break_p5;
+    out.selected_idx = slot.cur_idx;
     return out;
 }
 

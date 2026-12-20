@@ -184,7 +184,8 @@ void set_popup_status(const std::string& msg) {
         std::lock_guard<std::mutex> lk(g_session_mu);
         g_last_popup_status = clean;
     }
-    queue_cmd("set bw_ded_status \"" + clean + "\"\n");
+    const bool is_failed = (clean.rfind("FAILED", 0) == 0);
+    queue_cmd("set bw_ded_status \"" + clean + "\"\nset bw_ded_failed \"" + (is_failed ? "1" : "0") + "\"\n");
 }
 
 // Fail-closed arm error reporter: NEVER calls queue_cmd() or any engine function.
@@ -238,9 +239,11 @@ void wait_for_host_exit(uint32_t host_pid, uint32_t wait_ms) {
         wait_h = OpenProcess(SYNCHRONIZE, FALSE, host_pid);
     }
     if (!wait_h && !g_plugins_dir.empty()) {
+        const fs::path marker_path = g_plugins_dir / kMarkerName;
         SessionMarker m;
-        if (read_marker(g_plugins_dir / kMarkerName, &m) && m.host_pid != 0) {
-            wait_h = OpenProcess(SYNCHRONIZE, FALSE, m.host_pid);
+        if (read_marker(marker_path, &m) && m.host_pid != 0) {
+            wait_h = open_verified_session_process(
+                m.host_pid, m.host_start_ft, marker_path, SessionPidKind::kHost, 0);
         }
     }
     if (!wait_h) return;
@@ -414,7 +417,7 @@ std::vector<LobbyBotEntry> roll_and_publish_lobby_roster() {
 // Thread-safe map scanner: uses only g_plutonium_root / g_plugins_dir + SEH-copied type-7 fs_basepath
 // (NEVER calls Dvar_GetVariantString / va() / TLS) and publishes non-archived `set bw_usermaps` plus
 // `set bw_stock_map_filter` / `set bw_nm_miss_<id>` so bots_nextmatch.lua matches server installed-.ff filtering.
-void refresh_usermaps_dvar(bool force = false) {
+void refresh_usermaps_dvar(bool force = false, bool pace_chunks = false) {
     if (!g_armed.load() || !g_launch.lan || g_launch.dedicated) return;
     const fs::path storage = g_plutonium_root.empty() ? fs::path{} : (g_plutonium_root / "storage" / "iw5");
     std::vector<fs::path> dirs;
@@ -445,9 +448,14 @@ void refresh_usermaps_dvar(bool force = false) {
         prev_missing = g_last_missing_stock_maps;
     }
     if (should_publish) {
-        queue_cmd(format_usermaps_dvar_cmd(maps, prev_count));
-        log_line("bw_usermaps updated (" + std::to_string(maps.size()) + "): " +
-                 (csv.empty() ? "<none>" : csv));
+        const auto chunks = split_cbuf_cmd_chunks(format_usermaps_dvar_cmd(maps, prev_count), 2048);
+        for (size_t ci = 0; ci < chunks.size(); ++ci) {
+            if (ci > 0 && pace_chunks) std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            queue_cmd(chunks[ci]);
+        }
+        log_line("bw_usermaps updated (" + std::to_string(maps.size()) + ", " +
+                 std::to_string(chunks.size()) + " chunk(s)): " +
+                 (csv.empty() ? "<none>" : (csv.size() > 200 ? csv.substr(0, 200) + "..." : csv)));
     }
 
     if (stock_ids.empty() && !g_plugins_dir.empty()) {
@@ -531,6 +539,8 @@ fs::file_time_type g_update_status_mtime{};
 std::string g_last_update_key;
 bool g_map_data_missing_set = false;
 bool g_last_map_data_missing = false;
+bool g_installed_versions_set = false;
+InstalledVersionInfo g_last_installed_versions{};
 
 bool refresh_map_data_missing_dvar(bool force) {
     const bool missing = detect_map_data_missing(g_plutonium_root, g_plugins_dir);
@@ -548,6 +558,24 @@ bool refresh_map_data_missing_dvar(bool force) {
         log_line("map_data_missing published: " + std::string(missing ? "1" : "0"));
     }
     return missing;
+}
+
+void refresh_installed_versions_dvar(bool force) {
+    const InstalledVersionInfo ver = detect_installed_versions(g_plutonium_root, g_plugins_dir);
+    bool publish = false;
+    {
+        std::lock_guard<std::mutex> lk(g_update_mu);
+        if (force || !g_installed_versions_set || ver != g_last_installed_versions) {
+            g_installed_versions_set = true;
+            g_last_installed_versions = ver;
+            publish = true;
+        }
+    }
+    if (publish) {
+        queue_cmd(format_installed_version_dvar_cmds(ver));
+        log_line("installed_versions published: core=" + ver.core_version +
+                 " map_data=" + ver.map_data_version);
+    }
 }
 
 std::wstring shim_utf8_to_wide(const std::string& s) {
@@ -653,6 +681,7 @@ void poll_update_status_file(bool force) {
 
 void maybe_launch_startup_update_check() {
     const bool map_data_missing = refresh_map_data_missing_dvar(/*force=*/true);
+    refresh_installed_versions_dvar(/*force=*/true);
     const fs::path state_dir = get_bwr_updater_state_dir();
     if (state_dir.empty()) return;
     const std::string game_dir = seh_read_string_dvar("fs_basepath");
@@ -804,19 +833,22 @@ void lobby_roll_poll_loop() {
                         }
                     }
                     roll_and_publish_lobby_roster_from_cfg(std::move(cfg));
-                    refresh_usermaps_dvar(/*force=*/false);
+                    refresh_usermaps_dvar(/*force=*/false, /*pace_chunks=*/true);
                     refresh_map_data_missing_dvar(/*force=*/false);
+                    refresh_installed_versions_dvar(/*force=*/false);
                     poll_update_status_file(/*force=*/false);
                     ticks_since_usermaps = 0;
                 } else if (++ticks_since_usermaps >= 40) {
                     ticks_since_usermaps = 0;
-                    refresh_usermaps_dvar(/*force=*/false);
+                    refresh_usermaps_dvar(/*force=*/false, /*pace_chunks=*/true);
                     refresh_map_data_missing_dvar(/*force=*/false);
+                    refresh_installed_versions_dvar(/*force=*/false);
                     poll_update_status_file(/*force=*/false);
                 }
             } else if (++ticks_since_usermaps >= 40) {
                 ticks_since_usermaps = 0;
                 refresh_map_data_missing_dvar(/*force=*/false);
+                refresh_installed_versions_dvar(/*force=*/false);
                 poll_update_status_file(/*force=*/false);
             }
         }
@@ -830,7 +862,8 @@ void sweep_stale_session_if_needed() {
     const fs::path host_exe = g_plugins_dir / "bwded" / "bwded-host.exe";
     if (!fs::exists(marker, ec) || !fs::is_regular_file(host_exe, ec)) return;
     SessionMarker m;
-    if (read_marker(marker, &m) && m.host_pid != 0 && pid_alive(m.host_pid)) return;
+    if (read_marker(marker, &m) && m.host_pid != 0 &&
+        pid_is_from_session(m.host_pid, marker, m.host_start_ft, SessionPidKind::kHost)) return;
     std::string err;
     uint32_t pid = 0;
     const std::vector<std::string> argv = {
@@ -1444,7 +1477,7 @@ public:
                 queue_cmd(pt_cmd);
             }
         }
-        refresh_usermaps_dvar(/*force=*/true);
+        refresh_usermaps_dvar(/*force=*/true, /*pace_chunks=*/true);
         maybe_launch_startup_update_check();
         log_line(std::string("ARMED (") + when +
                  ": LAN client; swapped [0x013071d0] -> hooked_xpartygo; 10 call targets matched DB3; bw_ded_armed=1)");

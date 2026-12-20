@@ -34,6 +34,7 @@ Before you even load a map, your MW3 Private Match lobby feels alive:
 
 - **Real-Time Lobby Roster:** Bots trickle naturally into the Private Match player list with their real names, difficulty-matched levels, prestige icons, and a live `N/18 Players` counter that responds instantly as you change bot count or skill.
 - **Shuffle Lobby:** Click **Shuffle Lobby** right inside Private Match to roll a fresh cast of bots anytime before starting.
+- **Bot Name Generator Toggle (`bw_ded_random_names`, default `ON`):** Leave **ON** for fresh generated handles blended with your `storage/iw5/bots.txt` list, or switch **Bot Name Generator** to **OFF** under **PRIVATE MATCH -> BOT WARFARE -> Lobby & Bots** to use only names from `storage/iw5/bots.txt` (persisted across restarts).
 - **1-for-1 Match Parity:** When you press **START GAME**, the exact same bots sitting in your lobby drop into the match with identical names, ranks, prestiges, and skill tiers.
 - **LAN-Safe Pure Lua UI:** Built with pure Lua overlays using native IW5 rank and prestige shaders. Stays completely hidden and inert in Online mode.
 

@@ -882,7 +882,8 @@ brain_equip_snapshot()
         is_car = 1;
 
     role_ov = 0;
-    if ( isdefined( level.gametype ) && ( level.gametype == "sd" || level.gametype == "dd" ) &&
+    if ( isdefined( level.gametype ) &&
+         ( level.gametype == "sd" || ( level.gametype == "dd" && !maps\mp\_utility::inovertime() ) ) &&
          isdefined( game[ "defenders" ] ) && isdefined( self.team ) && self.team == game[ "defenders" ] )
         role_ov = 1;
     else if ( isdefined( level.gametype ) && level.gametype == "infect" &&

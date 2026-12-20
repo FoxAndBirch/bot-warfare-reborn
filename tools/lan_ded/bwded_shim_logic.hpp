@@ -943,12 +943,19 @@ inline std::vector<LobbyBotEntry> roll_lobby_roster(const LobbyRollConfig& cfg) 
                 femboy_in_pool = true;
             }
         }
-        if (pool.size() < static_cast<size_t>(count) + 16) {
+        if (pool.size() < static_cast<size_t>(count) && cfg.femboy_chance_pct != 0) {
+            for (const auto& nm : fem_owner) {
+                if (pool.size() >= static_cast<size_t>(count)) break;
+                push_unique(nm);
+            }
+        }
+        if (pool.size() < static_cast<size_t>(count)) {
             const int fill_fem_pct = (allow_femboy && !femboy_in_pool) ? 100 : 0;
             const GeneratedRoster gen = generate_session_roster(
                 kDefaultRosterSize, {}, 0, seed ^ 0x5A5AA5A587654321ULL, fill_fem_pct,
                 static_cast<size_t>(std::max(0, non_unc_count)));
             for (const auto& nm : gen.names) {
+                if (pool.size() >= static_cast<size_t>(count)) break;
                 if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam &&
                     (!allow_femboy || femboy_in_pool)) {
                     continue;
@@ -970,14 +977,20 @@ inline std::vector<LobbyBotEntry> roll_lobby_roster(const LobbyRollConfig& cfg) 
             used_names.insert(key);
             return nm;
         }
-        if (need_unc_roster) {
+        if (need_unc_roster && cfg.random_names) {
             for (int attempt = 0; attempt < 32; ++attempt) {
                 const std::string nm = namegen_detail::make_neutral_candidate(rng);
                 if (!nm.empty() && used_names.insert(ascii_lower(nm)).second) return nm;
             }
         }
+        if (need_unc_roster && !cfg.random_names) {
+            for (const auto& nm : pool) {
+                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) continue;
+                if (used_names.insert(ascii_lower(nm)).second) return nm;
+            }
+        }
         for (const auto& nm : pool) {
-            if (need_unc_roster && !is_unc_allowed_name(nm)) continue;
+            if (need_unc_roster && cfg.random_names && !is_unc_allowed_name(nm)) continue;
             if (used_names.insert(ascii_lower(nm)).second) return nm;
         }
         return "Bot_" + std::to_string(used_names.size() + 1);
@@ -1232,12 +1245,36 @@ inline std::string normalize_launch_fs_game(const std::string& raw_fs_game) {
     return trimmed;
 }
 
-inline constexpr size_t kMaxUsermapsSlots = 64;
+inline constexpr size_t kMaxUsermapsSlots = 162;  // 6 full 27-slot pages in Next Match
+inline constexpr size_t kMaxUsermapsCsvChars = 900;  // keep single-line `set bw_usermaps` under IW5 1024-byte MAX_STRING_CHARS
+
+// Split a multi-line Cbuf command string into line-aligned chunks <= max_bytes so
+// large publishes (e.g. 90-162 custom maps) never overflow IW5's Cbuf_AddText ring buffer.
+inline std::vector<std::string> split_cbuf_cmd_chunks(const std::string& cmd, size_t max_bytes = 2048) {
+    std::vector<std::string> chunks;
+    if (cmd.empty()) return chunks;
+    if (max_bytes < 128) max_bytes = 128;
+    std::string cur;
+    size_t pos = 0;
+    while (pos < cmd.size()) {
+        const size_t nl = cmd.find('\n', pos);
+        const size_t end = (nl == std::string::npos) ? cmd.size() : (nl + 1);
+        const std::string line = cmd.substr(pos, end - pos);
+        if (!cur.empty() && cur.size() + line.size() > max_bytes) {
+            chunks.push_back(std::move(cur));
+            cur.clear();
+        }
+        cur += line;
+        pos = end;
+    }
+    if (!cur.empty()) chunks.push_back(std::move(cur));
+    return chunks;
+}
 
 // Non-archived client-only dvar command publishing installed usermaps/mp_* names:
-// keeps CSV bw_usermaps for diagnostics/back-compat, plus pre-split bw_usermap_1..N and
-// bw_usermap_label_1..N (falling back to raw map ID on label collision) for stdlib-free Lua,
-// with sentinel + stale slot clears through max(N+1, prev_count).
+// keeps CSV bw_usermaps (safely capped <= 900 chars) for diagnostics/back-compat, plus pre-split
+// bw_usermap_1..N and bw_usermap_label_1..N (falling back to raw map ID on label collision) for
+// stdlib-free Lua, with sentinel + stale slot clears through max(N+1, prev_count).
 inline std::string format_usermaps_dvar_cmd(const std::vector<std::string>& maps, size_t prev_count = 0) {
     std::vector<std::string> clean_maps;
     clean_maps.reserve(std::min(maps.size(), kMaxUsermapsSlots));
@@ -1255,8 +1292,14 @@ inline std::string format_usermaps_dvar_cmd(const std::vector<std::string>& maps
         ++label_counts[ascii_lower(lbl)];
     }
 
+    std::string csv_diag = sanitize_cfg_value(join_usermaps_csv(clean_maps));
+    if (csv_diag.size() > kMaxUsermapsCsvChars) {
+        const size_t cut = csv_diag.rfind(',', kMaxUsermapsCsvChars);
+        csv_diag = (cut != std::string::npos) ? csv_diag.substr(0, cut) : csv_diag.substr(0, kMaxUsermapsCsvChars);
+    }
+
     std::ostringstream ss;
-    ss << "set bw_usermaps \"" << sanitize_cfg_value(join_usermaps_csv(clean_maps)) << "\"\n";
+    ss << "set bw_usermaps \"" << csv_diag << "\"\n";
     for (size_t i = 0; i < clean_maps.size(); ++i) {
         const size_t slot = i + 1;
         const std::string& lbl = (label_counts[ascii_lower(labels[i])] > 1) ? clean_maps[i] : labels[i];
@@ -1355,6 +1398,7 @@ inline constexpr int64_t kUpdaterCheckCooldownSeconds = 6 * 3600;
 
 struct UpdateStatusSnapshot {
     bool available = false;
+    bool checked = false;
     std::string version_key;
     std::string label;
     std::string size_label;
@@ -1367,6 +1411,11 @@ inline bool parse_update_status_json(const std::string& text, UpdateStatusSnapsh
     if (!json_parse(text, &j) || j.type != JsonVal::kObj) return false;
     UpdateStatusSnapshot s;
     s.available = j.bool_or("available", false);
+    std::string checked_utc = sanitize_cfg_value(j.str_or("checked_utc", ""));
+    if (checked_utc.empty()) {
+        checked_utc = sanitize_cfg_value(j.str_or("checked_at", ""));
+    }
+    s.checked = s.available || !checked_utc.empty();
     s.version_key = sanitize_cfg_value(j.str_or("version_key", ""));
     s.label = sanitize_cfg_value(j.str_or("label", ""));
     s.size_label = sanitize_cfg_value(j.str_or("size_label", ""));
@@ -1383,6 +1432,7 @@ inline bool parse_update_status_json(const std::string& text, UpdateStatusSnapsh
 inline std::string format_update_status_dvar_cmds(const UpdateStatusSnapshot& s) {
     std::ostringstream ss;
     ss << "set bw_update_available \"" << (s.available ? "1" : "0") << "\"\n";
+    ss << "set bw_update_checked \"" << (s.checked ? "1" : "0") << "\"\n";
     ss << "set bw_update_key \"" << sanitize_cfg_value(s.version_key) << "\"\n";
     ss << "set bw_update_label \"" << sanitize_cfg_value(s.label) << "\"\n";
     ss << "set bw_update_size \"" << sanitize_cfg_value(s.size_label) << "\"\n";
@@ -1439,6 +1489,87 @@ inline bool detect_map_data_missing(const fs::path& pluto_root, const fs::path& 
     const bool has_bundle_bna = dir_has_any_bna_file(bundle / "data");
     const bool has_storage_bna = !pluto_root.empty() && dir_has_any_bna_file(pluto_root / "storage" / "iw5" / "botnav");
     return !has_bundle_bna && !has_storage_bna;
+}
+
+struct InstalledVersionInfo {
+    std::string core_version;      // e.g. "v1.2.0" or "dev"
+    std::string map_data_version;  // e.g. "v2" or "Missing"
+
+    bool operator==(const InstalledVersionInfo& o) const {
+        return core_version == o.core_version && map_data_version == o.map_data_version;
+    }
+    bool operator!=(const InstalledVersionInfo& o) const { return !(*this == o); }
+};
+
+inline std::string normalize_display_core_version(const std::string& raw) {
+    std::string s = sanitize_cfg_value(raw);
+    size_t a = 0;
+    while (a < s.size() && std::isspace(static_cast<unsigned char>(s[a]))) ++a;
+    size_t b = s.size();
+    while (b > a && std::isspace(static_cast<unsigned char>(s[b - 1]))) --b;
+    s = s.substr(a, b - a);
+    if (s.empty()) return {};
+    if (s[0] == 'v' || s[0] == 'V') s.erase(0, 1);
+    if (s.empty() || s == "0.0.0") return {};
+    for (char c : s) {
+        const unsigned char u = static_cast<unsigned char>(c);
+        if (!std::isalnum(u) && c != '.' && c != '-' && c != '_') return {};
+    }
+    if (!std::isdigit(static_cast<unsigned char>(s[0]))) return {};
+    return "v" + s;
+}
+
+// Offline read of installed Core and Map Data Pack versions from plugins/bwded/manifest.json
+// (fallback .bwr-installed) and plugins/bwded/data_manifest.json + .bna presence.
+inline InstalledVersionInfo detect_installed_versions(const fs::path& pluto_root, const fs::path& plugins_dir) {
+    InstalledVersionInfo info;
+    info.core_version = "dev";
+    info.map_data_version = "Missing";
+
+    const fs::path bundle = !plugins_dir.empty()
+        ? (plugins_dir / "bwded")
+        : (!pluto_root.empty() ? (pluto_root / "plugins" / "bwded") : fs::path{});
+    if (bundle.empty()) return info;
+
+    {
+        std::string mf_txt;
+        JsonVal j;
+        if (read_file_text(bundle / "manifest.json", &mf_txt) &&
+            json_parse(mf_txt, &j) && j.type == JsonVal::kObj) {
+            const std::string cv = normalize_display_core_version(j.str_or("core_version", ""));
+            if (!cv.empty()) info.core_version = cv;
+        }
+    }
+    if (info.core_version == "dev") {
+        std::string legacy_txt;
+        if (read_file_text(bundle / ".bwr-installed", &legacy_txt)) {
+            const std::string lv = normalize_display_core_version(legacy_txt);
+            if (!lv.empty()) info.core_version = lv;
+        }
+    }
+
+    {
+        std::string dm_txt;
+        JsonVal dj;
+        const bool has_bna = dir_has_any_bna_file(bundle / "data") ||
+                             (!pluto_root.empty() && dir_has_any_bna_file(pluto_root / "storage" / "iw5" / "botnav"));
+        if (has_bna && read_file_text(bundle / "data_manifest.json", &dm_txt) &&
+            json_parse(dm_txt, &dj) && dj.type == JsonVal::kObj &&
+            dj.int_or("version", 0) == 1 && dj.int_or("map_data_version", 0) > 0) {
+            auto fit = dj.obj.find("files");
+            if (fit != dj.obj.end() && fit->second.type == JsonVal::kObj && !fit->second.obj.empty()) {
+                info.map_data_version = "v" + std::to_string(dj.int_or("map_data_version", 0));
+            }
+        }
+    }
+    return info;
+}
+
+inline std::string format_installed_version_dvar_cmds(const InstalledVersionInfo& info) {
+    std::ostringstream ss;
+    ss << "set bw_installed_core \"" << sanitize_cfg_value(info.core_version.empty() ? "dev" : info.core_version) << "\"\n";
+    ss << "set bw_installed_map_data \"" << sanitize_cfg_value(info.map_data_version.empty() ? "Missing" : info.map_data_version) << "\"\n";
+    return ss.str();
 }
 
 // Edge-triggered latch for bw_update_req: fires once per non-empty action string, then

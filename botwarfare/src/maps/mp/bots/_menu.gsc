@@ -1633,7 +1633,7 @@ menu_bind_players( domain )
                 b.requests = [];
                 b.inputs = [];
                 b.ig_open_gen = 0;
-                b.ig_last_tab = 0;
+                b.ig_last_tab = 8;
                 b.greeting = gettime() + 1000;
                 b.hint = gettime() + 6000;
                 actor.bot_menu_binding = b;
@@ -2689,7 +2689,157 @@ menu_ig_page_id( tab_idx )
     if ( tab_idx == 5 ) return "man_living";
     if ( tab_idx == 6 ) return "man_senses";
     if ( tab_idx == 7 && maps\mp\bots\_bot_nextmatch::nm_shown() ) return "nextmatch";
-    return "man_bots";
+    if ( tab_idx == 8 ) return "quick";
+    if ( tab_idx == 9 ) return "presets";
+    return "quick";
+}
+
+menu_ig_quick_target( idx )
+{
+    qt = spawnstruct();
+    if ( idx == 0 ) { qt.page = "man_bots"; qt.row = 1; return qt; }
+    if ( idx == 1 ) { qt.page = "man_team"; qt.row = 6; return qt; }
+    if ( idx == 2 ) { qt.page = "man_team"; qt.row = 7; return qt; }
+    if ( idx == 3 ) { qt.page = "man_persona"; qt.row = 2; return qt; }
+    if ( idx == 4 ) { qt.page = "man_persona"; qt.row = 0; return qt; }
+    if ( idx == 5 ) { qt.page = "man_living"; qt.row = 0; return qt; }
+    if ( idx == 6 ) { qt.page = "man_living"; qt.row = 8; return qt; }
+    if ( idx == 7 ) { qt.page = "man_loadout"; qt.row = 9; return qt; }
+    if ( idx == 8 ) { qt.page = "man_streaks"; qt.row = 5; return qt; }
+    if ( idx == 9 ) { qt.page = "man_persona"; qt.row = 5; return qt; }
+    if ( idx == 10 ) { qt.page = "man_senses"; qt.row = 1; return qt; }
+    if ( idx == 11 ) { qt.page = "man_living"; qt.row = 13; return qt; }
+    return undefined;
+}
+
+menu_ig_apply_preset( pid )
+{
+    old_fill = getdvarint( "bots_manage_fill" );
+    label = "";
+    if ( pid == 0 )
+    {
+        label = "Classic Casual";
+        setdvar( "bots_manage_fill", 12 );
+        setdvar( "bots_manage_fill_mode", 0 );
+        setdvar( "bots_skill", "casual" );
+        setdvar( "bots_skill_own_team", "same" );
+        setdvar( "bots_brain_chemistry", 0 );
+        setdvar( "bots_nade_tempo", 1 );
+        setdvar( "bots_play_nade", 1 );
+        setdvar( "bots_personality", 1 );
+        setdvar( "bots_banter", 1 );
+        setdvar( "bots_main_chat", "1.0" );
+        setdvar( "bots_living_rework", 1 );
+        setdvar( "bots_antics", 1 );
+        setdvar( "bots_antics_tbag", 1 );
+        setdvar( "bots_buddy_pairs", 1 );
+        setdvar( "bots_buddy_human", 1 );
+        setdvar( "bots_route_spread", 50 );
+        setdvar( "bots_hearing_v2", 1 );
+        setdvar( "bots_quiet_approach", 1 );
+        setdvar( "bots_sky_shadow", 1 );
+        setdvar( "bots_sky_guns", 2 );
+        setdvar( "bots_loadout_riot_shields", 1 );
+        setdvar( "bots_loadout_offensive_launchers", 1 );
+        setdvar( "bots_loadout_weapon_tubes", 1 );
+        setdvar( "bots_loadout_deathstreaks", 1 );
+    }
+    else if ( pid == 1 )
+    {
+        label = "Sweaty Lobby";
+        setdvar( "bots_manage_fill", 12 );
+        setdvar( "bots_manage_fill_mode", 0 );
+        setdvar( "bots_skill", "legend" );
+        setdvar( "bots_skill_own_team", "same" );
+        setdvar( "bots_brain_chemistry", 1 );
+        setdvar( "bots_nade_tempo", 1 );
+        setdvar( "bots_play_nade", 1 );
+        setdvar( "bots_personality", 1 );
+        setdvar( "bots_banter", 1 );
+        setdvar( "bots_main_chat", "0.5" );
+        setdvar( "bots_living_rework", 1 );
+        setdvar( "bots_antics", 1 );
+        setdvar( "bots_antics_tbag", 1 );
+        setdvar( "bots_buddy_pairs", 1 );
+        setdvar( "bots_route_spread", 50 );
+        setdvar( "bots_hearing_v2", 1 );
+        setdvar( "bots_quiet_approach", 1 );
+        setdvar( "bots_senses_steps_level", 75 );
+        setdvar( "bots_sky_shadow", 1 );
+        setdvar( "bots_sky_guns", 2 );
+        setdvar( "bots_ks_aa_share", 50 );
+        setdvar( "bots_loadout_riot_shields", 0 );
+        setdvar( "bots_loadout_offensive_launchers", 0 );
+        setdvar( "bots_loadout_weapon_tubes", 0 );
+        setdvar( "bots_loadout_deathstreaks", 0 );
+        setdvar( "bots_class_change", 1 );
+    }
+    else if ( pid == 2 )
+    {
+        label = "Pure Chaos";
+        setdvar( "bots_manage_fill", 18 );
+        setdvar( "bots_manage_fill_mode", 0 );
+        setdvar( "bots_skill", "mixed" );
+        setdvar( "bots_skill_own_team", "same" );
+        setdvar( "bots_brain_chemistry", 3 );
+        setdvar( "bots_nade_tempo", 2 );
+        setdvar( "bots_play_nade", 1 );
+        setdvar( "bots_personality", 1 );
+        setdvar( "bots_banter", 1 );
+        setdvar( "bots_main_chat", "2.0" );
+        setdvar( "bots_banter_reply_chance", 100 );
+        setdvar( "bots_banter_crossfire_chance", 40 );
+        setdvar( "bots_living_rework", 1 );
+        setdvar( "bots_antics", 1 );
+        setdvar( "bots_antics_tbag", 1 );
+        setdvar( "bots_antics_grudge_max", 3 );
+        setdvar( "bots_social_hunt", 1 );
+        setdvar( "bots_social_hunt_bots", 3 );
+        setdvar( "bots_route_spread", 80 );
+        setdvar( "bots_play_killstreak", 1 );
+        setdvar( "bots_rides", 1 );
+        setdvar( "bots_loadout_riot_shields", 1 );
+        setdvar( "bots_loadout_offensive_launchers", 1 );
+        setdvar( "bots_loadout_weapon_tubes", 1 );
+        setdvar( "bots_loadout_deathstreaks", 1 );
+    }
+    else if ( pid == 3 )
+    {
+        label = "Tactical";
+        setdvar( "bots_manage_fill", 12 );
+        setdvar( "bots_manage_fill_mode", 0 );
+        setdvar( "bots_skill", "veteran" );
+        setdvar( "bots_skill_own_team", "same" );
+        setdvar( "bots_brain_chemistry", 2 );
+        setdvar( "bots_nade_tempo", 1 );
+        setdvar( "bots_play_nade", 1 );
+        setdvar( "bots_personality", 1 );
+        setdvar( "bots_banter", 0 );
+        setdvar( "bots_living_rework", 1 );
+        setdvar( "bots_antics", 0 );
+        setdvar( "bots_antics_tbag", 0 );
+        setdvar( "bots_buddy_pairs", 1 );
+        setdvar( "bots_buddy_human", 1 );
+        setdvar( "bots_route_spread", 50 );
+        setdvar( "bots_hearing_v2", 1 );
+        setdvar( "bots_quiet_approach", 1 );
+        setdvar( "bots_senses_steps_level", 75 );
+        setdvar( "bots_sky_shadow", 1 );
+        setdvar( "bots_sky_guns", 2 );
+        setdvar( "bots_loadout_riot_shields", 0 );
+        setdvar( "bots_loadout_weapon_tubes", 0 );
+        setdvar( "bots_loadout_deathstreaks", 0 );
+        setdvar( "bots_loadout_stealth_perks", 1 );
+        setdvar( "bots_class_change", 1 );
+    }
+    else
+    {
+        return "";
+    }
+    maps\mp\bots\_bot_identity::identity_lobby_tiers_stale();
+    if ( getdvarint( "bots_manage_fill" ) < old_fill )
+        maps\mp\bots\_bot_nextmatch::nm_set( "trim", "1" );
+    return label;
 }
 
 menu_ig_open( b )
@@ -2706,8 +2856,8 @@ menu_ig_open( b )
     m.lua_sent = [];
     m.lua_msg = "";
     m.tab_idx = b.ig_last_tab;
-    if ( m.tab_idx < 0 || m.tab_idx > 7 || ( m.tab_idx == 7 && ( !maps\mp\bots\_bot_nextmatch::nm_shown() || isdefined( level.bots_nm_hold ) ) ) )
-        m.tab_idx = 0;
+    if ( m.tab_idx < 0 || m.tab_idx > 9 || ( m.tab_idx == 7 && ( !maps\mp\bots\_bot_nextmatch::nm_shown() || isdefined( level.bots_nm_hold ) ) ) )
+        m.tab_idx = 8;
     m.page = menu_ig_page_id( m.tab_idx );
     m.cursor = [];
     m.cursor[ "Main" ] = 0;
@@ -2809,7 +2959,35 @@ menu_ig_push_state( m, force )
         self menu_ig_push_if_dirty( m, "bw_ig_v2", sure );
         self menu_ig_push_if_dirty( m, "bw_ig_v3", queued );
         self menu_ig_push_if_dirty( m, "bw_ig_v4", lob );
-        for ( r = 5; r < 16; r++ )
+        self menu_ig_push_if_dirty( m, "bw_ig_v5", maps\mp\bots\_bot_nextmatch::nm_cur_map_label() );
+        self menu_ig_push_if_dirty( m, "bw_ig_v6", maps\mp\bots\_bot_nextmatch::nm_picked_map_id() );
+        self menu_ig_push_if_dirty( m, "bw_ig_v7", maps\mp\bots\_bot_nextmatch::nm_picked_mode_id() );
+        self menu_ig_push_if_dirty( m, "bw_ig_v8", getdvar( "mapname" ) );
+        for ( r = 9; r < 16; r++ )
+            self menu_ig_push_if_dirty( m, "bw_ig_v" + r, "" );
+        return;
+    }
+
+    if ( page == "quick" )
+    {
+        for ( r = 0; r < 16; r++ )
+        {
+            v = "";
+            qt = menu_ig_quick_target( r );
+            if ( isdefined( qt ) && isdefined( m.option[ "Value" ] ) &&
+                 isdefined( m.option[ "Value" ][ qt.page ] ) &&
+                 isdefined( m.option[ "Value" ][ qt.page ][ qt.row ] ) )
+            {
+                v = "" + m.option[ "Value" ][ qt.page ][ qt.row ];
+            }
+            self menu_ig_push_if_dirty( m, "bw_ig_v" + r, v );
+        }
+        return;
+    }
+
+    if ( page == "presets" )
+    {
+        for ( r = 0; r < 16; r++ )
             self menu_ig_push_if_dirty( m, "bw_ig_v" + r, "" );
         return;
     }
@@ -2826,10 +3004,9 @@ menu_ig_push_state( m, force )
     }
 }
 
-menu_ig_run_row( m, row, step )
+menu_ig_run_page_row( m, page, row, step )
 {
     if ( !menu_session_live( m ) || m.binding.actor != self ) return;
-    page = m.page;
     if ( !isdefined( m.option[ "Function" ] ) || !isdefined( m.option[ "Function" ][ page ] ) ) return;
     fn = m.option[ "Function" ][ page ][ row ];
     if ( !isdefined( fn ) ) return;
@@ -2847,6 +3024,19 @@ menu_ig_run_row( m, row, step )
         self [[ fn ]]( m.option[ "Arg1" ][ page ][ row ], m.option[ "Arg2" ][ page ][ row ] );
     if ( isdefined( self.bot_menu_dispatch ) && self.bot_menu_dispatch == d ) self.bot_menu_dispatch = undefined;
     m.dirty = true;
+}
+
+menu_ig_run_row( m, row, step )
+{
+    if ( !menu_session_live( m ) || m.binding.actor != self ) return;
+    if ( m.page == "quick" )
+    {
+        qt = menu_ig_quick_target( row );
+        if ( !isdefined( qt ) ) return;
+        self menu_ig_run_page_row( m, qt.page, qt.row, step );
+        return;
+    }
+    self menu_ig_run_page_row( m, m.page, row, step );
 }
 
 menu_ig_watch( b )
@@ -2875,7 +3065,7 @@ menu_ig_watch( b )
         else if ( issubstr( resp, "bwig_tab_" ) && resp.size > 9 )
         {
             t = int( getsubstr( resp, 9 ) );
-            if ( t >= 0 && t <= 7 )
+            if ( t >= 0 && t <= 9 )
             {
                 if ( t == 7 && ( !maps\mp\bots\_bot_nextmatch::nm_shown() || isdefined( level.bots_nm_hold ) ) ) continue;
                 m.tab_idx = t;
@@ -2884,6 +3074,17 @@ menu_ig_watch( b )
                 m.lua_msg = "";
                 self menu_rebuild( m );
                 self menu_ig_push_state( m, true );
+            }
+        }
+        else if ( issubstr( resp, "bwig_preset_" ) && resp.size > 12 )
+        {
+            pid = int( getsubstr( resp, 12 ) );
+            pname = menu_ig_apply_preset( pid );
+            if ( pname != "" )
+            {
+                m.lua_msg = "Applied preset: " + pname;
+                self menu_rebuild( m );
+                self menu_ig_push_state( m, false );
             }
         }
         else if ( issubstr( resp, "bwig_act_" ) && resp.size > 9 )
@@ -2992,6 +3193,43 @@ menu_ig_watch( b )
             self.bots_nm_sure = undefined;
             maps\mp\bots\_bot_nextmatch::nm_step_mode( 1 );
             m.lua_msg = "Selected mode: " + maps\mp\bots\_bot_nextmatch::nm_picked_mode_label();
+            self menu_ig_push_state( m, false );
+        }
+        else if ( issubstr( resp, "bwig_nm_map_" ) && resp.size > 12 )
+        {
+            map_id = getsubstr( resp, 12 );
+            idx = maps\mp\bots\_bot_nextmatch::nm_find_map_index( map_id );
+            if ( idx >= 0 )
+            {
+                m.nm_sure = undefined;
+                self.bots_nm_sure = undefined;
+                maps\mp\bots\_bot_nextmatch::nm_set( "pm", "" + idx );
+                m.lua_msg = "Selected map: " + maps\mp\bots\_bot_nextmatch::nm_picked_map_label();
+                self menu_ig_push_state( m, false );
+            }
+        }
+        else if ( issubstr( resp, "bwig_nm_mode_" ) && resp.size > 13 )
+        {
+            mode_id = getsubstr( resp, 13 );
+            idx = maps\mp\bots\_bot_nextmatch::nm_find_mode_index( mode_id );
+            if ( idx >= 0 )
+            {
+                m.nm_sure = undefined;
+                self.bots_nm_sure = undefined;
+                maps\mp\bots\_bot_nextmatch::nm_set( "pg", "" + idx );
+                maps\mp\bots\_bot_nextmatch::nm_set( "p1", "" );
+                maps\mp\bots\_bot_nextmatch::nm_set( "p2", "" );
+                maps\mp\bots\_bot_nextmatch::nm_set( "p3", "" );
+                m.lua_msg = "Selected mode: " + maps\mp\bots\_bot_nextmatch::nm_picked_mode_label();
+                self menu_ig_push_state( m, false );
+            }
+        }
+        else if ( resp == "bwig_nm_rand" )
+        {
+            m.nm_sure = undefined;
+            self.bots_nm_sure = undefined;
+            maps\mp\bots\_bot_nextmatch::nm_pick_random_map();
+            m.lua_msg = "Random map: " + maps\mp\bots\_bot_nextmatch::nm_picked_map_label();
             self menu_ig_push_state( m, false );
         }
         else if ( resp == "bwig_nm_now" || resp == "bwig_nm_after" || resp == "bwig_nm_lobby" )

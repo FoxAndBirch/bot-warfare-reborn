@@ -1379,7 +1379,16 @@ bool trace_belief_dispatch(botnav::opcodes::BotOp op) {
             if (!arg_given(i) || arg_type(i) != kTypeVector) continue;
             Vec3 p{};
             if (!arg_vec("belief_obj_v2", i, &p)) continue;
-            const std::uint8_t zi = zone_of_pos(p.x, p.y, p.z);
+            std::uint8_t zi = zone_of_pos(p.x, p.y, p.z);
+            if (zi >= g_belief.zone_count() && polyg::pg_loaded && btzg::g_btz.loaded() &&
+                std::isfinite(p.x) && std::isfinite(p.y) && std::isfinite(p.z)) {
+                const botnav::poly::Projection pr =
+                    polyg::pg_poly.project_down_fallback(botnav::poly::V3{p.x, p.y, p.z}, 48.0, 64.0);
+                if (pr.ok) {
+                    const std::uint8_t fzi = btzg::g_btz.zone_of_area(pr.area);
+                    if (fzi < g_belief.zone_count()) zi = fzi;
+                }
+            }
             if (zi >= g_belief.zone_count()) continue;
             bool dup = false;
             for (std::size_t j = 0; j < n; ++j) {

@@ -53,6 +53,12 @@ constexpr std::int32_t kLoudRevealWindowMs = 450;
 #else
 constexpr std::int32_t kLoudRevealWindowMs = 2400;
 #endif
+constexpr float kFoliageOpaqueSpanU = 180.0f;
+constexpr float kNearEyeFoliageOpaqueSpanU = 90.0f;
+constexpr float kNearEyeFoliageWindowU = 160.0f;
+constexpr float kFoliageAdmittedBreakSpanU = 240.0f;
+constexpr float kFoliagePointBlankU = 96.0f;
+constexpr std::int32_t kFoliageLoudRevealMs = kLoudRevealWindowMs;
 constexpr std::int32_t kPartialUnseenResetMs = 2000;
 constexpr std::int32_t kOrientFlickerHoldMs = 900;  // .1b W1.1b-3: hold orient-only gaze across pillar flickers (0 blind fire!)
 constexpr std::int32_t kDamageFastTrackMs = 2500;
@@ -495,7 +501,85 @@ struct TickResult {
     Vec3f kill_tail_pt{};
     int count = 0;
     int rays_used = 0;
+    std::uint8_t foliage_min_clear_stance = 0u;  // 0=none, 1=crouch, 2=stand (anti-bobbing thick-grass floor)
     std::array<ContactOut, kMaxEnts> contacts{};
+};
+
+using RayFn = RayQuality (*)(const Vec3f& a, const Vec3f& b, int ignore_ent, void* user);
+
+struct RayEvalDetail {
+    RayQuality quality = RayQuality::Clear;
+    float foliage_span_u = 0.0f;
+    float near_eye_span_u = 0.0f;
+    bool hit_opaque_obb = false;
+};
+
+struct FoliageIntervalUnion {
+    struct Span {
+        float t0;
+        float t1;
+    };
+    static constexpr int kMaxSpans = 128;
+    Span spans[kMaxSpans]{};
+    int count = 0;
+    float overflow_t = 0.0f;  // conservative fallback if >128 disjoint spans
+
+    void add(float a, float b) noexcept {
+        if (a < 0.0f) a = 0.0f;
+        if (b > 1.0f) b = 1.0f;
+        if (b <= a) return;
+        int i = 0;
+        while (i < count && spans[i].t1 < a) ++i;
+        float lo = a;
+        float hi = b;
+        int j = i;
+        while (j < count && spans[j].t0 <= hi) {
+            if (spans[j].t0 < lo) lo = spans[j].t0;
+            if (spans[j].t1 > hi) hi = spans[j].t1;
+            ++j;
+        }
+        const int merged = j - i;
+        if (merged > 0) {
+            spans[i] = Span{lo, hi};
+            if (merged > 1) {
+                const int tail = count - j;
+                for (int k = 0; k < tail; ++k) spans[i + 1 + k] = spans[j + k];
+                count -= (merged - 1);
+            }
+            return;
+        }
+        if (count < kMaxSpans) {
+            for (int k = count; k > i; --k) spans[k] = spans[k - 1];
+            spans[i] = Span{lo, hi};
+            ++count;
+        } else {
+            overflow_t += (hi - lo);
+        }
+    }
+
+    float total_u(float seg_len) const noexcept {
+        if (!(seg_len > 0.0f)) return 0.0f;
+        float sum_t = overflow_t;
+        for (int i = 0; i < count; ++i) sum_t += (spans[i].t1 - spans[i].t0);
+        if (sum_t > 1.0f) sum_t = 1.0f;
+        return sum_t * seg_len;
+    }
+
+    float clipped_u(float t_max, float seg_len) const noexcept {
+        if (!(t_max > 0.0f) || !(seg_len > 0.0f)) return 0.0f;
+        if (t_max > 1.0f) t_max = 1.0f;
+        float sum_t = 0.0f;
+        for (int i = 0; i < count; ++i) {
+            if (spans[i].t0 >= t_max) break;
+            const float hi = (spans[i].t1 < t_max) ? spans[i].t1 : t_max;
+            if (hi > spans[i].t0) sum_t += (hi - spans[i].t0);
+        }
+        if (overflow_t > 0.0f) {
+            sum_t += overflow_t;
+            if (sum_t > t_max) sum_t = t_max;
+        }
+        return sum_t * seg_len;
+    }
 };
 
 struct KillTailQuery {
@@ -945,8 +1029,8 @@ public:
     }
     float smoke_point_blank_dist() const noexcept { return smoke_point_blank_dist_; }
 
-    // Tier 1 smoke test on segment a -> b.
-    RayQuality test_smoke_segment(const Vec3f& a, const Vec3f& b, std::int32_t now_ms, bool thermal_bypass) {
+    // Tier 1 smoke test on segment a -> b (const, uncounted).
+    RayQuality smoke_quality_const(const Vec3f& a, const Vec3f& b, std::int32_t now_ms, bool thermal_bypass) const noexcept {
         if (thermal_bypass) return RayQuality::Clear;
 #ifdef EYES_MUTANT_SMOKE_NO_POINTBLANK
         const bool point_blank = false;
@@ -1017,15 +1101,21 @@ public:
                     worst = RayQuality::Degraded;
                     continue;
                 }
-                ++stats_.smoke_blocks;
                 return RayQuality::Blocked;
             }
             if (d2 <= outer_r * outer_r) {
                 worst = RayQuality::Degraded;
             }
         }
-        if (worst == RayQuality::Degraded) ++stats_.smoke_fringes;
         return worst;
+    }
+
+    // Tier 1 smoke test on segment a -> b, counted.
+    RayQuality test_smoke_segment(const Vec3f& a, const Vec3f& b, std::int32_t now_ms, bool thermal_bypass) {
+        const RayQuality q = smoke_quality_const(a, b, now_ms, thermal_bypass);
+        if (q == RayQuality::Blocked) ++stats_.smoke_blocks;
+        else if (q == RayQuality::Degraded) ++stats_.smoke_fringes;
+        return q;
     }
 
     // Tier 2 visual-only BVO1 OBB test on segment a -> b, counted.
@@ -1036,8 +1126,11 @@ public:
         return q;
     }
 
-    static RayQuality eval_single_obb(const VisualObb& o, const Vec3f& a, const Vec3f& b,
-                                      const Vec3f& mid, float hl) noexcept {
+    static RayQuality eval_single_obb_detail(const VisualObb& o, const Vec3f& a, const Vec3f& b,
+                                             const Vec3f& mid, float hl,
+                                             float& out_t0, float& out_t1) noexcept {
+        out_t0 = 0.0f;
+        out_t1 = 0.0f;
         const float reach = hl + o.bound_radius;
         if (v3_dist_sq(mid, o.center) > reach * reach) return RayQuality::Clear;
 
@@ -1071,49 +1164,86 @@ public:
 
         // Opaque blinds (kind 0) NEVER allow inside-skip so hugging blinds cannot see through them.
         // Dense hedges (kind 1) evaluate symmetrically as Degraded when either endpoint grazes inside
-        // (eliminates one-way hedge mirrors). Soft foliage (kind 2) keeps inside-skip looking out.
+        // (eliminates one-way hedge mirrors). Semi-opaque foliage (kind 2) also evaluates symmetrically
+        // as Degraded on inside_a and accumulates its [t0, t1] depth span.
 #ifdef EYES_MUTANT_BLINDS_INSIDE_SKIP
         if (inside_a) return RayQuality::Clear;
 #elif defined(EYES_MUTANT_HEDGE_ONE_WAY_MIRROR)
         if (inside_a && o.kind != kObbOpaqueBlinds) return RayQuality::Clear;
-#else
+#elif defined(EYES_MUTANT_FOLIAGE_INSIDE_CLEAR)
         if (o.kind == kObbDenseHedge && (inside_a || inside_b)) {
+            out_t0 = t0;
+            out_t1 = t1;
             return RayQuality::Degraded;
         }
         if (inside_a && o.kind == kObbSemiOpaqueFoliage) return RayQuality::Clear;
+#else
+        if (o.kind == kObbDenseHedge && (inside_a || inside_b)) {
+            out_t0 = t0;
+            out_t1 = t1;
+            return RayQuality::Degraded;
+        }
 #endif
         if (o.kind == kObbOpaqueBlinds || o.kind == kObbDenseHedge) return RayQuality::Blocked;
+        out_t0 = t0;
+        out_t1 = t1;
         return RayQuality::Degraded;
+    }
+
+    static RayQuality eval_single_obb(const VisualObb& o, const Vec3f& a, const Vec3f& b,
+                                      const Vec3f& mid, float hl) noexcept {
+        float t0 = 0.0f, t1 = 0.0f;
+        return eval_single_obb_detail(o, a, b, mid, hl, t0, t1);
+    }
+
+    // Exact linear reference scan with 128-slot foliage interval union.
+    RayEvalDetail obb_detail_linear(const Vec3f& a, const Vec3f& b) const noexcept {
+#ifdef EYES_MUTANT_SKIP_OBB
+        (void)a; (void)b;
+        return RayEvalDetail{};
+#else
+        if (obbs_.empty()) return RayEvalDetail{};
+        const Vec3f mid{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f, (a.z + b.z) * 0.5f};
+        const float seg_len = std::sqrt(v3_dist_sq(a, b));
+        const float hl = seg_len * 0.5f;
+        RayQuality worst = RayQuality::Clear;
+        FoliageIntervalUnion spans{};
+        for (const auto& o : obbs_) {
+            float ot0 = 0.0f, ot1 = 0.0f;
+            const RayQuality q = eval_single_obb_detail(o, a, b, mid, hl, ot0, ot1);
+            if (q == RayQuality::Blocked) {
+                return RayEvalDetail{RayQuality::Blocked, 0.0f, 0.0f, true};
+            }
+            if (q == RayQuality::Degraded) {
+                worst = RayQuality::Degraded;
+                if (ot1 > ot0) spans.add(ot0, ot1);
+            }
+        }
+        RayEvalDetail res{};
+        res.quality = worst;
+        if (worst == RayQuality::Degraded && seg_len > 1e-4f) {
+            res.foliage_span_u = spans.total_u(seg_len);
+            const float near_t = (seg_len <= kNearEyeFoliageWindowU) ? 1.0f : (kNearEyeFoliageWindowU / seg_len);
+            res.near_eye_span_u = spans.clipped_u(near_t, seg_len);
+        }
+        return res;
+#endif
     }
 
     // Exact linear reference scan (used directly when <=16 OBBs and for grid-vs-linear equivalence tests).
     RayQuality obb_quality_linear(const Vec3f& a, const Vec3f& b) const noexcept {
-#ifdef EYES_MUTANT_SKIP_OBB
-        (void)a; (void)b;
-        return RayQuality::Clear;
-#else
-        if (obbs_.empty()) return RayQuality::Clear;
-        const Vec3f mid{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f, (a.z + b.z) * 0.5f};
-        const float hl = std::sqrt(v3_dist_sq(a, b)) * 0.5f;
-        RayQuality worst = RayQuality::Clear;
-        for (const auto& o : obbs_) {
-            const RayQuality q = eval_single_obb(o, a, b, mid, hl);
-            if (q == RayQuality::Blocked) return RayQuality::Blocked;
-            if (q == RayQuality::Degraded) worst = RayQuality::Degraded;
-        }
-        return worst;
-#endif
+        return obb_detail_linear(a, b).quality;
     }
 
-    // The same test, accelerated by a coarse 32x32 2D XY CSR grid.
-    RayQuality obb_quality(const Vec3f& a, const Vec3f& b) const noexcept {
+    // Tier 2 BVO1 OBB evaluation with 128-slot interval union, accelerated by 32x32 2D XY CSR grid.
+    RayEvalDetail eval_obb_segment_detail(const Vec3f& a, const Vec3f& b) const noexcept {
 #ifdef EYES_MUTANT_SKIP_OBB
         (void)a; (void)b;
-        return RayQuality::Clear;
+        return RayEvalDetail{};
 #else
-        if (obbs_.empty()) return RayQuality::Clear;
+        if (obbs_.empty()) return RayEvalDetail{};
         if (!obb_grid_ready_ || obbs_.size() <= 16u) {
-            return obb_quality_linear(a, b);
+            return obb_detail_linear(a, b);
         }
 
         // Clip segment XY against map OBB XY bounds.
@@ -1134,7 +1264,7 @@ public:
         };
         if (!clip_axis(a.x, dx, obb_grid_min_x_, obb_grid_max_x_) ||
             !clip_axis(a.y, dy, obb_grid_min_y_, obb_grid_max_y_)) {
-            return RayQuality::Clear;
+            return RayEvalDetail{};
         }
 
         const float sx0 = a.x + dx * t0;
@@ -1157,9 +1287,11 @@ public:
         const int ey = to_cell_y(sy1);
 
         const Vec3f mid{(a.x + b.x) * 0.5f, (a.y + b.y) * 0.5f, (a.z + b.z) * 0.5f};
-        const float hl = std::sqrt(v3_dist_sq(a, b)) * 0.5f;
+        const float seg_len = std::sqrt(v3_dist_sq(a, b));
+        const float hl = seg_len * 0.5f;
         std::uint64_t seen[kObbSeenWords]{};
         RayQuality worst = RayQuality::Clear;
+        FoliageIntervalUnion spans{};
 
         auto visit_cell = [&](int gx, int gy) noexcept -> bool {
             const std::size_t cell = static_cast<std::size_t>(gy * kObbGridDim + gx);
@@ -1171,15 +1303,30 @@ public:
                 const std::uint64_t bit = 1ull << (idx & 63u);
                 if ((seen[w] & bit) != 0ull) continue;
                 seen[w] |= bit;
-                const RayQuality q = eval_single_obb(obbs_[idx], a, b, mid, hl);
+                float ot0 = 0.0f, ot1 = 0.0f;
+                const RayQuality q = eval_single_obb_detail(obbs_[idx], a, b, mid, hl, ot0, ot1);
                 if (q == RayQuality::Blocked) return true;
-                if (q == RayQuality::Degraded) worst = RayQuality::Degraded;
+                if (q == RayQuality::Degraded) {
+                    worst = RayQuality::Degraded;
+                    if (ot1 > ot0) spans.add(ot0, ot1);
+                }
             }
             return false;
         };
 
-        if (visit_cell(cx, cy)) return RayQuality::Blocked;
-        if (cx == ex && cy == ey) return worst;
+        auto finish = [&]() noexcept -> RayEvalDetail {
+            RayEvalDetail res{};
+            res.quality = worst;
+            if (worst == RayQuality::Degraded && seg_len > 1e-4f) {
+                res.foliage_span_u = spans.total_u(seg_len);
+                const float near_t = (seg_len <= kNearEyeFoliageWindowU) ? 1.0f : (kNearEyeFoliageWindowU / seg_len);
+                res.near_eye_span_u = spans.clipped_u(near_t, seg_len);
+            }
+            return res;
+        };
+
+        if (visit_cell(cx, cy)) return RayEvalDetail{RayQuality::Blocked, 0.0f, 0.0f, true};
+        if (cx == ex && cy == ey) return finish();
 
         const float cdx = sx1 - sx0;
         const float cdy = sy1 - sy0;
@@ -1212,33 +1359,71 @@ public:
             const bool can_y = (step_y != 0) && (cy != ey);
             if (!can_x && !can_y) break;
             if (can_x && can_y && std::fabs(t_max_x - t_max_y) <= 1e-5f) {
-                if (visit_cell(cx + step_x, cy)) return RayQuality::Blocked;
-                if (visit_cell(cx, cy + step_y)) return RayQuality::Blocked;
+                if (visit_cell(cx + step_x, cy)) return RayEvalDetail{RayQuality::Blocked, 0.0f, 0.0f, true};
+                if (visit_cell(cx, cy + step_y)) return RayEvalDetail{RayQuality::Blocked, 0.0f, 0.0f, true};
                 cx += step_x;
                 cy += step_y;
                 t_max_x += t_delta_x;
                 t_max_y += t_delta_y;
-                if (visit_cell(cx, cy)) return RayQuality::Blocked;
+                if (visit_cell(cx, cy)) return RayEvalDetail{RayQuality::Blocked, 0.0f, 0.0f, true};
             } else if (!can_y || (can_x && t_max_x <= t_max_y)) {
                 cx += step_x;
                 t_max_x += t_delta_x;
-                if (visit_cell(cx, cy)) return RayQuality::Blocked;
+                if (visit_cell(cx, cy)) return RayEvalDetail{RayQuality::Blocked, 0.0f, 0.0f, true};
             } else {
                 cy += step_y;
                 t_max_y += t_delta_y;
-                if (visit_cell(cx, cy)) return RayQuality::Blocked;
+                if (visit_cell(cx, cy)) return RayEvalDetail{RayQuality::Blocked, 0.0f, 0.0f, true};
             }
         }
-        return worst;
+        return finish();
 #endif
     }
 
-    // Single ray with full Tier 1 smoke + Tier 2 OBB + engine trace.
-    RayQuality eval_ray(const Vec3f& eye, const Vec3f& pt, int ignore_ent, int target_ent,
-                        std::int32_t now_ms, bool veg_gate, bool thermal_ok, bool skip_smoke,
-                        const TraceCallbacks& cb) {
+    // The same test, returning RayQuality only.
+    RayQuality obb_quality(const Vec3f& a, const Vec3f& b) const noexcept {
+        return eval_obb_segment_detail(a, b).quality;
+    }
+
+    // Public const ray evaluation (Tier 1 smoke + Tier 2 OBB detail + engine ray) for non-player probes (e.g. dogs).
+    RayEvalDetail eval_ray_detail(const Vec3f& a, const Vec3f& b, int bot_ent,
+                                  RayFn ray_fn, void* ray_ctx,
+                                  bool veg_gate, bool skip_smoke) const noexcept {
+        RayEvalDetail out{};
+        if (!skip_smoke) {
+            const RayQuality sq = smoke_quality_const(a, b, last_sync_time_, false);
+            if (sq == RayQuality::Blocked) {
+                out.quality = RayQuality::Blocked;
+                return out;
+            }
+            if (sq == RayQuality::Degraded) out.quality = RayQuality::Degraded;
+        }
+        if (veg_gate) {
+            const RayEvalDetail od = eval_obb_segment_detail(a, b);
+            if (od.quality == RayQuality::Blocked) return od;
+            if (od.quality == RayQuality::Degraded) {
+                out.quality = RayQuality::Degraded;
+                out.foliage_span_u = od.foliage_span_u;
+                out.near_eye_span_u = od.near_eye_span_u;
+            }
+        }
+        if (ray_fn != nullptr) {
+            const RayQuality eq = ray_fn(a, b, bot_ent, ray_ctx);
+            if (eq == RayQuality::Blocked) {
+                out.quality = RayQuality::Blocked;
+                return out;
+            }
+            if (eq == RayQuality::Degraded) out.quality = RayQuality::Degraded;
+        }
+        return out;
+    }
+
+    // Single ray with full Tier 1 smoke + Tier 2 OBB + engine trace, counted.
+    RayEvalDetail eval_ray_counted_detail(const Vec3f& eye, const Vec3f& pt, int ignore_ent, int target_ent,
+                                          std::int32_t now_ms, bool veg_gate, bool thermal_ok, bool skip_smoke,
+                                          const TraceCallbacks& cb) {
         ++stats_.rays;
-        bool degraded = false;
+        RayEvalDetail out{};
 
         if (!skip_smoke) {
             bool thermal_bypass = thermal_ok;
@@ -1253,26 +1438,47 @@ public:
             }
 #endif
             const RayQuality sq = test_smoke_segment(eye, pt, now_ms, thermal_bypass);
-            if (sq == RayQuality::Blocked) return RayQuality::Blocked;
-            if (sq == RayQuality::Degraded) degraded = true;
+            if (sq == RayQuality::Blocked) {
+                out.quality = RayQuality::Blocked;
+                return out;
+            }
+            if (sq == RayQuality::Degraded) out.quality = RayQuality::Degraded;
         }
 
         if (veg_gate) {
-            const RayQuality oq = test_obb_segment(eye, pt);
-            if (oq == RayQuality::Blocked) return RayQuality::Blocked;
-            if (oq == RayQuality::Degraded) degraded = true;
+            const RayEvalDetail od = eval_obb_segment_detail(eye, pt);
+            if (od.quality == RayQuality::Blocked) {
+                ++stats_.obb_blocks;
+                return od;
+            }
+            if (od.quality == RayQuality::Degraded) {
+                ++stats_.obb_degrades;
+                out.quality = RayQuality::Degraded;
+                out.foliage_span_u = od.foliage_span_u;
+                out.near_eye_span_u = od.near_eye_span_u;
+            }
         }
 
         if (cb.engine_ray) {
             const RayQuality eq = cb.engine_ray(eye, pt, ignore_ent, cb.user);
-            if (eq == RayQuality::Blocked) return RayQuality::Blocked;
+            if (eq == RayQuality::Blocked) {
+                out.quality = RayQuality::Blocked;
+                return out;
+            }
             if (eq == RayQuality::Degraded) {
-                degraded = true;
+                out.quality = RayQuality::Degraded;
                 ++stats_.foliage_degrades;
             }
         }
 
-        return degraded ? RayQuality::Degraded : RayQuality::Clear;
+        return out;
+    }
+
+    // Single ray with full Tier 1 smoke + Tier 2 OBB + engine trace.
+    RayQuality eval_ray(const Vec3f& eye, const Vec3f& pt, int ignore_ent, int target_ent,
+                        std::int32_t now_ms, bool veg_gate, bool thermal_ok, bool skip_smoke,
+                        const TraceCallbacks& cb) {
+        return eval_ray_counted_detail(eye, pt, ignore_ent, target_ent, now_ms, veg_gate, thermal_ok, skip_smoke, cb).quality;
     }
 
     KillTailQuery query_kill_tail(int bot_ent, bool out_of_ammo, std::int32_t now_ms) {
@@ -1362,6 +1568,7 @@ public:
         out.kill_tail_pt = Vec3f{};
         out.count = 0;
         out.rays_used = 0;
+        out.foliage_min_clear_stance = 0u;
         if (p.bot_ent < 0 || p.bot_ent >= kMaxEnts) return;
         ++stats_.ticks;
 
@@ -1466,9 +1673,12 @@ public:
 
         int bot_rays_used = 0;
         int first_capped_slot = -1;
-        auto run_ray = [&](const Vec3f& eye, const Vec3f& pt, int ignore_ent, int target_ent) -> RayQuality {
+        auto run_ray_detail = [&](const Vec3f& eye, const Vec3f& pt, int ignore_ent, int target_ent) -> RayEvalDetail {
             ++bot_rays_used;
-            return eval_ray(eye, pt, ignore_ent, target_ent, now, veg_gate, thermal_ok, false, cb);
+            return eval_ray_counted_detail(eye, pt, ignore_ent, target_ent, now, veg_gate, thermal_ok, false, cb);
+        };
+        auto run_ray = [&](const Vec3f& eye, const Vec3f& pt, int ignore_ent, int target_ent) -> RayQuality {
+            return run_ray_detail(eye, pt, ignore_ent, target_ent).quality;
         };
 
         std::array<std::uint32_t, kMaxEnts> tick_vis_flags{};
@@ -1504,6 +1714,10 @@ public:
                 (last_loud_shot_ms_[j] > 0) &&
                 (now >= last_loud_shot_ms_[j]) &&
                 ((now - last_loud_shot_ms_[j]) <= loud_win);
+            const bool tgt_foliage_loud =
+                (last_loud_shot_ms_[j] > 0) &&
+                (now >= last_loud_shot_ms_[j]) &&
+                ((now - last_loud_shot_ms_[j]) <= kFoliageLoudRevealMs);
 #ifdef EYES_MUTANT_NO_DAMAGE_FAST_TRACK
             bool tgt_damaged_me = false;
 #else
@@ -1549,6 +1763,7 @@ public:
                             c.pending || (!c.admitted && c.partial_seen_ms > 0) ||
                             (c.admitted && c.no_trace_time <= 400) ||
                             (j == bs.best_ent) || tgt_damaged_me || tgt_loud ||
+                            (tgt_foliage_loud && c.sight_t > 0) ||
                             (me.ads_frac >= 0.50f && dot >= 0.965f) ||
                             (tgt.is_human && dist_sq <= kLodHumanDistSq);
                         lod_tier = tier_a ? 0 : ((dist_sq <= kLodTierBDistSq) ? 1 : 2);
@@ -1566,7 +1781,16 @@ public:
                     if (!lod_skipped) {
                         ensure_bones(j, now, cb);
                         const auto& bones = snaps_[j].bone_pos;
-                        int degraded_rays = 0;
+                        const bool foliage_exempt =
+                            p.unfair_override || thermal_ok || tgt_foliage_loud || tgt_sprinting || tgt_damaged_me ||
+                            (dist_sq <= kFoliagePointBlankU * kFoliagePointBlankU);
+                        int thin_deg_rays = 0;
+                        int best_thin_bone = -1;
+                        float best_thin_span_u = 1e30f;
+                        int non_break_deg_rays = 0;
+                        int best_non_break_bone = -1;
+                        float best_non_break_span_u = 1e30f;
+                        int all_deg_rays = 0;
                         int first_deg_bone = -1;
                         bool spine_checked = false;
                         RayQuality spine_q = RayQuality::Blocked;
@@ -1587,7 +1811,8 @@ public:
                                 break;
                             }
                             const int bi = bone_ord[k];
-                            const RayQuality rq = run_ray(me.eye, bones[bi], p.bot_ent, j);
+                            const RayEvalDetail rd = run_ray_detail(me.eye, bones[bi], p.bot_ent, j);
+                            const RayQuality rq = rd.quality;
                             if (bi == kBoneSpineUpper) {
                                 spine_checked = true;
                                 spine_q = rq;
@@ -1601,8 +1826,48 @@ public:
                             }
                             if (rq == RayQuality::Degraded) {
                                 if (first_deg_bone < 0) first_deg_bone = bi;
-                                ++degraded_rays;
+                                ++all_deg_rays;
+#ifdef EYES_MUTANT_NO_FOLIAGE_DEPTH_BLOCK
+                                const bool bone_thick = false;
+                                const bool bone_admitted_break = false;
+#else
+                                const bool bone_thick =
+                                    (rd.foliage_span_u >= kFoliageOpaqueSpanU) ||
+                                    (rd.near_eye_span_u >= kNearEyeFoliageOpaqueSpanU);
+                                const bool bone_admitted_break =
+                                    (rd.foliage_span_u >= kFoliageAdmittedBreakSpanU) ||
+                                    (rd.near_eye_span_u >= kNearEyeFoliageOpaqueSpanU);
+#endif
+                                if (!bone_thick) {
+                                    ++thin_deg_rays;
+                                    if (best_thin_bone < 0 || rd.foliage_span_u < best_thin_span_u) {
+                                        best_thin_bone = bi;
+                                        best_thin_span_u = rd.foliage_span_u;
+                                    }
+                                }
+                                if (!bone_admitted_break) {
+                                    ++non_break_deg_rays;
+                                    if (best_non_break_bone < 0 || rd.foliage_span_u < best_non_break_span_u) {
+                                        best_non_break_bone = bi;
+                                        best_non_break_span_u = rd.foliage_span_u;
+                                    }
+                                }
                             }
+                        }
+
+                        // Select effective degraded ray count & aim bone (preferring thinnest foliage span).
+                        int eff_deg_rays = 0;
+                        int eff_deg_bone = -1;
+                        if (foliage_exempt) {
+                            eff_deg_rays = all_deg_rays;
+                            eff_deg_bone = (best_thin_bone >= 0) ? best_thin_bone
+                                         : ((best_non_break_bone >= 0) ? best_non_break_bone : first_deg_bone);
+                        } else if (c.admitted) {
+                            eff_deg_rays = non_break_deg_rays;
+                            eff_deg_bone = (best_thin_bone >= 0) ? best_thin_bone : best_non_break_bone;
+                        } else {
+                            eff_deg_rays = thin_deg_rays;
+                            eff_deg_bone = best_thin_bone;
                         }
 
                         // Wasteland: close "1 lucky pelvis sliver = 0 bush penalty" loophole
@@ -1621,10 +1886,10 @@ public:
 
                         // separate shin-height grass from real head-high bushes via ONE honest
                         // upper-crown trace (me.eye -> j_head + 12 u). Prone targets (!tgt_prone == false) and real
-                        // tall bushes (crown_q != Clear) keep 100% concealment.
+                        // tall bushes (crown_q != Clear) keep 100% concealment. Never rescues thick-blocked rays.
 #ifndef EYES_MUTANT_SHIN_GRASS_BLOCKS_CROUCH
                         if (p.long_range_vision_on && !p.unfair_override && !thermal_ok && !tgt_prone &&
-                            ((!visible_now && degraded_rays > 0) || (visible_now && degraded_now)) &&
+                            ((!visible_now && eff_deg_rays > 0) || (visible_now && degraded_now)) &&
                             (dist_sq > lrv.foliage_block_dist_u * lrv.foliage_block_dist_u ||
                              dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u) &&
                             (!lod_active || (lod_tier == 0 && bot_rays_used < kLodMaxRaysPerBotTick))) {
@@ -1637,20 +1902,35 @@ public:
                         }
 #endif
 
-                        if (!visible_now && degraded_rays > 0) {
+                        // Crouch-only head_crown rescue for targets concealed behind low/mid grass whose helmet
+                        // crown clears the grass top (strictly gated on tgt_crouch; never rescues standing targets
+                        // behind 55-66 u wheat/reeds; works on both lod_tier 0 and 1; forces vis_bone = kBoneHead).
+                        bool crown_rescued = false;
+                        if (!visible_now && !foliage_exempt && tgt_crouch && eff_deg_rays == 0 && all_deg_rays > 0 &&
+                            (!lod_active || bot_rays_used < kLodMaxRaysPerBotTick)) {
+                            const float crown_z = std::min(bones[kBoneHead].z + 10.0f, tgt.origin.z + 49.0f);
+                            const Vec3f head_crown{bones[kBoneHead].x, bones[kBoneHead].y, crown_z};
+                            const RayEvalDetail crown_d = run_ray_detail(me.eye, head_crown, p.bot_ent, j);
+                            if (crown_d.quality == RayQuality::Clear) {
+                                low_grass_only = true;
+                                crown_rescued = true;
+                            }
+                        }
+
+                        if (!visible_now && (eff_deg_rays > 0 || crown_rescued)) {
                             const bool close_enough = dist_sq <= kCloseDegradedDistSq;
 #ifdef EYES_MUTANT_SKIP_1PX_DEGRADED_GATE
                             (void)close_enough;
                             const bool pass_degraded = true;
 #else
-                            const bool pass_degraded = (degraded_rays >= 2) || close_enough || tgt_loud || tgt_damaged_me ||
-                                                       (lod_active && lod_tier > 0);
+                            const bool pass_degraded = (all_deg_rays >= 2) || close_enough || tgt_foliage_loud ||
+                                                       tgt_damaged_me || (lod_active && lod_tier > 0);
 #endif
                             // Wasteland: split first-spot concealment vs active combat (no mid-fight amnesia!).
                             bool bush_blocked = false;
                             if (p.long_range_vision_on && !p.unfair_override && !thermal_ok &&
                                 dist_sq > lrv.foliage_block_dist_u * lrv.foliage_block_dist_u &&
-                                !tgt_loud && !tgt_sprinting && !low_grass_only && !tgt_damaged_me) {
+                                !tgt_foliage_loud && !tgt_sprinting && !low_grass_only && !tgt_damaged_me) {
 #ifdef EYES_MUTANT_BUSH_BLOCKS_ADMITTED_AMNESIA
                                 bush_blocked = true;
 #else
@@ -1660,8 +1940,8 @@ public:
                             if (pass_degraded && !bush_blocked) {
                                 visible_now = true;
                                 degraded_now = true;
-                                vis_bone = first_deg_bone;
-                                vis_point = bones[first_deg_bone];
+                                vis_bone = crown_rescued ? kBoneHead : eff_deg_bone;
+                                vis_point = bones[vis_bone];
                             }
                         }
 
@@ -1669,9 +1949,12 @@ public:
                         // hidden from un-scoped eyes until they sprint or fire loud (standing/crouching in open stays visible!).
                         if (visible_now && p.long_range_vision_on && !p.unfair_override && !bot_mag_scope &&
                             !thermal_ok && !c.admitted && !tgt_damaged_me &&
-                            dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u &&
-                            (tgt_prone || (degraded_now && !low_grass_only)) && !tgt_loud && !tgt_sprinting) {
-                            visible_now = false;
+                            dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u) {
+                            const bool hide_prone = tgt_prone && !tgt_loud && !tgt_sprinting;
+                            const bool hide_foliage = (degraded_now && !low_grass_only) && !tgt_foliage_loud && !tgt_sprinting;
+                            if (hide_prone || hide_foliage) {
+                                visible_now = false;
+                            }
                         }
 
                         // Head-only exposure check: on head-aim rolls where head was traced before chest,
@@ -2488,6 +2771,42 @@ public:
         }
         out.count = n;
         out.rays_used = bot_rays_used;
+
+        // Anti-bobbing thick-grass posture rise floor (zero engine traces, pure in-memory .bvo1 OBB rays).
+        // Evaluates lower stance eye heights regardless of current stance so once a bot rises from
+        // prone->crouch or crouch->stand, the floor stays active while in that thick-grass patch.
+        bool any_visible_contact = false;
+        for (int ci = 0; ci < n; ++ci) {
+            if ((out.contacts[ci].vis_flags & kVisVisible) != 0u) {
+                any_visible_contact = true;
+                break;
+            }
+        }
+        if (!blind && veg_gate && !obbs_.empty() && !any_visible_contact) {
+            Vec3f fwd_xy{me_fwd.x, me_fwd.y, 0.0f};
+            const float fxy_sq = fwd_xy.x * fwd_xy.x + fwd_xy.y * fwd_xy.y;
+            if (fxy_sq > 1e-6f) {
+                const float inv = 1.0f / std::sqrt(fxy_sq);
+                fwd_xy.x *= inv;
+                fwd_xy.y *= inv;
+            } else {
+                fwd_xy = Vec3f{1.0f, 0.0f, 0.0f};
+            }
+            auto eye_blinded = [&](float z_off) noexcept -> bool {
+                const Vec3f eye_p{me.origin.x, me.origin.y, me.origin.z + z_off};
+                const Vec3f end_p{
+                    eye_p.x + fwd_xy.x * kNearEyeFoliageWindowU,
+                    eye_p.y + fwd_xy.y * kNearEyeFoliageWindowU,
+                    eye_p.z};
+                const RayEvalDetail d = eval_obb_segment_detail(eye_p, end_p);
+                return (d.quality == RayQuality::Blocked) || (d.near_eye_span_u >= kNearEyeFoliageOpaqueSpanU);
+            };
+            if (eye_blinded(40.0f)) {
+                out.foliage_min_clear_stance = eye_blinded(60.0f) ? 0u : 2u;
+            } else {
+                out.foliage_min_clear_stance = eye_blinded(11.0f) ? 1u : 0u;
+            }
+        }
     }
 
     const PlayerSnap& snap(int ent) const { return snaps_[ent]; }

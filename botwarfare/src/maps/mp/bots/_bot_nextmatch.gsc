@@ -1020,6 +1020,30 @@ nm_step_map( delta )
 	nm_set( "pm", "" + idx );
 }
 
+nm_pick_random_map()
+{
+	n = getdvarint( "bots_nm_n" );
+	if ( n <= 0 ) return;
+	cur_id = nm_picked_map_id();
+	cur_idx = nm_find_map_index( cur_id );
+	pick = randomint( n );
+	if ( n > 1 && pick == cur_idx )
+	{
+		pick = ( pick + 1 + randomint( n - 1 ) ) % n;
+	}
+	nm_set( "pm", "" + pick );
+}
+
+nm_chem_label( v )
+{
+	if ( v == 0 ) return "Balanced";
+	if ( v == 1 ) return "Blitz";
+	if ( v == 2 ) return "Tactical";
+	if ( v == 3 ) return "Chaos";
+	if ( v == 4 ) return "Siege";
+	return "Auto";
+}
+
 nm_step_mode( delta )
 {
 	gc = int( nm_get( "g" ) );
@@ -1052,7 +1076,8 @@ nm_push_setup_dvars( host )
 	host setclientdvars(
 		"bw_nm_fill", "" + getdvarint( "bots_manage_fill" ),
 		"bw_nm_fmode", "" + getdvarint( "bots_manage_fill_mode" ),
-		"bw_nm_skill", maps\mp\bots\_bot_difficulty::diff_label( getdvar( "bots_skill" ) )
+		"bw_nm_skill", maps\mp\bots\_bot_difficulty::diff_label( getdvar( "bots_skill" ) ),
+		"bw_nm_chem", nm_chem_label( getdvarint( "bots_brain_chemistry" ) )
 	);
 }
 
@@ -1070,7 +1095,9 @@ nm_trim_excess_bots()
 	if ( nm_get( "trim" ) != "1" ) return;
 	view = maps\mp\bots\_bot_lobby::lobby_snapshot();
 	settings = maps\mp\bots\_bot_lobby::lobby_settings();
-	available = view.capacity - view.humans - view.spectators;
+	reserve = 0;
+	if ( view.humans == 0 && getdvar( "bw_ded_nonce" ) != "" ) reserve = 1;
+	available = view.capacity - view.humans - view.spectators - reserve;
 	target = maps\mp\bots\_bot_lobby::lobby_fill_count( settings.mode, settings.amount, view.humans, view.spectators,
 		settings.countSpec, settings.watch, view.axisHumans, view.alliesHumans, available );
 	excess = view.bots.size - target;
@@ -1215,6 +1242,25 @@ nm_lua_response_watch( host )
 			setdvar( "bots_skill", prv );
 			maps\mp\bots\_bot_identity::identity_lobby_tiers_stale();
 			nm_push_setup_dvars( host );
+		}
+		else if ( resp == "bwnm_chem_next" )
+		{
+			cv = getdvarint( "bots_brain_chemistry" ) + 1;
+			if ( cv > 4 ) cv = -1;
+			setdvar( "bots_brain_chemistry", cv );
+			nm_push_setup_dvars( host );
+		}
+		else if ( resp == "bwnm_chem_prev" )
+		{
+			cv = getdvarint( "bots_brain_chemistry" ) - 1;
+			if ( cv < -1 ) cv = 4;
+			setdvar( "bots_brain_chemistry", cv );
+			nm_push_setup_dvars( host );
+		}
+		else if ( resp == "bwnm_rand_map" )
+		{
+			nm_pick_random_map();
+			nm_push_pick_dvars( host );
 		}
 		else if ( resp == "bwnm_settings" )
 		{

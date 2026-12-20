@@ -3,6 +3,7 @@
 
 #include "botnav_plugin_api.hpp"
 #include "botnav_skill_script.hpp"
+#include "hal/combat_parity.hpp"
 
 namespace botplug {
 

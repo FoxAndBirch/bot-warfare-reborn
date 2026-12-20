@@ -332,6 +332,7 @@ constexpr int kPersonaMaxClients = botnav::hal::GameTraits::kMaxClients;
 
 constexpr std::uint32_t kPersonaFlagDisableNameLeans = 1u << 0;
 constexpr std::uint32_t kPersonaFlagUncRoster        = 1u << 1;
+constexpr std::uint32_t kPersonaFlagDisableFemboy    = 1u << 2;
 
 enum class MoodId : std::int32_t {
     kNeutral = 0,
@@ -431,12 +432,14 @@ struct PersonaAssignOut {
 
 class PersonaManager {
 public:
-    void reset_match(std::uint32_t seed = 0x5A17C0DEu, int streamer_pct = 50, int actualbot_pct = 50) noexcept {
+    void reset_match(std::uint32_t seed = 0x5A17C0DEu, int streamer_pct = 50, int actualbot_pct = 50,
+                     bool allow_femboy = true) noexcept {
         rng_ = (seed != 0u) ? seed : 0x5A17C0DEu;
         slots_.fill(PersonaSlotState{});
         arch_counts_.fill(0u);
         allow_streamer_ = (streamer_pct > 0) && (static_cast<int>(next_u32() % 100u) < streamer_pct);
         allow_actualbot_ = (actualbot_pct > 0) && (static_cast<int>(next_u32() % 100u) < actualbot_pct);
+        allow_femboy_ = allow_femboy;
     }
 
     PersonaAssignOut assign(int slot, std::string_view bot_name, int diff_preset,
@@ -463,9 +466,12 @@ public:
             --arch_counts_[st.archetype_id];
         }
 
+        const bool no_femboy = !allow_femboy_ || ((flags & kPersonaFlagDisableFemboy) != 0u);
+
         int picked = -1;
         if (!force_arch.empty()) {
             picked = find_archetype_by_name(force_arch);
+            if (no_femboy && picked == 19) picked = 13;  // Remap femboy -> rifleman when disabled
         }
         if (picked < 0) {
             const bool use_leans = ((flags & kPersonaFlagDisableNameLeans) == 0u) && !bot_name.empty();
@@ -473,6 +479,7 @@ public:
             std::array<float, kArchetypeCount> weights{};
             float total = 0.0f;
             for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
+                if (no_femboy && i == 19u) continue;  // Zero femboy weight regardless of name leans
                 float w = kPersonMeta[i].weight * mults[i];
                 if (w <= 0.0f) continue;
                 // Unique archetype caps (Streamer / ActualBot max 1 per match + match roll gate)
@@ -505,11 +512,18 @@ public:
         const auto arch_u = static_cast<std::uint8_t>(picked);
         ++arch_counts_[arch_u];
 
-        // Native Gremlin (id 12) rolls a real non-Gremlin roster archetype for this life.
+        // Native Gremlin (id 12) rolls a real non-Gremlin roster archetype for this life
+        // (and excludes id 19 femboy when disabled).
         std::uint8_t eff_u = arch_u;
         if (arch_u == 12u) {
-            const std::uint32_t pick = next_u32() % static_cast<std::uint32_t>(kArchetypeCount - 1u);
-            eff_u = static_cast<std::uint8_t>((pick >= 12u) ? (pick + 1u) : pick);
+            if (no_femboy && kArchetypeCount > 2u) {
+                const std::uint32_t pick = next_u32() % static_cast<std::uint32_t>(kArchetypeCount - 2u);
+                eff_u = static_cast<std::uint8_t>((pick >= 12u) ? (pick + 1u) : pick);
+                if (eff_u >= 19u) eff_u = 13u;
+            } else {
+                const std::uint32_t pick = next_u32() % static_cast<std::uint32_t>(kArchetypeCount - 1u);
+                eff_u = static_cast<std::uint8_t>((pick >= 12u) ? (pick + 1u) : pick);
+            }
         }
 
         st.assigned = true;
@@ -599,6 +613,7 @@ private:
     std::uint32_t rng_ = 0x5A17C0DEu;
     bool allow_streamer_ = true;
     bool allow_actualbot_ = true;
+    bool allow_femboy_ = true;
     std::array<PersonaSlotState, static_cast<std::size_t>(kPersonaMaxClients)> slots_{};
     std::array<std::uint32_t, kArchetypeCount> arch_counts_{};
 };

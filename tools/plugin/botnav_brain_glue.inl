@@ -1554,6 +1554,16 @@ void refresh_brain_config(int now_ms) {
         g_brain.set_foresight(want_foresight);
         out_fmt("brain_foresight switch %d", want_foresight ? 1 : 0);
     }
+    const bool want_obj_tactics = (bodyg::read_dvar_int("bots_obj_tactics", 0) != 0);
+    if (want_obj_tactics != g_brain.obj_tactics_on()) {
+        g_brain.set_obj_tactics(
+            want_obj_tactics,
+            [](const botbrain::Vec3f& pt, void*) noexcept -> std::uint8_t {
+                return beliefg::zone_of_pos(pt.x, pt.y, pt.z);
+            },
+            nullptr);
+        out_fmt("brain_obj_tactics switch %d", want_obj_tactics ? 1 : 0);
+    }
     if (!g_brain.floor_project_on()) {
         g_brain.set_floor_project(
             [](const botbrain::Vec3f& in_pt, botbrain::Vec3f& out_pt, void*) noexcept -> bool {
@@ -2937,6 +2947,28 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
         if (arg_given(3) && arg_type(3) == kTypeVector && arg_vec("brain_obj_v2", 3, &pv)) {
             desc.pos = botbrain::Vec3f{pv.x, pv.y, pv.z};
             desc.zone_id = beliefg::zone_of_pos(pv.x, pv.y, pv.z);
+            if (desc.zone_id == botbrain::kNoZone &&
+                desc.kind != botbrain::OBJ_NONE &&
+                desc.kind != botbrain::OBJ_SURVIVE_HUNT &&
+                desc.kind != botbrain::OBJ_FRONTLINE_ANCHOR &&
+                polyg::pg_loaded && btzg::g_btz.loaded() &&
+                std::isfinite(pv.x) && std::isfinite(pv.y) && std::isfinite(pv.z)) {
+                const botnav::poly::V3 p3{pv.x, pv.y, pv.z};
+                // Try same-story <=64 u drop first so a crate/trigger beside a balcony or stairwell
+                // never snaps past an upper floor onto a lower story; only extend to 160 u for
+                // high-floating OBJ_CAPTURE_ZONE markers when no floor exists within 64 u.
+                botnav::poly::Projection pr = polyg::pg_poly.project_down_fallback(p3, 48.0, 64.0);
+                if (!pr.ok && desc.kind == botbrain::OBJ_CAPTURE_ZONE) {
+                    pr = polyg::pg_poly.project_down_fallback(p3, 48.0, 160.0);
+                }
+                if (pr.ok) {
+                    const std::uint8_t zi = btzg::g_btz.zone_of_area(pr.area);
+                    if (zi < btzg::g_btz.zone_count()) {
+                        desc.pos.z = static_cast<float>(pr.z);
+                        desc.zone_id = zi;
+                    }
+                }
+            }
         }
         desc.radius = fastmove::clampf(eyesg::opt_flt(4, 64.0f), 8.0f, 512.0f);
         // canonical IW5 team_id (0=neutral, 1=axis, 2=allies)
@@ -2950,6 +2982,19 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op) {
         if (arg_given(10) && arg_type(10) == kTypeVector && arg_vec("brain_obj_v2", 10, &dv)) {
             desc.deliver_pos = botbrain::Vec3f{dv.x, dv.y, dv.z};
             desc.deliver_zone = beliefg::zone_of_pos(dv.x, dv.y, dv.z);
+            if (desc.deliver_zone == botbrain::kNoZone &&
+                polyg::pg_loaded && btzg::g_btz.loaded() &&
+                std::isfinite(dv.x) && std::isfinite(dv.y) && std::isfinite(dv.z)) {
+                const botnav::poly::Projection pr =
+                    polyg::pg_poly.project_down_fallback(botnav::poly::V3{dv.x, dv.y, dv.z}, 48.0, 64.0);
+                if (pr.ok) {
+                    const std::uint8_t zi = btzg::g_btz.zone_of_area(pr.area);
+                    if (zi < btzg::g_btz.zone_count()) {
+                        desc.deliver_pos.z = static_cast<float>(pr.z);
+                        desc.deliver_zone = zi;
+                    }
+                }
+            }
         }
         desc.expire_ms = eyesg::opt_int(11, 0);
         const int md = eyesg::opt_int(12, 0);

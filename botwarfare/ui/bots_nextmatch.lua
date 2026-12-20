@@ -79,15 +79,19 @@ BW_NMModes = {
     { id = "dm", name = "Free-for-all", short = "Free-for-All" },
 }
 
+BW_NMVerItem = nil
 BW_NMTitleSubItem = nil
 BW_NMCountdownItem = nil
 BW_NMConfirmItem = nil
 BW_NMMapHdrItem = nil
 BW_NMFillValItem = nil
 BW_NMSkillValItem = nil
+BW_NMChemValItem = nil
 BW_NMPage1Btn = nil
 BW_NMPage2Btn = nil
 BW_NMPage3Btn = nil
+BW_NMCustomPrevBtn = nil
+BW_NMCustomNextBtn = nil
 BW_NMAvailMaps = {}
 BW_NMCustomMaps = {}
 BW_NMModeBtns = {}
@@ -106,6 +110,7 @@ BW_NMState = {
     sb_frame_counter = 0,
     ready_gen = "",
     page = 1,
+    custom_page = 1,
     manual_page = false,
     sel_map_id = "",
     sel_map_name = "",
@@ -116,14 +121,17 @@ BW_NMState = {
     sel_mode_name = "",
     pending_mode_id = "",
     pending_mode_frames = 0,
+    last_ver = nil,
     last_cur = nil,
     last_time = nil,
     last_confirm = nil,
     sel_fill = "12",
     sel_fmode = "0",
     sel_skill = "Regular",
+    sel_chem = "Auto",
     last_fill_disp = nil,
     last_skill_disp = nil,
+    last_chem_disp = nil,
     sent_action = false,
     sb_shown = false,
     sb_last_text = nil,
@@ -197,10 +205,18 @@ local function bw_nm_reload_avail_maps()
     end
 end
 
+local function bw_nm_custom_pages()
+    local n = #BW_NMCustomMaps
+    if n <= 0 then
+        return 0
+    end
+    return (n + 26) // 27
+end
+
 local function bw_nm_reload_custom_maps()
     local custom = {}
     local seen = {}
-    for i = 1, 64 do
+    for i = 1, 162 do
         local id = Game.GetDvarString("bw_usermap_" .. i)
         if id == nil or id == "" then
             break
@@ -215,8 +231,16 @@ local function bw_nm_reload_custom_maps()
         end
     end
     BW_NMCustomMaps = custom
-    if #BW_NMCustomMaps == 0 and BW_NMState.page == 3 then
-        BW_NMState.page = 1
+    local cpages = bw_nm_custom_pages()
+    if cpages == 0 then
+        BW_NMState.custom_page = 1
+        if BW_NMState.page == 3 then
+            BW_NMState.page = 1
+        end
+    elseif BW_NMState.custom_page < 1 then
+        BW_NMState.custom_page = 1
+    elseif BW_NMState.custom_page > cpages then
+        BW_NMState.custom_page = cpages
     end
 end
 
@@ -225,17 +249,17 @@ local function bw_nm_find_map_page(map_id)
     for i = 1, #BW_NMAvailMaps do
         if BW_NMAvailMaps[i].id == map_id then
             if i <= p1 then
-                return 1
+                return 1, 1
             end
-            return 2
+            return 2, 1
         end
     end
     for i = 1, #BW_NMCustomMaps do
         if BW_NMCustomMaps[i].id == map_id then
-            return 3
+            return 3, ((i - 1) // 27) + 1
         end
     end
-    return 1
+    return 1, 1
 end
 
 local function bw_nm_map_name_for(map_id, fallback)
@@ -317,11 +341,11 @@ local function bw_nm_update_confirm()
     if gname == nil or gname == "" then
         gname = bw_nm_mode_name_for(BW_NMState.sel_mode_id, "Current Mode")
     end
-    local unit = "Bots"
-    if BW_NMState.sel_fmode == "0" then
-        unit = "Players"
+    local unit = "Players"
+    if BW_NMState.sel_fmode == "1" then
+        unit = "Bots"
     end
-    local line = "^2NEXT:  ^7" .. mname .. "  ^7-  ^3" .. gname .. "  ^7|  ^7" .. BW_NMState.sel_fill .. " " .. unit .. " ^7(^3" .. BW_NMState.sel_skill .. "^7)"
+    local line = "^2NEXT:  ^7" .. mname .. "  ^7-  ^3" .. gname .. "  ^7|  ^7" .. BW_NMState.sel_fill .. " " .. unit .. " ^7(^3" .. BW_NMState.sel_skill .. "^7, ^3" .. BW_NMState.sel_chem .. "^7)"
     if line ~= BW_NMState.last_confirm then
         BW_NMState.last_confirm = line
         BW_NMConfirmItem:SetText(line)
@@ -363,16 +387,24 @@ local function bw_nm_style_page_tabs()
     local p1_n = bw_nm_page1_count()
     local p2_n = avail_n - p1_n
     local custom_n = #BW_NMCustomMaps
+    local cpages = bw_nm_custom_pages()
     local total_n = avail_n + custom_n
     local full_catalog = (avail_n == 41)
 
+    local custom_active_lbl = "^2CUSTOM ^7(" .. custom_n .. ")"
+    local custom_idle_lbl = "^7CUSTOM (" .. custom_n .. ")"
+    if cpages > 1 then
+        custom_active_lbl = "^2CUSTOM " .. BW_NMState.custom_page .. "/" .. cpages .. " ^7(" .. custom_n .. ")"
+        custom_idle_lbl = "^7CUSTOM " .. BW_NMState.custom_page .. "/" .. cpages .. " (" .. custom_n .. ")"
+    end
+
     if p2_n > 0 and custom_n > 0 then
         if BW_NMMapHdrItem ~= nil then
-            BW_NMMapHdrItem:SetRect(-286, -68, 148, 22, 2, 2)
-            BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. total_n .. ")")
+            BW_NMMapHdrItem:SetRect(-306, -72, 130, 22, 2, 2)
+            BW_NMMapHdrItem:SetText("^7SELECT MAP (" .. total_n .. ")")
         end
         if BW_NMPage1Btn ~= nil then
-            BW_NMPage1Btn:SetRect(-134, -68, 136, 22, 2, 2)
+            BW_NMPage1Btn:SetRect(-172, -72, 132, 22, 2, 2)
             BW_NMPage1Btn:SetTextOffset(8, 15)
             local lbl1 = "A-L (23)"
             if not full_catalog then
@@ -387,7 +419,7 @@ local function bw_nm_style_page_tabs()
             end
         end
         if BW_NMPage2Btn ~= nil then
-            BW_NMPage2Btn:SetRect(6, -68, 136, 22, 2, 2)
+            BW_NMPage2Btn:SetRect(-36, -72, 132, 22, 2, 2)
             BW_NMPage2Btn:SetTextOffset(8, 15)
             local lbl2 = "M-V (18)"
             if not full_catalog then
@@ -401,24 +433,52 @@ local function bw_nm_style_page_tabs()
                 BW_NMPage2Btn:SetText("^7PAGE 2: " .. lbl2)
             end
         end
-        if BW_NMPage3Btn ~= nil then
-            BW_NMPage3Btn:SetRect(146, -68, 140, 22, 2, 2)
-            BW_NMPage3Btn:SetTextOffset(8, 15)
-            if BW_NMState.page == 3 then
-                BW_NMPage3Btn:SetBackColor(0.16, 0.46, 0.20, 0.96)
-                BW_NMPage3Btn:SetText("^2PAGE 3: ^7CUSTOM (" .. custom_n .. ")")
-            else
-                BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage3Btn:SetText("^7PAGE 3: CUSTOM (" .. custom_n .. ")")
+        if cpages > 1 then
+            if BW_NMCustomPrevBtn ~= nil then
+                BW_NMCustomPrevBtn:SetRect(102, -72, 24, 22, 2, 2)
+                BW_NMCustomPrevBtn:SetBackColor(0.12, 0.18, 0.14, 0.94)
+            end
+            if BW_NMPage3Btn ~= nil then
+                BW_NMPage3Btn:SetRect(128, -72, 152, 22, 2, 2)
+                BW_NMPage3Btn:SetTextOffset(8, 15)
+                if BW_NMState.page == 3 then
+                    BW_NMPage3Btn:SetBackColor(0.16, 0.46, 0.20, 0.96)
+                    BW_NMPage3Btn:SetText(custom_active_lbl)
+                else
+                    BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
+                    BW_NMPage3Btn:SetText(custom_idle_lbl)
+                end
+            end
+            if BW_NMCustomNextBtn ~= nil then
+                BW_NMCustomNextBtn:SetRect(282, -72, 24, 22, 2, 2)
+                BW_NMCustomNextBtn:SetBackColor(0.12, 0.18, 0.14, 0.94)
+            end
+        else
+            if BW_NMCustomPrevBtn ~= nil then
+                BW_NMCustomPrevBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
+            end
+            if BW_NMPage3Btn ~= nil then
+                BW_NMPage3Btn:SetRect(102, -72, 204, 22, 2, 2)
+                BW_NMPage3Btn:SetTextOffset(10, 15)
+                if BW_NMState.page == 3 then
+                    BW_NMPage3Btn:SetBackColor(0.16, 0.46, 0.20, 0.96)
+                    BW_NMPage3Btn:SetText(custom_active_lbl)
+                else
+                    BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
+                    BW_NMPage3Btn:SetText(custom_idle_lbl)
+                end
+            end
+            if BW_NMCustomNextBtn ~= nil then
+                BW_NMCustomNextBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
             end
         end
     elseif p2_n > 0 then
         if BW_NMMapHdrItem ~= nil then
-            BW_NMMapHdrItem:SetRect(-286, -68, 210, 22, 2, 2)
+            BW_NMMapHdrItem:SetRect(-306, -72, 226, 22, 2, 2)
             BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. avail_n .. " maps)")
         end
         if BW_NMPage1Btn ~= nil then
-            BW_NMPage1Btn:SetRect(-68, -68, 174, 22, 2, 2)
+            BW_NMPage1Btn:SetRect(-74, -72, 186, 22, 2, 2)
             BW_NMPage1Btn:SetTextOffset(12, 15)
             local lbl1 = "A - L  (23)"
             if not full_catalog then
@@ -433,7 +493,7 @@ local function bw_nm_style_page_tabs()
             end
         end
         if BW_NMPage2Btn ~= nil then
-            BW_NMPage2Btn:SetRect(112, -68, 174, 22, 2, 2)
+            BW_NMPage2Btn:SetRect(120, -72, 186, 22, 2, 2)
             BW_NMPage2Btn:SetTextOffset(12, 15)
             local lbl2 = "M - V  (18)"
             if not full_catalog then
@@ -450,13 +510,19 @@ local function bw_nm_style_page_tabs()
         if BW_NMPage3Btn ~= nil then
             BW_NMPage3Btn:SetRect(-9999, -9999, 1, 1, 2, 2)
         end
+        if BW_NMCustomPrevBtn ~= nil then
+            BW_NMCustomPrevBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
+        end
+        if BW_NMCustomNextBtn ~= nil then
+            BW_NMCustomNextBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
+        end
     elseif custom_n > 0 then
         if BW_NMMapHdrItem ~= nil then
-            BW_NMMapHdrItem:SetRect(-286, -68, 210, 22, 2, 2)
+            BW_NMMapHdrItem:SetRect(-306, -72, 196, 22, 2, 2)
             BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. total_n .. " maps)")
         end
         if BW_NMPage1Btn ~= nil then
-            BW_NMPage1Btn:SetRect(-68, -68, 174, 22, 2, 2)
+            BW_NMPage1Btn:SetRect(-104, -72, 176, 22, 2, 2)
             BW_NMPage1Btn:SetTextOffset(12, 15)
             if BW_NMState.page == 1 then
                 BW_NMPage1Btn:SetBackColor(0.16, 0.46, 0.20, 0.96)
@@ -469,20 +535,48 @@ local function bw_nm_style_page_tabs()
         if BW_NMPage2Btn ~= nil then
             BW_NMPage2Btn:SetRect(-9999, -9999, 1, 1, 2, 2)
         end
-        if BW_NMPage3Btn ~= nil then
-            BW_NMPage3Btn:SetRect(112, -68, 174, 22, 2, 2)
-            BW_NMPage3Btn:SetTextOffset(12, 15)
-            if BW_NMState.page == 3 then
-                BW_NMPage3Btn:SetBackColor(0.16, 0.46, 0.20, 0.96)
-                BW_NMPage3Btn:SetText("^2CUSTOM  ^7(" .. custom_n .. ")")
-            else
-                BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
-                BW_NMPage3Btn:SetText("^7CUSTOM  (" .. custom_n .. ")")
+        if cpages > 1 then
+            if BW_NMCustomPrevBtn ~= nil then
+                BW_NMCustomPrevBtn:SetRect(78, -72, 26, 22, 2, 2)
+                BW_NMCustomPrevBtn:SetBackColor(0.12, 0.18, 0.14, 0.94)
+            end
+            if BW_NMPage3Btn ~= nil then
+                BW_NMPage3Btn:SetRect(106, -72, 172, 22, 2, 2)
+                BW_NMPage3Btn:SetTextOffset(10, 15)
+                if BW_NMState.page == 3 then
+                    BW_NMPage3Btn:SetBackColor(0.16, 0.46, 0.20, 0.96)
+                    BW_NMPage3Btn:SetText(custom_active_lbl)
+                else
+                    BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
+                    BW_NMPage3Btn:SetText(custom_idle_lbl)
+                end
+            end
+            if BW_NMCustomNextBtn ~= nil then
+                BW_NMCustomNextBtn:SetRect(280, -72, 26, 22, 2, 2)
+                BW_NMCustomNextBtn:SetBackColor(0.12, 0.18, 0.14, 0.94)
+            end
+        else
+            if BW_NMCustomPrevBtn ~= nil then
+                BW_NMCustomPrevBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
+            end
+            if BW_NMPage3Btn ~= nil then
+                BW_NMPage3Btn:SetRect(78, -72, 228, 22, 2, 2)
+                BW_NMPage3Btn:SetTextOffset(12, 15)
+                if BW_NMState.page == 3 then
+                    BW_NMPage3Btn:SetBackColor(0.16, 0.46, 0.20, 0.96)
+                    BW_NMPage3Btn:SetText(custom_active_lbl)
+                else
+                    BW_NMPage3Btn:SetBackColor(0.10, 0.14, 0.12, 0.90)
+                    BW_NMPage3Btn:SetText(custom_idle_lbl)
+                end
+            end
+            if BW_NMCustomNextBtn ~= nil then
+                BW_NMCustomNextBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
             end
         end
     else
         if BW_NMMapHdrItem ~= nil then
-            BW_NMMapHdrItem:SetRect(-286, -68, 572, 22, 2, 2)
+            BW_NMMapHdrItem:SetRect(-306, -72, 612, 22, 2, 2)
             BW_NMMapHdrItem:SetText("^7SELECT MAP  (" .. avail_n .. " maps)")
         end
         if BW_NMPage1Btn ~= nil then
@@ -494,12 +588,19 @@ local function bw_nm_style_page_tabs()
         if BW_NMPage3Btn ~= nil then
             BW_NMPage3Btn:SetRect(-9999, -9999, 1, 1, 2, 2)
         end
+        if BW_NMCustomPrevBtn ~= nil then
+            BW_NMCustomPrevBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
+        end
+        if BW_NMCustomNextBtn ~= nil then
+            BW_NMCustomNextBtn:SetRect(-9999, -9999, 1, 1, 2, 2)
+        end
     end
 end
 
 local function bw_nm_map_entry_for_slot(slot)
     if BW_NMState.page == 3 then
-        return BW_NMCustomMaps[slot]
+        local offset = (BW_NMState.custom_page - 1) * 27
+        return BW_NMCustomMaps[offset + slot]
     end
     local p1 = bw_nm_page1_count()
     if BW_NMState.page == 2 then
@@ -582,6 +683,18 @@ local function bw_nm_refresh()
         bw_nm_send("bwnm_ready")
     end
 
+    local ver = bw_nm_dvar("bw_installed_core", "dev")
+    if ver ~= BW_NMState.last_ver then
+        BW_NMState.last_ver = ver
+        if BW_NMVerItem ~= nil then
+            if ver == "dev" then
+                BW_NMVerItem:SetText("^7dev")
+            else
+                BW_NMVerItem:SetText("^2" .. ver)
+            end
+        end
+    end
+
     local cur = bw_nm_dvar("bw_nm_cur", "Match Complete")
     local cur_id = bw_nm_dvar("bw_nm_cur_id", "")
     local map_id = bw_nm_dvar("bw_nm_m_id", cur_id)
@@ -592,13 +705,15 @@ local function bw_nm_refresh()
     local fill_v = bw_nm_dvar("bw_nm_fill", "12")
     local fmode_v = bw_nm_dvar("bw_nm_fmode", "0")
     local skill_v = bw_nm_dvar("bw_nm_skill", "Regular")
+    local chem_v = bw_nm_dvar("bw_nm_chem", "Auto")
 
     BW_NMState.sel_fill = fill_v
     BW_NMState.sel_fmode = fmode_v
     BW_NMState.sel_skill = skill_v
-    local fill_unit = "Bots"
-    if fmode_v == "0" then
-        fill_unit = "Players"
+    BW_NMState.sel_chem = chem_v
+    local fill_unit = "Plr"
+    if fmode_v == "1" then
+        fill_unit = "Bots"
     end
     local fill_disp = "^3" .. fill_v .. " ^7" .. fill_unit
     if fill_disp ~= BW_NMState.last_fill_disp then
@@ -607,10 +722,20 @@ local function bw_nm_refresh()
             BW_NMFillValItem:SetText(fill_disp)
         end
     end
-    if skill_v ~= BW_NMState.last_skill_disp then
-        BW_NMState.last_skill_disp = skill_v
+    local skill_disp = skill_v
+    if skill_disp == "Perfect Aim No Brain" then
+        skill_disp = "Aim Only"
+    end
+    if skill_disp ~= BW_NMState.last_skill_disp then
+        BW_NMState.last_skill_disp = skill_disp
         if BW_NMSkillValItem ~= nil then
-            BW_NMSkillValItem:SetText("^3" .. skill_v)
+            BW_NMSkillValItem:SetText("^3" .. skill_disp)
+        end
+    end
+    if chem_v ~= BW_NMState.last_chem_disp then
+        BW_NMState.last_chem_disp = chem_v
+        if BW_NMChemValItem ~= nil then
+            BW_NMChemValItem:SetText("^3" .. chem_v)
         end
     end
 
@@ -650,6 +775,11 @@ local function bw_nm_refresh()
     if accept_map and (map_id ~= BW_NMState.sel_map_id or map_label ~= BW_NMState.sel_map_name) then
         BW_NMState.sel_map_id = map_id
         BW_NMState.sel_map_name = map_label
+        if not BW_NMState.manual_page then
+            local fp, fcp = bw_nm_find_map_page(map_id)
+            BW_NMState.page = fp
+            BW_NMState.custom_page = fcp
+        end
         need_maps = true
     end
     local accept_mode = true
@@ -671,7 +801,9 @@ local function bw_nm_refresh()
     end
 
     if is_new_open and not BW_NMState.manual_page then
-        BW_NMState.page = bw_nm_find_map_page(BW_NMState.sel_map_id)
+        local fp, fcp = bw_nm_find_map_page(BW_NMState.sel_map_id)
+        BW_NMState.page = fp
+        BW_NMState.custom_page = fcp
     end
 
     if need_maps then
@@ -775,11 +907,13 @@ local function bw_nm_build()
             return
         end
         BW_NMState.frame_counter = 0
+        BW_NMState.last_ver = nil
         BW_NMState.last_cur = nil
         BW_NMState.last_time = nil
         BW_NMState.last_confirm = nil
         BW_NMState.last_fill_disp = nil
         BW_NMState.last_skill_disp = nil
+        BW_NMState.last_chem_disp = nil
         bw_nm_reload_avail_maps()
         bw_nm_reload_custom_maps()
         bw_nm_refresh()
@@ -795,27 +929,33 @@ local function bw_nm_build()
     -- Subtle full-screen dark vignette behind the card
     bw_nm_make_rect(menu, -640, -360, 1280, 720, 0.01, 0.02, 0.02, 0.58)
 
-    -- Main centered tactical card (600 x 436, ha=2, va=2)
-    bw_nm_make_rect(menu, -300, -218, 600, 436, 0.05, 0.07, 0.06, 0.96)
-    bw_nm_make_rect(menu, -300, -218, 600, 3, 0.24, 0.66, 0.28, 0.98)
-    bw_nm_make_rect(menu, -300, -215, 600, 42, 0.09, 0.12, 0.10, 0.98)
-    bw_nm_make_rect(menu, -300, -173, 600, 1, 0.22, 0.52, 0.25, 0.85)
+    -- Main centered tactical card (640 x 440, ha=2, va=2 - matches bots_ingame.lua)
+    bw_nm_make_rect(menu, -320, -220, 640, 440, 0.05, 0.07, 0.06, 0.96)
+    bw_nm_make_rect(menu, -320, -220, 640, 3, 0.24, 0.66, 0.28, 0.98)
+    bw_nm_make_rect(menu, -320, -217, 640, 42, 0.09, 0.12, 0.10, 0.98)
+    bw_nm_make_rect(menu, -320, -175, 640, 1, 0.22, 0.52, 0.25, 0.85)
 
-    -- Header title, finished subtitle, and live countdown
+    -- Header title, installed version badge, finished subtitle, and live countdown
     bw_nm_make_text(
-        menu, -286, -213, 396, 22,
+        menu, -306, -215, 316, 22,
         UI.Fonts.HudBigFont, 0.34, 0, 18, false,
         "MATCH COMPLETE  -  NEXT MATCH"
     )
 
+    BW_NMVerItem = bw_nm_make_text(
+        menu, 26, -214, 70, 18,
+        UI.Fonts.NormalFont, 0.25, 0, 16, false,
+        "^7dev"
+    )
+
     BW_NMTitleSubItem = bw_nm_make_text(
-        menu, -286, -191, 396, 16,
+        menu, -306, -193, 424, 16,
         UI.Fonts.NormalFont, 0.25, 0, 12, false,
         "^7Finished: ^7Match Complete"
     )
 
     BW_NMCountdownItem = bw_nm_make_text(
-        menu, 114, -211, 172, 28,
+        menu, 134, -213, 172, 28,
         UI.Fonts.NormalFont, 0.34, 170, 20, true,
         "^3Lobby in 60s"
     )
@@ -829,17 +969,17 @@ local function bw_nm_build()
     end)
 
     -- Unmistakable bright green confirmation banner
-    bw_nm_make_rect(menu, -286, -167, 4, 28, 0.24, 0.76, 0.30, 0.98)
-    bw_nm_make_rect(menu, -282, -167, 568, 28, 0.09, 0.21, 0.11, 0.96)
+    bw_nm_make_rect(menu, -306, -169, 4, 26, 0.24, 0.76, 0.30, 0.98)
+    bw_nm_make_rect(menu, -302, -169, 608, 26, 0.09, 0.21, 0.11, 0.96)
     BW_NMConfirmItem = bw_nm_make_text(
-        menu, -274, -167, 554, 28,
-        UI.Fonts.NormalFont, 0.34, 0, 20, false,
-        "^2NEXT MATCH SET:  ^7This Map Again  ^7-  ^3Current Mode"
+        menu, -294, -169, 594, 26,
+        UI.Fonts.NormalFont, 0.32, 0, 19, false,
+        "^2NEXT:  ^7This Map Again  ^7-  ^3Current Mode"
     )
 
     -- Mode selector section (2 rows x 6 clickable pills = all 12 modes visible at once)
     bw_nm_make_text(
-        menu, -286, -133, 572, 14,
+        menu, -306, -137, 612, 14,
         UI.Fonts.NormalFont, 0.23, 0, 11, false,
         "^7GAME MODE  (click to select)"
     )
@@ -849,15 +989,15 @@ local function bw_nm_build()
         local entry = BW_NMModes[idx]
         local row = (idx - 1) // 6
         local col = (idx - 1) % 6
-        local bx = -286 + col * 96
-        local by = -117 + row * 23
+        local bx = -306 + col * 103
+        local by = -121 + row * 22
 
         local btn = UI.Item.new()
-        btn:SetRect(bx, by, 92, 20, 2, 2)
+        btn:SetRect(bx, by, 97, 19, 2, 2)
         btn:SetType(UI.ItemType.Button)
         btn:SetFont(UI.Fonts.NormalFont)
         btn:SetTextScale(0.26)
-        btn:SetTextOffset(6, 15)
+        btn:SetTextOffset(6, 14)
         btn:SetTextInvertX(false)
         btn:SetText("^7" .. entry.short)
         btn:SetBackColor(0.10, 0.14, 0.12, 0.92)
@@ -881,15 +1021,15 @@ local function bw_nm_build()
         BW_NMModeBtns[idx] = bw_nm_add_item(menu, btn)
     end
 
-    -- Map selector header + Page 1 / Page 2 / dynamic Page 3 (Custom) tabs
+    -- Map selector header + Page 1 / Page 2 / paginated Custom (supports up to 128 custom maps)
     BW_NMMapHdrItem = bw_nm_make_text(
-        menu, -286, -68, 210, 22,
+        menu, -306, -72, 226, 22,
         UI.Fonts.NormalFont, 0.24, 0, 15, false,
         "^7SELECT MAP  (41 maps)"
     )
 
     BW_NMPage1Btn = bw_nm_make_button(
-        menu, -68, -68, 174, 22, 12, 15, 0.26,
+        menu, -74, -72, 186, 22, 12, 15, 0.25,
         "^2PAGE 1:  ^7A - L  (23)",
         0.16, 0.46, 0.20, 0.96,
         0.22, 0.56, 0.26, 0.98,
@@ -904,7 +1044,7 @@ local function bw_nm_build()
     end)
 
     BW_NMPage2Btn = bw_nm_make_button(
-        menu, 112, -68, 174, 22, 12, 15, 0.26,
+        menu, 120, -72, 186, 22, 12, 15, 0.25,
         "^7PAGE 2:  M - V  (18)",
         0.10, 0.14, 0.12, 0.90,
         0.22, 0.56, 0.26, 0.98,
@@ -920,14 +1060,41 @@ local function bw_nm_build()
         bw_nm_style_page_tabs()
     end)
 
+    BW_NMCustomPrevBtn = bw_nm_make_button(
+        menu, -9999, -9999, 1, 1, 8, 15, 0.27,
+        "^7<",
+        0.12, 0.18, 0.14, 0.94,
+        0.22, 0.56, 0.26, 0.98,
+        function(m, b)
+            local cpages = bw_nm_custom_pages()
+            if cpages > 1 then
+                BW_NMState.page = 3
+                BW_NMState.manual_page = true
+                BW_NMState.custom_page = BW_NMState.custom_page - 1
+                if BW_NMState.custom_page < 1 then
+                    BW_NMState.custom_page = cpages
+                end
+                bw_nm_refresh_maps()
+            end
+        end
+    )
+    BW_NMCustomPrevBtn:OnLeaveFocus(function(m, b)
+        bw_nm_style_page_tabs()
+    end)
+
     BW_NMPage3Btn = bw_nm_make_button(
-        menu, -9999, -9999, 1, 1, 8, 15, 0.26,
-        "^7PAGE 3: CUSTOM (0)",
+        menu, -9999, -9999, 1, 1, 8, 15, 0.25,
+        "^7CUSTOM (0)",
         0.10, 0.14, 0.12, 0.90,
         0.22, 0.56, 0.26, 0.98,
         function(m, b)
-            if #BW_NMCustomMaps > 0 then
-                BW_NMState.page = 3
+            local cpages = bw_nm_custom_pages()
+            if cpages > 0 then
+                if BW_NMState.page == 3 and cpages > 1 then
+                    BW_NMState.custom_page = (BW_NMState.custom_page % cpages) + 1
+                else
+                    BW_NMState.page = 3
+                end
                 BW_NMState.manual_page = true
                 bw_nm_refresh_maps()
             end
@@ -937,17 +1104,36 @@ local function bw_nm_build()
         bw_nm_style_page_tabs()
     end)
 
-    -- 3-column x 9-row clickable map grid (27 slots/page; Page 2 hides slots 26-27 offscreen)
+    BW_NMCustomNextBtn = bw_nm_make_button(
+        menu, -9999, -9999, 1, 1, 8, 15, 0.27,
+        "^7>",
+        0.12, 0.18, 0.14, 0.94,
+        0.22, 0.56, 0.26, 0.98,
+        function(m, b)
+            local cpages = bw_nm_custom_pages()
+            if cpages > 1 then
+                BW_NMState.page = 3
+                BW_NMState.manual_page = true
+                BW_NMState.custom_page = (BW_NMState.custom_page % cpages) + 1
+                bw_nm_refresh_maps()
+            end
+        end
+    )
+    BW_NMCustomNextBtn:OnLeaveFocus(function(m, b)
+        bw_nm_style_page_tabs()
+    end)
+
+    -- 3-column x 9-row clickable map grid (27 slots/page; custom maps paginate cleanly past 27)
     for slot = 1, 27 do
         local s = slot
         local col = (s - 1) // 9
         local row = (s - 1) % 9
-        local mx = -286 + col * 192
-        local my = -42 + row * 19
-        BW_NMMapCoords[s] = { x = mx, y = my, w = 188, h = 17 }
+        local mx = -306 + col * 206
+        local my = -46 + row * 19
+        BW_NMMapCoords[s] = { x = mx, y = my, w = 200, h = 17 }
 
         local btn = UI.Item.new()
-        btn:SetRect(mx, my, 188, 17, 2, 2)
+        btn:SetRect(mx, my, 200, 17, 2, 2)
         btn:SetType(UI.ItemType.Button)
         btn:SetFont(UI.Fonts.NormalFont)
         btn:SetTextScale(0.26)
@@ -979,17 +1165,17 @@ local function bw_nm_build()
         BW_NMMapBtns[s] = bw_nm_add_item(menu, btn)
     end
 
-    -- Next Match Setup Bar (24 px high, y=132..156: Bot Target, Difficulty, Bot Settings)
-    bw_nm_make_rect(menu, -286, 132, 572, 24, 0.08, 0.11, 0.09, 0.94)
+    -- Next Match Quick Setup Bar (26 px high, y=128..154: Target, Skill, Chemistry, Random Map, Bot Menu)
+    bw_nm_make_rect(menu, -306, 128, 612, 26, 0.08, 0.11, 0.09, 0.94)
 
     bw_nm_make_text(
-        menu, -280, 132, 58, 24,
-        UI.Fonts.NormalFont, 0.24, 0, 16, false,
+        menu, -300, 128, 46, 26,
+        UI.Fonts.NormalFont, 0.23, 0, 17, false,
         "^7TARGET:"
     )
 
     bw_nm_make_button(
-        menu, -220, 134, 24, 20, 8, 15, 0.28,
+        menu, -252, 131, 18, 20, 5, 15, 0.27,
         "^7<",
         0.12, 0.18, 0.14, 0.94,
         0.22, 0.56, 0.26, 0.98,
@@ -998,15 +1184,15 @@ local function bw_nm_build()
         end
     )
 
-    bw_nm_make_rect(menu, -194, 134, 86, 20, 0.09, 0.13, 0.11, 0.94)
+    bw_nm_make_rect(menu, -232, 131, 62, 20, 0.09, 0.13, 0.11, 0.94)
     BW_NMFillValItem = bw_nm_make_text(
-        menu, -194, 134, 86, 20,
-        UI.Fonts.NormalFont, 0.25, 6, 15, false,
-        "^312 ^7Players"
+        menu, -232, 131, 62, 20,
+        UI.Fonts.NormalFont, 0.24, 6, 15, false,
+        "^312 ^7Plr"
     )
 
     bw_nm_make_button(
-        menu, -106, 134, 24, 20, 8, 15, 0.28,
+        menu, -168, 131, 18, 20, 5, 15, 0.27,
         "^7>",
         0.12, 0.18, 0.14, 0.94,
         0.22, 0.56, 0.26, 0.98,
@@ -1016,13 +1202,13 @@ local function bw_nm_build()
     )
 
     bw_nm_make_text(
-        menu, -74, 132, 50, 24,
-        UI.Fonts.NormalFont, 0.24, 0, 16, false,
+        menu, -144, 128, 34, 26,
+        UI.Fonts.NormalFont, 0.23, 0, 17, false,
         "^7SKILL:"
     )
 
     bw_nm_make_button(
-        menu, -22, 134, 24, 20, 8, 15, 0.28,
+        menu, -108, 131, 18, 20, 5, 15, 0.27,
         "^7<",
         0.12, 0.18, 0.14, 0.94,
         0.22, 0.56, 0.26, 0.98,
@@ -1031,15 +1217,15 @@ local function bw_nm_build()
         end
     )
 
-    bw_nm_make_rect(menu, 4, 134, 114, 20, 0.09, 0.13, 0.11, 0.94)
+    bw_nm_make_rect(menu, -88, 131, 78, 20, 0.09, 0.13, 0.11, 0.94)
     BW_NMSkillValItem = bw_nm_make_text(
-        menu, 4, 134, 114, 20,
-        UI.Fonts.NormalFont, 0.25, 8, 15, false,
+        menu, -88, 131, 78, 20,
+        UI.Fonts.NormalFont, 0.24, 6, 15, false,
         "^3Regular"
     )
 
     bw_nm_make_button(
-        menu, 120, 134, 24, 20, 8, 15, 0.28,
+        menu, -8, 131, 18, 20, 5, 15, 0.27,
         "^7>",
         0.12, 0.18, 0.14, 0.94,
         0.22, 0.56, 0.26, 0.98,
@@ -1048,9 +1234,55 @@ local function bw_nm_build()
         end
     )
 
+    bw_nm_make_text(
+        menu, 16, 128, 32, 26,
+        UI.Fonts.NormalFont, 0.23, 0, 17, false,
+        "^7PACE:"
+    )
+
     bw_nm_make_button(
-        menu, 152, 134, 130, 20, 14, 15, 0.26,
-        "^2BOT SETTINGS",
+        menu, 50, 131, 18, 20, 5, 15, 0.27,
+        "^7<",
+        0.12, 0.18, 0.14, 0.94,
+        0.22, 0.56, 0.26, 0.98,
+        function(m, b)
+            bw_nm_send("bwnm_chem_prev")
+        end
+    )
+
+    bw_nm_make_rect(menu, 70, 131, 70, 20, 0.09, 0.13, 0.11, 0.94)
+    BW_NMChemValItem = bw_nm_make_text(
+        menu, 70, 131, 70, 20,
+        UI.Fonts.NormalFont, 0.24, 6, 15, false,
+        "^3Auto"
+    )
+
+    bw_nm_make_button(
+        menu, 142, 131, 18, 20, 5, 15, 0.27,
+        "^7>",
+        0.12, 0.18, 0.14, 0.94,
+        0.22, 0.56, 0.26, 0.98,
+        function(m, b)
+            bw_nm_send("bwnm_chem_next")
+        end
+    )
+
+    bw_nm_make_button(
+        menu, 166, 131, 64, 20, 8, 15, 0.24,
+        "^3RANDOM",
+        0.24, 0.22, 0.10, 0.94,
+        0.38, 0.34, 0.14, 0.98,
+        function(m, b)
+            BW_NMState.manual_page = false
+            BW_NMState.pending_map_id = ""
+            BW_NMState.pending_map_frames = 0
+            bw_nm_send("bwnm_rand_map")
+        end
+    )
+
+    bw_nm_make_button(
+        menu, 236, 131, 66, 20, 6, 15, 0.24,
+        "^2BOT MENU",
         0.14, 0.34, 0.18, 0.96,
         0.22, 0.56, 0.26, 0.98,
         function(m, b)
@@ -1060,11 +1292,11 @@ local function bw_nm_build()
     )
 
     -- Bottom divider
-    bw_nm_make_rect(menu, -286, 160, 572, 1, 0.24, 0.32, 0.26, 0.70)
+    bw_nm_make_rect(menu, -306, 158, 612, 1, 0.24, 0.32, 0.26, 0.70)
 
-    -- Bottom 4 one-click CTAs (total width 178 + 6 + 126 + 6 + 134 + 6 + 116 = 572 px)
+    -- Bottom 4 one-click CTAs (total width 186 + 8 + 132 + 8 + 144 + 8 + 126 = 612 px)
     bw_nm_make_button(
-        menu, -286, 166, 178, 28, 14, 20, 0.32,
+        menu, -306, 164, 186, 28, 18, 20, 0.32,
         "^2PLAY SELECTED",
         0.16, 0.48, 0.21, 0.96,
         0.22, 0.60, 0.27, 0.98,
@@ -1076,7 +1308,7 @@ local function bw_nm_build()
     )
 
     bw_nm_make_button(
-        menu, -102, 166, 126, 28, 14, 20, 0.31,
+        menu, -112, 164, 132, 28, 16, 20, 0.31,
         "^7PLAY AGAIN",
         0.12, 0.30, 0.24, 0.94,
         0.18, 0.44, 0.34, 0.98,
@@ -1088,7 +1320,7 @@ local function bw_nm_build()
     )
 
     bw_nm_make_button(
-        menu, 30, 166, 134, 28, 10, 20, 0.29,
+        menu, 28, 164, 144, 28, 12, 20, 0.29,
         "^7VIEW SCOREBOARD",
         0.15, 0.19, 0.18, 0.94,
         0.23, 0.29, 0.27, 0.98,
@@ -1099,7 +1331,7 @@ local function bw_nm_build()
     )
 
     bw_nm_make_button(
-        menu, 170, 166, 116, 28, 10, 20, 0.29,
+        menu, 180, 164, 126, 28, 12, 20, 0.29,
         "^3BACK TO LOBBY",
         0.32, 0.21, 0.09, 0.94,
         0.44, 0.30, 0.13, 0.98,
@@ -1112,7 +1344,7 @@ local function bw_nm_build()
 
     -- Footer hint
     bw_nm_make_text(
-        menu, -286, 198, 572, 16,
+        menu, -306, 198, 612, 16,
         UI.Fonts.NormalFont, 0.23, 2, 12, false,
         "^7Click any map & mode above, then PLAY SELECTED  |  ESC hides to view scoreboard (TAB or N reopens)"
     )

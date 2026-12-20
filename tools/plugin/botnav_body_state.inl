@@ -298,6 +298,7 @@ struct ActiveOffhandTrack {
     bool saw_fire = false;         // a 50 ms step saw weapon state 19: the grenade leaves the hand whatever follows
     bool is_smoke = false;         // OFFHAND_SMOKE: harmless smoke cloud (exempt from g_pending_hazards when bots_smoke_no_hazard=1)
     bool is_throwback = false;     // Track 2D.3 live Frag throwback (no bot-feet pending hazard)
+    bool hold_until_release = false;  // Indoor/doorway/close-lethal throw pauses walk-in until release
 };
 
 // What a throw's end row needs from a slot (a copy: never written back).
@@ -347,6 +348,8 @@ float g_last_eff_fire_range_sq[botbody::kBotBodyMaxSlots] = {};       // Living 
 std::array<botbrain::TbagState, botbody::kBotBodyMaxSlots> g_tbag{};  // Living Bots: point-blank / S&D final-kill teabag micro-state
 std::uint32_t g_glass_pulse_gen[botbody::kBotBodyMaxSlots] = {};
 CachedEyes g_eyes_cache[botbody::kBotBodyMaxSlots] = {};
+std::uint8_t g_foliage_floor_held[botbody::kBotBodyMaxSlots] = {};
+std::int32_t g_foliage_floor_lower_since_ms[botbody::kBotBodyMaxSlots] = {};
 botbody::BodyStateOut g_last_state[botbody::kBotBodyMaxSlots] = {};
 WeapMetaCache g_weap_cache[botbody::kBotBodyMaxSlots] = {};
 botbody::BotProfile g_profiles[botbody::kBotBodyMaxSlots] = {};
@@ -716,6 +719,8 @@ static_assert(botcost::kMaxBots == static_cast<int>(botbody::kBotBodyMaxSlots), 
 // bottickfix.dll that has it. g_arrive_crouched counts the held steps in which the bot really was crouched.
 bool g_arrival_crouch_on = false;
 bool g_ambush_prone_on = false;
+bool g_obj_tactics_on = false;
+std::array<botattn::ObjSectorSlot, botbody::kBotBodyMaxSlots> g_obj_sector{};
 botarrive::Table g_arrive;
 botarrive::Counters g_arrive_c{};
 botarrive::AmbushCrouchTable g_ambush_crouch;
@@ -1552,17 +1557,7 @@ botnav::belief::TeammateCalloutFilter make_callout_filter_for_bot(int bot_ent, c
 }
 
 botstyle::SkillStyleInput style_input_from_v32(const botskill::BotSkillProfile& sk) noexcept {
-    botstyle::SkillStyleInput s{};
-    s.reflexes = sk.reflexes;
-    s.aim = sk.aim;
-    s.habits = sk.habits;
-    s.game_sense = sk.game_sense;
-    s.steadiness = sk.steadiness;
-    s.calm_feet = sk.calm_feet;
-    s.never_tilts = sk.never_tilts;
-    s.whiskey_sway = sk.whiskey_sway;
-    s.unfair_override = sk.unfair_override;
-    return s;
+    return botnav::hal::skill_style_input_from_v32(sk);
 }
 
 void rebuild_style_v2(int bot_ent, const WeapMetaCache* wm, bool is_akimbo,
@@ -1617,48 +1612,32 @@ void apply_skill_sheet(botbody::BotProfile& prof, bottact::SkillTactDials* out_d
                        int bot_ent = -1) {
     const std::uint32_t band = prof.skill_band;
     const bool sheet_on = (read_dvar_int("bots_skill_sheet", 0) == 1);
-    if (!sheet_on) {
-        prof.use_sheet = false;
-        prof.has_skill_v32 = false;
-        prof.has_style_v2 = false;
-        prof.sheet = botskill::Block{};
-        if (out_dials) {
+    const bool valid_slot = (bot_ent >= 0 && bot_ent < static_cast<int>(botbody::kBotBodyMaxSlots));
+
+    botnav::hal::SkillProfileInput sp_in{};
+    sp_in.skill_sheet_enabled = sheet_on;
+    sp_in.sheet               = &g_skill_sheet;
+    sp_in.skill               = sheet_on ? resolve_v32_profile(bot_ent, band) : botskill::BotSkillProfile{};
+    sp_in.archetype_id        = prof.archetype_id;
+    sp_in.dvar_aim_error_deg  = g_dvar_aim_error_deg;
+    sp_in.is_gremlin_overlay  = valid_slot ? g_is_gremlin_overlay[bot_ent] : false;
+    sp_in.compose_style       = valid_slot;
+
+    botnav::hal::CombatStyleOut dummy_style{};
+    botnav::hal::CombatStyleOut& style_dst = valid_slot ? g_style_v2[bot_ent] : dummy_style;
+    if (!botnav::hal::apply_skill_profile_v32(sp_in, prof, style_dst)) {
+        if (!sheet_on && out_dials) {
             const std::size_t idx = (band <= 7u) ? static_cast<std::size_t>(band >> 1) : 1u;
             const auto& fallback_row = g_skill_sheet.levels[idx < botskill::kLevels ? idx : 1u];
             *out_dials = bottact::dials_from_skill_row(fallback_row);
         }
         return;
     }
-    const bool valid_arch = prof.archetype_id < botskill::kPersonalities;
-    if (!valid_arch) {
-        prof.use_sheet = false;
-        prof.has_skill_v32 = false;
-        prof.has_style_v2 = false;
-        prof.sheet = botskill::Block{};
-        return;
-    }
-    const botskill::BotSkillProfile sk = resolve_v32_profile(bot_ent, band);
-    const botskill::Stage1LevelOut lv = botskill::eval_profile(botskill::preset_row(sk.preset).name, sk);
-    prof.use_sheet = true;
-    prof.has_skill_v32 = true;
-    prof.skill_v32 = sk;
-    prof.sheet = botskill::work_out_profile(lv, g_skill_sheet.persons[prof.archetype_id]);
-    prof.mouse_sens = prof.sheet.mouse_sens;
-    prof.semi_floor_ms = prof.sheet.semi_floor_ms;
-    // When bots_skill_sheet == 1, let skill-sheet comfort_deg drive per-tier spread (Unfair stays 0.0 deg;
-    // setting bots_aim_error_deg == 0 still disables spread cleanly).
-    prof.aim_error_deg = (g_dvar_aim_error_deg <= 0.0f) ? 0.0f : prof.sheet.comfort_deg;
-    if (prof.aim_error_deg < 0.0f) prof.aim_error_deg = 0.0f;
-    if (bot_ent >= 0 && bot_ent < static_cast<int>(botbody::kBotBodyMaxSlots)) {
-        const int ear_pct = static_cast<int>(botskill::ear_steps_range_mult(sk.game_sense) * 100.0f + 0.5f);
+
+    if (valid_slot) {
+        const int ear_pct = static_cast<int>(botskill::ear_steps_range_mult(sp_in.skill.game_sense) * 100.0f + 0.5f);
         g_ear.set_steps_range(bot_ent, ear_pct);
         ++g_style_v2_gen[bot_ent];
-        botstyle::KitWeaponInput default_kw{};
-        const botstyle::KitCombatProfile kit = botstyle::build_kit_combat_profile(default_kw);
-        g_style_v2[bot_ent] = botstyle::compose_combat_style(
-            prof.archetype_id, kit, style_input_from_v32(sk), g_is_gremlin_overlay[bot_ent]);
-        prof.has_style_v2 = true;
-        prof.style_v2 = g_style_v2[bot_ent].body;
         if (out_dials) *out_dials = bottact::dials_from_style(g_style_v2[bot_ent].tact);
     } else if (out_dials) {
         *out_dials = bottact::dials_from_block(prof.sheet);
@@ -1859,6 +1838,11 @@ void refresh_frame_config(int now_ms) {
     // It needs the corridor: without it, nothing says that a bot has arrived.
     g_arrival_crouch_on = g_native_corridor_on && (read_dvar_int("bots_arrival_crouch", 0) != 0);
     g_ambush_prone_on = g_native_corridor_on && (read_dvar_int("bots_ambush_prone", 0) != 0);
+    const bool was_obj_tactics_on = g_obj_tactics_on;
+    g_obj_tactics_on = g_native_corridor_on && (read_dvar_int("bots_obj_tactics", 0) != 0);
+    if (was_obj_tactics_on && !g_obj_tactics_on) {
+        for (auto& sl : g_obj_sector) sl.clear();
+    }
     const bool was_fs_on = g_foresight_on;
     g_foresight_on = g_native_body_on && (read_dvar_int("bots_foresight", 0) != 0);
     if (was_fs_on && !g_foresight_on) {
