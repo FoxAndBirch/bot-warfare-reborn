@@ -1053,11 +1053,6 @@ pick_personality_id()
 */
 bot_chem_id()
 {
-	if ( isdefined( level.bot_chem_id ) )
-	{
-		return level.bot_chem_id;
-	}
-
 	cid = 0;
 
 	if ( isdefined( level.bot_builtins ) && isdefined( level.bot_builtins[ "botnav_op_v1" ] ) )
@@ -1077,8 +1072,151 @@ bot_chem_id()
 		}
 	}
 
-	level.bot_chem_id = cid;
 	return cid;
+}
+
+bot_chem_team_id( team )
+{
+	if ( !isdefined( team ) )
+	{
+		return 0;
+	}
+	if ( team == "axis" )
+	{
+		return 1;
+	}
+	if ( team == "allies" )
+	{
+		return 2;
+	}
+	return 0;
+}
+
+bot_arch_bit( id )
+{
+	if ( !isdefined( id ) )
+	{
+		return 0;
+	}
+	switch ( id )
+	{
+		case "rusher":        return 1;
+		case "camper":        return 2;
+		case "sniper":        return 4;
+		case "quickscoper":   return 8;
+		case "demolitionist": return 16;
+		case "rambo":         return 32;
+		case "sweat":         return 64;
+		case "bot":           return 128;
+		case "teamplayer":    return 256;
+		case "coward":        return 512;
+		case "loudmouth":     return 1024;
+		case "streamer":      return 2048;
+		case "gremlin":       return 4096;
+		case "rifleman":      return 8192;
+		case "lurker":        return 16384;
+		case "pointman":      return 32768;
+		case "heavy":         return 65536;
+		case "marksman":      return 131072;
+		case "rat":           return 262144;
+		case "femboy":        return 524288;
+	}
+	return 0;
+}
+
+bot_chem_theme_lifted()
+{
+	if ( isdefined( level.bot_chem_v2_old_dll ) && level.bot_chem_v2_old_dll )
+	{
+		return 0;
+	}
+
+	if ( isdefined( level.bot_builtins ) && isdefined( level.bot_builtins[ "botnav_op_v1" ] ) )
+	{
+		res = [[ level.bot_builtins[ "botnav_op_v1" ] ]]( 405 /* brain_chem_v1 */, "theme_lifted" );
+		if ( isdefined( res ) && !isarray( res ) )
+		{
+			m = int( res );
+			// Old DLLs without v2 keys return 1.0f on unknown strings (bit 0 = rusher is never cap-lifted).
+			if ( m == 1 )
+			{
+				level.bot_chem_v2_old_dll = true;
+				return 0;
+			}
+			if ( m > 0 )
+			{
+				return m;
+			}
+		}
+	}
+
+	return 0;
+}
+
+bot_chem_camper_cap( team )
+{
+	// Probe once to guard against pre-v2 DLLs returning 1.0f for unknown op 405 keys.
+	bot_chem_theme_lifted();
+	if ( isdefined( level.bot_chem_v2_old_dll ) && level.bot_chem_v2_old_dll )
+	{
+		return 2;
+	}
+
+	if ( isdefined( level.bot_builtins ) && isdefined( level.bot_builtins[ "botnav_op_v1" ] ) )
+	{
+		tid = bot_chem_team_id( team );
+		res = [[ level.bot_builtins[ "botnav_op_v1" ] ]]( 405 /* brain_chem_v1 */, "camper_cap", tid );
+		if ( isdefined( res ) && !isarray( res ) )
+		{
+			cap = int( res );
+			if ( cap >= 1 && cap <= 3 )
+			{
+				return cap;
+			}
+		}
+	}
+
+	return 2;
+}
+
+bot_chem_banter_scale( team )
+{
+	if ( isdefined( level.bot_chem_v2_old_dll ) && level.bot_chem_v2_old_dll )
+	{
+		return 1.0;
+	}
+
+	if ( isdefined( level.bot_builtins ) && isdefined( level.bot_builtins[ "botnav_op_v1" ] ) )
+	{
+		tid = bot_chem_team_id( team );
+		if ( tid > 0 )
+		{
+			res = [[ level.bot_builtins[ "botnav_op_v1" ] ]]( 405 /* brain_chem_v1 */, "banter_scale", tid );
+		}
+		else
+		{
+			res = [[ level.bot_builtins[ "botnav_op_v1" ] ]]( 405 /* brain_chem_v1 */, "banter_scale" );
+		}
+		if ( isdefined( res ) && !isarray( res ) )
+		{
+			s = res + 0.0;
+			if ( s <= 0.0 )
+			{
+				return 0.0;
+			}
+			if ( s < 0.5 )
+			{
+				s = 0.5;
+			}
+			if ( s > 1.8 )
+			{
+				s = 1.8;
+			}
+			return s;
+		}
+	}
+
+	return 1.0;
 }
 
 bot_is_unc_battledad( id )
@@ -1204,7 +1342,7 @@ bot_tdm_enforce_team_cap()
 	if ( was == "gremlin" )
 	{
 		if ( isdefined( self.bot_gremlin_arch ) && bot_is_tdm_hard_camper( self.bot_gremlin_arch ) &&
-			bot_team_hard_camper_count( self.team, self ) >= 2 )
+			bot_team_hard_camper_count( self.team, self ) >= bot_chem_camper_cap( self.team ) )
 		{
 			self.bot_gremlin_arch = undefined;
 			self.bot_gremlin_life = undefined;
@@ -1219,7 +1357,7 @@ bot_tdm_enforce_team_cap()
 		return false;
 	}
 
-	if ( bot_team_hard_camper_count( self.team, self ) < 2 )
+	if ( bot_team_hard_camper_count( self.team, self ) < bot_chem_camper_cap( self.team ) )
 	{
 		return false;
 	}
@@ -1311,10 +1449,10 @@ bot_personality_available( id )
 		return false;
 	}
 
-	// TDM flow: cap combined hard-campers (camper/sniper/rat/coward) to <=2 per team once team is assigned.
+	// TDM flow: cap combined hard-campers (camper/sniper/rat/coward) using live per-team chemistry cap (1..3).
 	if ( bot_tdm_camper_cap_active() && bot_is_tdm_hard_camper( id ) &&
 		isdefined( self.team ) && ( self.team == "allies" || self.team == "axis" ) &&
-		bot_team_hard_camper_count( self.team, self ) >= 2 )
+		bot_team_hard_camper_count( self.team, self ) >= bot_chem_camper_cap( self.team ) )
 	{
 		return false;
 	}
@@ -1384,9 +1522,12 @@ bot_personality_available( id )
 	}
 
 	cap = max_alive;
-	if ( cap == 1 && id != "streamer" && id != "bot" && id != "femboy" && bot_chem_id() == 3 )
+	if ( cap == 1 && id != "streamer" && id != "bot" && id != "femboy" )
 	{
-		cap = 2;
+		if ( bot_chem_id() == 3 || ( ( bot_chem_theme_lifted() & bot_arch_bit( id ) ) != 0 ) )
+		{
+			cap = 2;
+		}
 	}
 
 	n = 0;
@@ -1770,11 +1911,13 @@ bot_effective_personality()
 		cur_team = self.team;
 	}
 
+	tdm_cap = bot_chem_camper_cap( cur_team );
+
 	tdm_gremlin_stale = false;
 	if ( bot_tdm_camper_cap_active() && ( cur_team == "allies" || cur_team == "axis" ) &&
 		isdefined( self.bot_gremlin_arch ) && bot_is_tdm_hard_camper( self.bot_gremlin_arch ) &&
 		( !isdefined( self.bot_gremlin_team ) || self.bot_gremlin_team != cur_team ) &&
-		bot_team_hard_camper_count( cur_team, self ) >= 2 )
+		bot_team_hard_camper_count( cur_team, self ) >= tdm_cap )
 	{
 		tdm_gremlin_stale = true;
 	}
@@ -1785,7 +1928,7 @@ bot_effective_personality()
 		i = 0;
 		id = undefined;
 		tdm_cap_hit = ( bot_tdm_camper_cap_active() && ( cur_team == "allies" || cur_team == "axis" ) &&
-			bot_team_hard_camper_count( cur_team, self ) >= 2 );
+			bot_team_hard_camper_count( cur_team, self ) >= tdm_cap );
 
 		if ( isdefined( level.bot_roster_ids ) )
 		{

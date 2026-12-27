@@ -176,6 +176,7 @@ struct CorridorIn {
     bool     hold_fire_hands = false;   // GSC HANDS owns trigger/melee
     bool     fm_tail_active = false;    // FastMoveSlot in FM_TAIL
     bool     combat_strafe_yield = true;
+    bool     kill_tail_yield = false;   // active firing kill_tail yields ground walk (OrderWhy::kYieldFight)
 
     // For fight legs (botnav_fight_legs.hpp). With these defaults, nothing changes.
     bool     hold_links = false;        // don't start a new link: stop before it and report link_next
@@ -609,6 +610,7 @@ private:
         NextStep   active_link{};
         int32_t    link_start_ms = 0;
         bool       jump_pulsed = false;
+        bool       link_left_ground = false;
         int32_t    last_jump_pulse_ms = -10000;
         uint8_t    jump_retries = 0u;
         int32_t    glass_last_pulse_ms = -1;
@@ -676,6 +678,7 @@ private:
         s.impromptu_left_ground = false;
         s.impromptu_air_frames = 0u;
         s.jump_pulsed = false;
+        s.link_left_ground = false;
         s.last_jump_pulse_ms = -10000;
         s.jump_retries = 0u;
         s.glass_last_pulse_ms = -1;
@@ -739,6 +742,7 @@ private:
         s.link_phase = before.link_phase;
         s.link_start_ms = before.link_start_ms;
         s.jump_pulsed = before.jump_pulsed;
+        s.link_left_ground = before.link_left_ground;
         s.last_jump_pulse_ms = before.last_jump_pulse_ms;
         s.jump_retries = before.jump_retries;
         s.glass_last_pulse_ms = before.glass_last_pulse_ms;
@@ -955,6 +959,42 @@ private:
                     in.origin.y + pdy * frac,
                     in.origin.z + (target.z - in.origin.z) * frac};
                 fwd_s = cb.query_point_stance(probe, cb.user);
+#ifndef CORRIDOR_MUTANT_LATE_CROUCH_BLIND_AT_PORTAL
+                // 8 u grid half-to-even rounding & turning-corner boundary guard:
+                // When within 32 u of a crouch portal and the clamped probe at target still reads standing (< 2),
+                // probe BOTH +4 u (half-cell center) and +12 u past target along nxt->look_ahead (or approach dir).
+                if (d2_tgt < 32.0f && fwd_s < 2) {
+                    float past_dx = pdx;
+                    float past_dy = pdy;
+                    float past_len = d2_tgt;
+                    float past_dz_per_u = 0.0f;
+                    if (nxt != nullptr && nxt->has_look_ahead) {
+                        const float ldx = nxt->look_ahead.x - target.x;
+                        const float ldy = nxt->look_ahead.y - target.y;
+                        const float llen = std::sqrt(ldx * ldx + ldy * ldy);
+                        if (llen > 1.0f) {
+                            past_dx = ldx;
+                            past_dy = ldy;
+                            past_len = llen;
+                            past_dz_per_u = (nxt->look_ahead.z - target.z) / llen;
+                        }
+                    }
+                    const float ux = past_dx / past_len;
+                    const float uy = past_dy / past_len;
+                    const Vec3f p4{
+                        target.x + ux * 4.0f,
+                        target.y + uy * 4.0f,
+                        target.z + past_dz_per_u * 4.0f};
+                    const Vec3f p12{
+                        target.x + ux * 12.0f,
+                        target.y + uy * 12.0f,
+                        target.z + past_dz_per_u * 12.0f};
+                    const int32_t s4 = cb.query_point_stance(p4, cb.user);
+                    const int32_t s12 = cb.query_point_stance(p12, cb.user);
+                    if (s4 > fwd_s) fwd_s = s4;
+                    if (s12 > fwd_s) fwd_s = s12;
+                }
+#endif
             }
             if (cur_s < 2 && fwd_s < 2) {
                 walk_area_stance = 1;
@@ -966,7 +1006,7 @@ private:
         // Drop sprint within 96 u of goal_pos so crate/bomb arrival brakes cleanly!
         // Allow melee_rush (!combat_strafe_yield) to sprint while chasing target!
         const bool can_sprint = (eff_stance == 1) && (in.pace_pref == 1) &&
-                                (d2_goal > 96.0f) && (!in.has_target || !in.combat_strafe_yield);
+                                (d2_goal > 96.0f) && ((!in.has_target && !in.kill_tail_yield) || !in.combat_strafe_yield);
         if (can_sprint) flags |= kFmFlagSprint;
         if (in.has_target) flags |= kFmFlagCombat;
 
@@ -1157,7 +1197,7 @@ private:
         s.active_link = nxt;
         s.link_start_ms = now_ms;
         s.jump_pulsed = false;
-        s.last_jump_pulse_ms = -10000;
+        s.link_left_ground = false;
         s.jump_retries = 0u;
         s.glass_last_pulse_ms = -1;
         s.glass_wait_start_ms = -1;
@@ -1227,29 +1267,47 @@ private:
         const auto& lk = s.active_link;
         const bool on_ladder = (in.pm_flags & 0x8u) != 0u;
         const bool on_mantle = (in.pm_flags & 0x4u) != 0u;
+        if (s.link_phase == PHASE_EXECUTE && !in.on_ground) {
+            s.link_left_ground = true;
+        }
 
         // Check landing completion
         const bool is_drop = (lk.link_kind == LINK_DROP || lk.link_kind == LINK_RUNOFF);
         const bool is_mantle = (lk.link_kind == LINK_MANTLE);
+        const bool is_jump = (lk.link_kind == LINK_JUMP || lk.link_kind == LINK_RUNJUMP);
         const float d2_land = detail::dist2d(in.origin, lk.land);
         const float dz_land = std::fabs(in.origin.z - lk.land.z);
         bool land_z_ok = (dz_land <= 40.0f);
         bool phase_ok = (s.link_phase == PHASE_EXECUTE || s.link_phase == PHASE_LADDER_RIDE);
-        if (in.drop_fix && is_drop) {
-#ifndef CORRIDOR_MUTANT_DROP_FALSE_COMPLETE_TOP
+        if (is_jump && !s.link_left_ground) {
+            phase_ok = false;
+        }
+        if (in.drop_fix) {
             const float dz_take = std::fabs(in.origin.z - lk.point.z);
             const bool drop_down = (lk.point.z > lk.land.z + 1.0f);
-            land_z_ok = (dz_land <= 40.0f) && (in.origin.z <= lk.land.z + 18.0f) && (!drop_down || dz_land < dz_take);
+            const bool climb_up = (lk.land.z > lk.point.z + 1.0f);
+            if (is_drop) {
+#ifndef CORRIDOR_MUTANT_DROP_FALSE_COMPLETE_TOP
+                land_z_ok = (dz_land <= 40.0f) && (in.origin.z <= lk.land.z + 18.0f) && (!drop_down || dz_land < dz_take);
 #endif
 #ifndef CORRIDOR_MUTANT_DROP_APPROACH_NO_COMPLETE
-            phase_ok = (s.link_phase == PHASE_APPROACH || s.link_phase == PHASE_EXECUTE);
+                phase_ok = (s.link_phase == PHASE_APPROACH || s.link_phase == PHASE_EXECUTE);
 #endif
-        } else if (in.drop_fix && is_mantle) {
+            } else if (is_mantle) {
 #ifndef CORRIDOR_MUTANT_MANTLE_FALSE_COMPLETE_BOTTOM
-            const float dz_take = std::fabs(in.origin.z - lk.point.z);
-            const bool climb_up = (lk.land.z > lk.point.z + 1.0f);
-            land_z_ok = (dz_land <= 40.0f) && (in.origin.z >= lk.land.z - 18.0f) && (!climb_up || dz_land < dz_take);
+                land_z_ok = (dz_land <= 40.0f) && (in.origin.z >= lk.land.z - 18.0f) && (!climb_up || dz_land < dz_take);
 #endif
+            } else if (climb_up) {
+                // Upward LINK_JUMP / LINK_RUNJUMP / climb: require real vertical arrival near lk.land.z
+                // so grounded takeoff on short dz <= 40 u jumps never false-completes in an infinite loop.
+                land_z_ok = (dz_land <= 40.0f) && (in.origin.z >= lk.land.z - 18.0f) && (dz_land < dz_take);
+            } else if (drop_down) {
+                land_z_ok = (dz_land <= 40.0f) && (in.origin.z <= lk.land.z + 18.0f) && (dz_land < dz_take);
+            } else if (is_jump && detail::dist2d(lk.point, lk.land) > 1.0f) {
+                // Near-flat short jump: require landing closer in XY to lk.land than lk.point so a
+                // blocked hop landing back at takeoff never false-completes in a hop-in-place loop.
+                land_z_ok = (dz_land <= 40.0f) && (d2_land < detail::dist2d(in.origin, lk.point));
+            }
         }
         if (in.on_ground && !on_ladder && !on_mantle && d2_land <= 48.0f && land_z_ok && phase_ok) {
             ++stats_.proc_ok;
@@ -1837,9 +1895,11 @@ private:
 
             s.link_phase = PHASE_EXECUTE;
             uint32_t mf = want_sprint ? (kFmFlagLink | kFmFlagSprint) : kFmFlagLink;
-            if (!s.jump_pulsed) {
+            if (!s.jump_pulsed &&
+                (in.now_ms < s.last_jump_pulse_ms || (in.now_ms - s.last_jump_pulse_ms) >= 150)) {
                 mf |= kFmFlagJump;
                 s.jump_pulsed = true;
+                s.last_jump_pulse_ms = in.now_ms;
             }
             out.move_action = MOVE_SET_TARGET;
             out.move_target = lk.land;
@@ -2164,8 +2224,12 @@ CorridorOut CorridorStepper::step_bot(int bot_ent, const CorridorIn& in, const C
         // Procedural link finished or failed -> continue into route_next / replan below
     }
 
-    // ---- 4. Combat Strafe Yield (yield FM_OFF when in active combat outside links!)
+    // ---- 4. Combat Strafe Yield (yield FM_OFF when in active combat or firing kill_tail outside links!)
+#ifdef CORRIDOR_MUTANT_KILLTAIL_WALKS_AND_SPRINTS
     if (in.combat_strafe_yield && in.has_target && !in.fm_tail_active && !on_ladder && !on_mantle) {
+#else
+    if (in.combat_strafe_yield && (in.has_target || in.kill_tail_yield) && !in.fm_tail_active && !on_ladder && !on_mantle) {
+#endif
 #ifndef CORRIDOR_MUTANT_COMBAT_STRAFE_CLOBBER
         out.link_next = s.link_held;
         tr.order = OrderWhy::kYieldFight;

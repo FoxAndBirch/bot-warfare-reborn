@@ -517,16 +517,17 @@ inline std::string build_restore_dvars_cmds(const ReturnSnapshot& snap) {
 // across a dedicated session so Pause -> Leave Game (disconnect) tears down the server and
 // restores the lobby cleanly, while ExitLevel -> InitGame map transitions (including custom
 // usermap reloads where CL_Disconnect/reconnect briefly drops connectionState to 0 while
-// activeMenu == 0 or right after bw_nm_open > 0) NEVER kill the server mid-map-load.
+// activeMenu == 0 or UIMENU_MAIN after bw_nm_open > 0 or bw_nm_changing > 0) NEVER kill the
+// server mid-map-load.
 inline constexpr uint64_t kLeaveGraceNormalMs = 2500;     // 2.5 s consecutive (0, 0) at main/lobby menu
 inline constexpr uint64_t kLeaveGraceLoadingUiMs = 15000; // 15 s while activeMenu == UIMENU_NONE (CL_Disconnect / DB_LoadXAssets / map_rotate)
-inline constexpr uint64_t kLeaveGraceNextMatchMs = 25000; // 25 s after bw_nm_open > 0 without bw_ded_back (Play Again / Play Selected)
+inline constexpr uint64_t kLeaveGraceNextMatchMs = 25000; // 25 s after bw_nm_open > 0 or bw_nm_changing > 0 (Play Again / Play Selected / Play Now)
 
 struct SessionConnTracker {
     bool connect_queued = false;
     bool saw_connecting = false;         // observed conn_state >= 3 or cl_ingame == true
     bool saw_ingame = false;             // observed cl_ingame == true or conn_state == 11
-    bool nextmatch_armed = false;        // observed bw_nm_open > 0 while in-game (without bw_ded_back)
+    bool nextmatch_armed = false;        // observed bw_nm_open > 0 or bw_nm_changing > 0 (without bw_ded_back)
     bool nextmatch_saw_drop = false;     // observed !cl_ingame after nextmatch_armed (map reload in progress)
     int disconnected_ticks = 0;          // consecutive polls at conn_state == 0 && !cl_ingame after saw_connecting
     bool has_disconnected_since = false; // explicit flag so now_ms == 0 in unit tests works identically
@@ -543,10 +544,16 @@ inline bool update_session_conn_tracker(SessionConnTracker* t, bool conn_state_v
                                         uint64_t normal_grace_ms = kLeaveGraceNormalMs,
                                         uint64_t loading_ui_grace_ms = kLeaveGraceLoadingUiMs,
                                         uint64_t nextmatch_grace_ms = kLeaveGraceNextMatchMs,
-                                        int min_disconnected_ticks = 2) {
+                                        int min_disconnected_ticks = 2,
+                                        bool nm_changing_active = false) {
     if (!t || !t->connect_queued) return false;
     const bool active_in_game = cl_ingame || (conn_state_valid && conn_state == kConnStateActive);
-    if (active_in_game) {
+    if (nm_changing_active) {
+        // Explicit server-driven mid-match map switch (e.g. In-Game Bot Menu -> Play Now):
+        // arm the 25 s reload grace even if this poll woke up after cl_ingame already dropped.
+        t->nextmatch_armed = true;
+        t->nextmatch_saw_drop = !active_in_game;
+    } else if (active_in_game) {
         if (nm_open_active) {
             t->nextmatch_armed = true;
             t->nextmatch_saw_drop = false;
@@ -1395,16 +1402,187 @@ inline std::string format_stock_maps_filter_dvar_cmd(const std::vector<std::stri
 // ------------------------------------------------------------------ Auto-Updater bridge (LAN-only, zero networking)
 
 inline constexpr int64_t kUpdaterCheckCooldownSeconds = 6 * 3600;
+inline constexpr size_t kMaxUpdateNoteLines = 12;
+inline constexpr size_t kUpdateNoteWrapWidth = 108;
+inline constexpr size_t kChangelogWrapWidth = 112;
+inline constexpr size_t kMaxChangelogLines = 2000;
+inline constexpr size_t kChangelogRowsPerPage = 14;
+inline constexpr size_t kMaxUpdateHighlightItems = 12;
+inline constexpr size_t kMaxUpdateChangelogItems = 32;
 
 struct UpdateStatusSnapshot {
     bool available = false;
     bool checked = false;
+    std::string update_kind;
     std::string version_key;
     std::string label;
     std::string size_label;
     std::string download_url;
     std::string summary;
+    std::vector<std::string> highlights;
+    std::vector<std::string> changelog;
 };
+
+// Normalize common UTF-8 punctuation to ASCII, strip inline Markdown (**bold**, `code`, [lbl](url)),
+// and remove unsafe CFG chars (quotes, semicolons, control chars) for safe in-game dvar display.
+inline std::string strip_markdown_inline(const std::string& raw) {
+    // 1. Replace common UTF-8 punctuation sequences with clean ASCII
+    std::string ascii;
+    ascii.reserve(raw.size());
+    for (size_t i = 0; i < raw.size();) {
+        const unsigned char c = static_cast<unsigned char>(raw[i]);
+        if (c == 0xE2 && i + 2 < raw.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+            const unsigned char c2 = static_cast<unsigned char>(raw[i + 2]);
+            if (c1 == 0x80 && (c2 == 0x93 || c2 == 0x94)) {  // en-dash / em-dash
+                ascii.push_back('-');
+                i += 3;
+                continue;
+            }
+            if (c1 == 0x80 && (c2 == 0x98 || c2 == 0x99)) {  // curly single quotes
+                ascii.push_back('\'');
+                i += 3;
+                continue;
+            }
+            if (c1 == 0x80 && (c2 == 0x9C || c2 == 0x9D)) {  // curly double quotes (stripped)
+                i += 3;
+                continue;
+            }
+            if (c1 == 0x86 && c2 == 0x92) {  // right arrow
+                ascii += "->";
+                i += 3;
+                continue;
+            }
+            if (c1 == 0x80 && c2 == 0xA6) {  // ellipsis
+                ascii += "...";
+                i += 3;
+                continue;
+            }
+        }
+        if (c == 0xC2 && i + 1 < raw.size()) {
+            const unsigned char c1 = static_cast<unsigned char>(raw[i + 1]);
+            if (c1 == 0xB1) {  // plus-minus
+                ascii += "+/-";
+                i += 2;
+                continue;
+            }
+            if (c1 == 0xA0) {  // NBSP
+                ascii.push_back(' ');
+                i += 2;
+                continue;
+            }
+        }
+        if (c >= 0x80) {
+            ++i;  // skip non-ASCII bytes so IW5 bitmap fonts never show garbled glyphs
+            continue;
+        }
+        ascii.push_back(static_cast<char>(c));
+        ++i;
+    }
+
+    // 2. Collapse Markdown links [label](url) -> label
+    std::string unlinked;
+    unlinked.reserve(ascii.size());
+    for (size_t i = 0; i < ascii.size();) {
+        if (ascii[i] == '[') {
+            const size_t close_b = ascii.find(']', i + 1);
+            if (close_b != std::string::npos && close_b + 1 < ascii.size() && ascii[close_b + 1] == '(') {
+                const size_t close_p = ascii.find(')', close_b + 2);
+                if (close_p != std::string::npos) {
+                    unlinked.append(ascii, i + 1, close_b - i - 1);
+                    i = close_p + 1;
+                    continue;
+                }
+            }
+        }
+        unlinked.push_back(ascii[i]);
+        ++i;
+    }
+
+    // 3. Strip **, __, `, ", ;, and control chars; collapse whitespace
+    std::string out;
+    out.reserve(unlinked.size());
+    bool last_space = false;
+    for (size_t i = 0; i < unlinked.size();) {
+        const char ch = unlinked[i];
+        if ((ch == '*' && i + 1 < unlinked.size() && unlinked[i + 1] == '*') ||
+            (ch == '_' && i + 1 < unlinked.size() && unlinked[i + 1] == '_')) {
+            i += 2;
+            continue;
+        }
+        if (ch == '`') {
+            ++i;
+            continue;
+        }
+        if (ch == '*' && (i == 0 || unlinked[i - 1] == ' ' || unlinked[i - 1] == '(' ||
+                          i + 1 == unlinked.size() || unlinked[i + 1] == ' ' ||
+                          unlinked[i + 1] == ',' || unlinked[i + 1] == '.' || unlinked[i + 1] == ')')) {
+            ++i;
+            continue;
+        }
+        const unsigned char u = static_cast<unsigned char>(ch);
+        if (ch == '\r' || ch == '\n' || ch == '\t' || ch == ' ') {
+            if (!out.empty() && !last_space) {
+                out.push_back(' ');
+                last_space = true;
+            }
+            ++i;
+            continue;
+        }
+        if (u < 0x20 || u == 0x7F || ch == '"' || ch == ';') {
+            ++i;
+            continue;
+        }
+        out.push_back(ch);
+        last_space = false;
+        ++i;
+    }
+    while (!out.empty() && out.back() == ' ') out.pop_back();
+    return out;
+}
+
+inline void append_wrapped_lines(const std::string& raw_text, size_t max_chars,
+                                 const std::string& first_prefix, const std::string& cont_prefix,
+                                 std::vector<std::string>* out, size_t max_total_lines) {
+    if (!out || out->size() >= max_total_lines) return;
+    const std::string text = strip_markdown_inline(raw_text);
+    if (text.empty()) return;
+
+    size_t pos = 0;
+    bool first = true;
+    while (pos < text.size() && out->size() < max_total_lines) {
+        while (pos < text.size() && text[pos] == ' ') ++pos;
+        if (pos >= text.size()) break;
+        const std::string& pfx = first ? first_prefix : cont_prefix;
+        // Visible width ignores 2-char CoD color codes like ^2 / ^3 in prefix
+        size_t pfx_vis = 0;
+        for (size_t k = 0; k < pfx.size(); ++k) {
+            if (pfx[k] == '^' && k + 1 < pfx.size() && std::isdigit(static_cast<unsigned char>(pfx[k + 1]))) {
+                ++k;
+                continue;
+            }
+            ++pfx_vis;
+        }
+        const size_t avail = (max_chars > pfx_vis + 8) ? (max_chars - pfx_vis) : 8;
+        const size_t rem = text.size() - pos;
+        size_t take = rem;
+        if (rem > avail) {
+            size_t br = text.rfind(' ', pos + avail);
+            if (br != std::string::npos && br > pos) {
+                take = br - pos;
+            } else {
+                take = avail;
+            }
+        }
+        std::string chunk = text.substr(pos, take);
+        while (!chunk.empty() && chunk.back() == ' ') chunk.pop_back();
+        if (!chunk.empty()) {
+            out->push_back(pfx + chunk);
+        }
+        pos += take;
+        first = false;
+    }
+}
 
 inline bool parse_update_status_json(const std::string& text, UpdateStatusSnapshot* out) {
     JsonVal j;
@@ -1416,6 +1594,7 @@ inline bool parse_update_status_json(const std::string& text, UpdateStatusSnapsh
         checked_utc = sanitize_cfg_value(j.str_or("checked_at", ""));
     }
     s.checked = s.available || !checked_utc.empty();
+    s.update_kind = trim_ascii_lower(sanitize_cfg_value(j.str_or("update_kind", "")));
     s.version_key = sanitize_cfg_value(j.str_or("version_key", ""));
     s.label = sanitize_cfg_value(j.str_or("label", ""));
     s.size_label = sanitize_cfg_value(j.str_or("size_label", ""));
@@ -1425,19 +1604,294 @@ inline bool parse_update_status_json(const std::string& text, UpdateStatusSnapsh
     }
     s.download_url = sanitize_cfg_value(j.str_or("download_url", ""));
     s.summary = sanitize_cfg_value(j.str_or("summary", ""));
+    if (auto hit = j.obj.find("highlights"); hit != j.obj.end() && hit->second.type == JsonVal::kArr) {
+        for (const auto& item : hit->second.arr) {
+            if (item.type != JsonVal::kStr) continue;
+            const std::string clean = strip_markdown_inline(item.s);
+            if (!clean.empty()) {
+                s.highlights.push_back(clean);
+                if (s.highlights.size() >= kMaxUpdateHighlightItems) break;
+            }
+        }
+    }
+    if (auto cit = j.obj.find("changelog"); cit != j.obj.end() && cit->second.type == JsonVal::kArr) {
+        for (const auto& item : cit->second.arr) {
+            if (item.type != JsonVal::kStr) continue;
+            const std::string clean = strip_markdown_inline(item.s);
+            if (!clean.empty()) {
+                s.changelog.push_back(clean);
+                if (s.changelog.size() >= kMaxUpdateChangelogItems) break;
+            }
+        }
+    }
     *out = std::move(s);
     return true;
 }
 
-inline std::string format_update_status_dvar_cmds(const UpdateStatusSnapshot& s) {
+inline std::string ensure_color_prefixed(const std::string& line) {
+    if (line.empty()) return "^7";
+    if (line.size() >= 2 && line[0] == '^' && std::isdigit(static_cast<unsigned char>(line[1]))) {
+        return line;
+    }
+    return "^7" + line;
+}
+
+inline std::string extract_core_ver_tag_for_changelog(const UpdateStatusSnapshot& s) {
+    if (!s.version_key.empty()) {
+        const size_t colon = s.version_key.find(':');
+        std::string core = (colon == std::string::npos) ? s.version_key : s.version_key.substr(0, colon);
+        if (!core.empty() && core != "0.0.0") {
+            if (core[0] != 'v' && core[0] != 'V') core = "v" + core;
+            return core;
+        }
+    }
+    if (!s.label.empty()) {
+        const size_t sp = s.label.find(' ');
+        std::string tok = (sp == std::string::npos) ? s.label : s.label.substr(0, sp);
+        if (tok.size() >= 2 && (tok[0] == 'v' || tok[0] == 'V') && std::isdigit(static_cast<unsigned char>(tok[1]))) {
+            return tok;
+        }
+    }
+    return {};
+}
+
+inline std::string format_update_lobby_btn(const UpdateStatusSnapshot& s) {
+    if (!s.available) return "";
+    const bool is_map_only = (s.update_kind == "map_data") ||
+                             (trim_ascii_lower(s.label).rfind("map data ", 0) == 0);
+    if (is_map_only) return "^3MAP DATA UPDATE";
+    const std::string tag = extract_core_ver_tag_for_changelog(s);
+    if (!tag.empty()) {
+        const std::string cand = "^3UPDATE AVAILABLE (" + tag + ")";
+        if (cand.size() <= 29) return cand;
+        const std::string compact = "^3UPDATE: " + tag;
+        if (compact.size() <= 29) return compact;
+    }
+    return "^3UPDATE AVAILABLE";
+}
+
+inline std::vector<std::string> build_update_note_lines(const UpdateStatusSnapshot& s,
+                                                        size_t max_lines = kMaxUpdateNoteLines,
+                                                        size_t wrap_width = kUpdateNoteWrapWidth) {
+    std::vector<std::string> lines;
+    const std::vector<std::string>& src = !s.highlights.empty() ? s.highlights : s.changelog;
+    if (!src.empty()) {
+        for (const auto& item : src) {
+            append_wrapped_lines(item, wrap_width, "- ", "  ", &lines, max_lines);
+            if (lines.size() >= max_lines) break;
+        }
+    } else if (!s.summary.empty()) {
+        append_wrapped_lines(s.summary, wrap_width, "- ", "  ", &lines, max_lines);
+    }
+    for (auto& l : lines) {
+        l = ensure_color_prefixed(l);
+    }
+    return lines;
+}
+
+inline std::string format_update_status_dvar_cmds(const UpdateStatusSnapshot& s,
+                                                  size_t prev_note_count = kMaxUpdateNoteLines) {
     std::ostringstream ss;
     ss << "set bw_update_available \"" << (s.available ? "1" : "0") << "\"\n";
     ss << "set bw_update_checked \"" << (s.checked ? "1" : "0") << "\"\n";
     ss << "set bw_update_key \"" << sanitize_cfg_value(s.version_key) << "\"\n";
     ss << "set bw_update_label \"" << sanitize_cfg_value(s.label) << "\"\n";
+    ss << "set bw_update_lobby_btn \"" << sanitize_cfg_value(format_update_lobby_btn(s)) << "\"\n";
     ss << "set bw_update_size \"" << sanitize_cfg_value(s.size_label) << "\"\n";
     ss << "set bw_update_url \"" << sanitize_cfg_value(s.download_url) << "\"\n";
     ss << "set bw_update_summary \"" << sanitize_cfg_value(s.summary) << "\"\n";
+
+    const std::vector<std::string> notes = build_update_note_lines(s, kMaxUpdateNoteLines, kUpdateNoteWrapWidth);
+    ss << "set bw_update_note_count \"" << notes.size() << "\"\n";
+    // Always write at least one trailing "" sentinel slot (up to kMaxUpdateNoteLines) so pure
+    // Lua loops can terminate on "" without tonumber().
+    const size_t min_with_sentinel = std::min(notes.size() + 1, kMaxUpdateNoteLines);
+    const size_t total_slots = std::max(min_with_sentinel, std::min(prev_note_count, kMaxUpdateNoteLines));
+    for (size_t i = 0; i < total_slots; ++i) {
+        const std::string val = (i < notes.size()) ? sanitize_cfg_value(notes[i]) : "";
+        ss << "set bw_update_note_" << (i + 1) << " \"" << val << "\"\n";
+    }
+    return ss.str();
+}
+
+inline std::vector<std::string> parse_changelog_markdown(const std::string& md_text,
+                                                         size_t max_lines = kMaxChangelogLines,
+                                                         size_t wrap_width = kChangelogWrapWidth,
+                                                         bool* truncated_out = nullptr) {
+    if (truncated_out) *truncated_out = false;
+    std::vector<std::string> out;
+    if (md_text.empty() || max_lines == 0) return out;
+
+    const size_t probe_limit = max_lines + 1;
+    size_t pos = 0;
+    bool seen_section = false;
+    while (pos < md_text.size() && out.size() < probe_limit) {
+        size_t nl = md_text.find('\n', pos);
+        if (nl == std::string::npos) nl = md_text.size();
+        std::string line = md_text.substr(pos, nl - pos);
+        pos = (nl < md_text.size()) ? (nl + 1) : md_text.size();
+        while (!line.empty() && (line.back() == '\r' || line.back() == ' ' || line.back() == '\t')) {
+            line.pop_back();
+        }
+        size_t indent = 0;
+        while (indent < line.size() && (line[indent] == ' ' || line[indent] == '\t')) ++indent;
+        const std::string trimmed = line.substr(indent);
+        if (trimmed.empty() || trimmed == "---" || trimmed == "***") continue;
+
+        if (trimmed.rfind("# ", 0) == 0) {
+            // Skip top-level document title ("# Changelog: ...")
+            continue;
+        }
+        if (trimmed.rfind("## ", 0) == 0) {
+            seen_section = true;
+            if (!out.empty() && out.size() + 1 < probe_limit) {
+                out.push_back("^7");
+            }
+            append_wrapped_lines(trimmed.substr(3), wrap_width, "^3", "^3", &out, probe_limit);
+            continue;
+        }
+        if (trimmed.rfind("### ", 0) == 0) {
+            seen_section = true;
+            append_wrapped_lines(trimmed.substr(4), wrap_width, "^3", "^3", &out, probe_limit);
+            continue;
+        }
+        if (!seen_section) {
+            // Skip preamble text above the first ## version heading
+            continue;
+        }
+        if (trimmed.rfind("- ", 0) == 0 || trimmed.rfind("* ", 0) == 0) {
+            const std::string body = trimmed.substr(2);
+            if (indent >= 2) {
+                append_wrapped_lines(body, wrap_width, "^7  - ", "^7    ", &out, probe_limit);
+            } else {
+                append_wrapped_lines(body, wrap_width, "^7- ", "^7  ", &out, probe_limit);
+            }
+        } else {
+            append_wrapped_lines(trimmed, wrap_width, "^7  ", "^7  ", &out, probe_limit);
+        }
+    }
+    if (out.size() > max_lines) {
+        if (truncated_out) *truncated_out = true;
+        out.resize(max_lines);
+    }
+    return out;
+}
+
+// Build full in-game changelog lines for the paged changelog viewer:
+// If update_status.json has an available incoming update with notes whose version tag is NOT
+// already the top heading of installed CHANGELOG.md, prepend "^2NEW UPDATE: <label>" + all
+// incoming wrapped bullets right on Page 1 ahead of the installed CHANGELOG.md history.
+// If the combined changelog ever exceeds max_lines, the final row explicitly notes that
+// older versions are available on GitHub Releases (never silent truncation).
+inline std::vector<std::string> build_full_changelog_lines(const std::string& md_text,
+                                                           const UpdateStatusSnapshot* incoming,
+                                                           size_t max_lines = kMaxChangelogLines,
+                                                           size_t wrap_width = kChangelogWrapWidth) {
+    if (max_lines == 0) return {};
+    bool md_truncated = false;
+    const std::vector<std::string> md_lines =
+        parse_changelog_markdown(md_text, max_lines, wrap_width, &md_truncated);
+    std::vector<std::string> out;
+    const size_t probe_limit = max_lines + 1;
+
+    if (incoming && incoming->available &&
+        (!incoming->changelog.empty() || !incoming->highlights.empty() || !incoming->summary.empty())) {
+        const bool is_map_only = (incoming->update_kind == "map_data") ||
+                                 (trim_ascii_lower(incoming->label).rfind("map data ", 0) == 0);
+        const std::string tag = is_map_only ? incoming->label : extract_core_ver_tag_for_changelog(*incoming);
+        bool already_at_top = false;
+        if (!tag.empty() && !md_lines.empty()) {
+            const std::string top_l = trim_ascii_lower(md_lines[0]);
+            const std::string tag_l = trim_ascii_lower(tag);
+            const size_t pos = top_l.find(tag_l);
+            if (pos != std::string::npos) {
+                const size_t after = pos + tag_l.size();
+                if (after >= top_l.size() || !std::isdigit(static_cast<unsigned char>(top_l[after]))) {
+                    already_at_top = true;
+                }
+            }
+        }
+
+        if (!already_at_top) {
+            const std::string hdr_lbl = !incoming->label.empty() ? incoming->label : tag;
+            append_wrapped_lines(
+                hdr_lbl.empty() ? "NEW UPDATE" : ("NEW UPDATE: " + hdr_lbl),
+                wrap_width, "^2", "^2", &out, probe_limit);
+            const std::vector<std::string>& cl_src =
+                !incoming->changelog.empty() ? incoming->changelog : incoming->highlights;
+            if (!cl_src.empty()) {
+                for (const auto& item : cl_src) {
+                    append_wrapped_lines(item, wrap_width, "^7- ", "^7  ", &out, probe_limit);
+                    if (out.size() >= probe_limit) break;
+                }
+            } else if (!incoming->summary.empty()) {
+                append_wrapped_lines(incoming->summary, wrap_width, "^7- ", "^7  ", &out, probe_limit);
+            }
+            if (!md_lines.empty() && out.size() + 1 < probe_limit) {
+                out.push_back("^7");
+            }
+        }
+    }
+
+    for (const auto& l : md_lines) {
+        if (out.size() >= probe_limit) break;
+        out.push_back(ensure_color_prefixed(l));
+    }
+    const bool truncated = md_truncated || (out.size() > max_lines);
+    if (truncated) {
+        if (out.size() > max_lines) out.resize(max_lines);
+        const std::string footer = "^3... older versions available on GitHub Releases";
+        if (out.size() < max_lines) {
+            out.push_back(footer);
+        } else {
+            out.back() = footer;
+        }
+    }
+    return out;
+}
+
+inline size_t changelog_total_pages(size_t line_count,
+                                    size_t rows_per_page = kChangelogRowsPerPage) {
+    if (rows_per_page == 0 || line_count == 0) return 1;
+    return (line_count + rows_per_page - 1) / rows_per_page;
+}
+
+inline size_t apply_changelog_page_req(size_t cur_page, size_t total_pages,
+                                       const std::string& raw_req) {
+    const size_t tp = (total_pages == 0) ? 1 : total_pages;
+    const size_t cp = std::clamp<size_t>(cur_page, 1, tp);
+    std::string action = trim_ascii_lower(raw_req);
+    const size_t colon = action.find(':');
+    if (colon != std::string::npos) action = action.substr(0, colon);
+    if (action == "first") return 1;
+    if (action == "prev") return (cp > 1) ? (cp - 1) : 1;
+    if (action == "next") return (cp < tp) ? (cp + 1) : tp;
+    if (action == "last") return tp;
+    return cp;
+}
+
+// Emit a single atomic Cbuf command (~1.2 KB) carrying ONLY the active 14-row changelog page
+// (bw_cl_count, bw_cl_page, bw_cl_pages, bw_cl_1..14) so the engine never burns hundreds of
+// dvar slots and the viewer supports unlimited changelog history cleanly.
+inline std::string format_changelog_page_dvar_cmds(const std::vector<std::string>& lines,
+                                                   size_t page_1based,
+                                                   size_t rows_per_page = kChangelogRowsPerPage) {
+    const size_t rpp = (rows_per_page == 0) ? kChangelogRowsPerPage : rows_per_page;
+    const size_t total_pages = changelog_total_pages(lines.size(), rpp);
+    const size_t page = std::clamp<size_t>(page_1based, 1, total_pages);
+    const size_t start = (page - 1) * rpp;
+
+    std::ostringstream ss;
+    ss << "set bw_cl_count \"" << lines.size() << "\"\n";
+    ss << "set bw_cl_page \"" << page << "\"\n";
+    ss << "set bw_cl_pages \"" << total_pages << "\"\n";
+    for (size_t i = 0; i < rpp; ++i) {
+        const size_t idx = start + i;
+        const std::string val = (idx < lines.size())
+            ? sanitize_cfg_value(ensure_color_prefixed(lines[idx]))
+            : "";
+        ss << "set bw_cl_" << (i + 1) << " \"" << val << "\"\n";
+    }
     return ss.str();
 }
 
@@ -1741,6 +2195,193 @@ inline std::vector<std::string> build_updater_apply_argv(const fs::path& updater
         argv.push_back(clean_name);
     }
     return argv;
+}
+
+// ------------------------------------------------------------------ Weapon Lab plutonium_common_mp.ff pre-Com_Init re-apply
+
+enum class WeaponLabPatchState {
+    kNoMarker,
+    kNotApplicable,
+    kAlreadyApplied,
+    kReapplied,
+    kUpstreamChanged,
+    kSourceMismatch,
+    kMissingTarget,
+    kCopyFailed,
+};
+
+struct WeaponLabPatchResult {
+    WeaponLabPatchState state = WeaponLabPatchState::kNoMarker;
+    std::string detail;
+};
+
+inline bool is_sha256_hex_64(const std::string& s) {
+    if (s.size() != 64) return false;
+    for (unsigned char c : s) {
+        const bool is_digit = (c >= '0' && c <= '9');
+        const bool is_lower = (c >= 'a' && c <= 'f');
+        const bool is_upper = (c >= 'A' && c <= 'F');
+        if (!is_digit && !is_lower && !is_upper) return false;
+    }
+    return true;
+}
+
+inline std::string ascii_lower_copy(const std::string& s) {
+    std::string out;
+    out.reserve(s.size());
+    for (unsigned char c : s) {
+        out.push_back((c >= 'A' && c <= 'Z') ? static_cast<char>(c - 'A' + 'a') : static_cast<char>(c));
+    }
+    return out;
+}
+
+inline fs::path utf8_str_to_path(const std::string& s) {
+    if (s.empty()) return {};
+    const int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), nullptr, 0);
+    if (n <= 0) return fs::path(s);
+    std::wstring w(static_cast<size_t>(n), L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), static_cast<int>(s.size()), w.data(), n);
+    return fs::path(w);
+}
+
+inline std::string path_leaf_lower(const std::string& p) {
+    const size_t sep = p.find_last_of("/\\");
+    return ascii_lower_copy(sep == std::string::npos ? p : p.substr(sep + 1));
+}
+
+// Re-apply Weapon Lab's saved patched plutonium_common_mp.ff when Plutonium's launcher reverted
+// it back to stock. Runs ONLY in LAN client mode inside on_startup() BEFORE Com_Init loads
+// fastfiles (FUN_0048ef80), so both the client and bwded-host.exe load the patched AK-74u /
+// Intervention stats even when started through the Plutonium Launcher.
+//
+// Fail-closed safety invariants:
+// - Never writes outside <plutonium_root>/storage/iw5/zone/plutonium_common_mp.ff.
+// - Never overwrites when live sha256 != backupSha256 (protects upstream Plutonium updates).
+// - Verifies saved source sha256 AND staged temp-file sha256 before atomic MoveFileExW swap.
+inline WeaponLabPatchResult reapply_weaponlab_plutonium_patch(const fs::path& plutonium_root) {
+    WeaponLabPatchResult res;
+    if (plutonium_root.empty()) return res;
+
+    const fs::path storage = plutonium_root / "storage" / "iw5";
+    const fs::path marker = storage / ".weaponlab-installed.json";
+    std::string raw;
+    if (!read_file_text(marker, &raw)) {
+        res.state = WeaponLabPatchState::kNoMarker;
+        return res;
+    }
+
+    JsonVal root;
+    if (!json_parse(raw, &root) || root.type != JsonVal::kObj) {
+        res.state = WeaponLabPatchState::kNotApplicable;
+        res.detail = "marker unreadable";
+        return res;
+    }
+    if (ascii_lower_copy(root.str_or("method", "")) != "core_patch") {
+        res.state = WeaponLabPatchState::kNotApplicable;
+        res.detail = "method is not core_patch";
+        return res;
+    }
+
+    auto pf_it = root.obj.find("patchedFiles");
+    if (pf_it == root.obj.end() || pf_it->second.type != JsonVal::kObj) {
+        res.state = WeaponLabPatchState::kNotApplicable;
+        res.detail = "no patchedFiles entry";
+        return res;
+    }
+
+    const JsonVal* entry = nullptr;
+    for (const auto& kv : pf_it->second.obj) {
+        if (kv.second.type == JsonVal::kObj && path_leaf_lower(kv.first) == "plutonium_common_mp.ff") {
+            entry = &kv.second;
+            break;
+        }
+    }
+    if (!entry) {
+        res.state = WeaponLabPatchState::kNotApplicable;
+        res.detail = "no plutonium_common_mp.ff entry";
+        return res;
+    }
+
+    const std::string source_str = entry->str_or("source", "");
+    const std::string patched_sha = ascii_lower_copy(entry->str_or("sha256", ""));
+    const std::string backup_sha = ascii_lower_copy(entry->str_or("backupSha256", ""));
+    if (source_str.empty() || !is_sha256_hex_64(patched_sha) || !is_sha256_hex_64(backup_sha) ||
+        patched_sha == backup_sha) {
+        res.state = WeaponLabPatchState::kSourceMismatch;
+        res.detail = "invalid patchedFiles metadata";
+        return res;
+    }
+
+    const fs::path source_path = utf8_str_to_path(source_str);
+    const std::string src_ext = ascii_lower_copy(source_path.extension().string());
+    std::error_code ec;
+    if (src_ext != ".ff" || !fs::is_regular_file(source_path, ec)) {
+        res.state = WeaponLabPatchState::kSourceMismatch;
+        res.detail = "saved patched plutonium_common_mp.ff is missing";
+        return res;
+    }
+
+    const fs::path live_ff = storage / "zone" / "plutonium_common_mp.ff";
+    if (!fs::is_regular_file(live_ff, ec)) {
+        res.state = WeaponLabPatchState::kMissingTarget;
+        res.detail = "live storage/iw5/zone/plutonium_common_mp.ff is missing";
+        return res;
+    }
+
+    const std::string live_sha = ascii_lower_copy(sha256_file(live_ff));
+    if (live_sha.empty()) {
+        res.state = WeaponLabPatchState::kMissingTarget;
+        res.detail = "could not hash live plutonium_common_mp.ff";
+        return res;
+    }
+    if (live_sha == patched_sha) {
+        res.state = WeaponLabPatchState::kAlreadyApplied;
+        res.detail = "already patched (" + patched_sha.substr(0, 12) + ")";
+        return res;
+    }
+    if (live_sha != backup_sha) {
+        res.state = WeaponLabPatchState::kUpstreamChanged;
+        res.detail = "live hash " + live_sha.substr(0, 12) + " != backup " + backup_sha.substr(0, 12) +
+                     " (upstream Plutonium update; refusing to overwrite)";
+        return res;
+    }
+
+    const std::string src_sha = ascii_lower_copy(sha256_file(source_path));
+    if (src_sha != patched_sha) {
+        res.state = WeaponLabPatchState::kSourceMismatch;
+        res.detail = "saved patched copy hash mismatch";
+        return res;
+    }
+
+    const fs::path tmp_ff = live_ff.parent_path() /
+        ("plutonium_common_mp.ff.bwded-reapply-" + std::to_string(GetCurrentProcessId()) + ".tmp");
+    fs::remove(tmp_ff, ec);
+    if (!CopyFileW(source_path.c_str(), tmp_ff.c_str(), FALSE)) {
+        const DWORD err = GetLastError();
+        fs::remove(tmp_ff, ec);
+        res.state = WeaponLabPatchState::kCopyFailed;
+        res.detail = "CopyFileW failed (err=" + std::to_string(err) + ")";
+        return res;
+    }
+    const std::string tmp_sha = ascii_lower_copy(sha256_file(tmp_ff));
+    if (tmp_sha != patched_sha) {
+        fs::remove(tmp_ff, ec);
+        res.state = WeaponLabPatchState::kCopyFailed;
+        res.detail = "staged copy sha256 verification failed";
+        return res;
+    }
+    if (!MoveFileExW(tmp_ff.c_str(), live_ff.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+        const DWORD err = GetLastError();
+        fs::remove(tmp_ff, ec);
+        res.state = WeaponLabPatchState::kCopyFailed;
+        res.detail = "MoveFileExW failed (err=" + std::to_string(err) + ")";
+        return res;
+    }
+
+    res.state = WeaponLabPatchState::kReapplied;
+    res.detail = "re-applied Weapon Lab plutonium_common_mp.ff (" + patched_sha.substr(0, 12) +
+                 ") after Plutonium launcher revert";
+    return res;
 }
 
 }  // namespace bwded

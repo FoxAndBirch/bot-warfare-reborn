@@ -370,10 +370,15 @@ struct MapDataDelta {
 struct MapDataRelease {
     int version = 0;
     std::string summary;
+    std::vector<std::string> highlights;
+    std::vector<std::string> changelog;
     DownloadAsset full;
     bool has_delta = false;
     MapDataDelta delta;
 };
+
+inline constexpr size_t kMaxHighlightItems = 12;
+inline constexpr size_t kMaxChangelogItems = 32;
 
 struct LatestManifest {
     int schema_version = 0;
@@ -384,6 +389,8 @@ struct LatestManifest {
     std::string published_at;
     std::string release_url;
     std::string summary;
+    std::vector<std::string> highlights;
+    std::vector<std::string> changelog;
     bool has_installer = false;
     DownloadAsset installer;
     bool has_portable = false;
@@ -496,6 +503,26 @@ inline bool verify_and_parse_latest_manifest(const std::string& raw_latest_bytes
         return false;
     }
     m.summary = sanitize_single_line(j.str_or("summary", ""));
+    if (auto hit = j.obj.find("highlights"); hit != j.obj.end() && hit->second.type == bwded::JsonVal::kArr) {
+        for (const auto& item : hit->second.arr) {
+            if (item.type != bwded::JsonVal::kStr) continue;
+            const std::string clean = sanitize_single_line(item.s, 220);
+            if (!clean.empty()) {
+                m.highlights.push_back(clean);
+                if (m.highlights.size() >= kMaxHighlightItems) break;
+            }
+        }
+    }
+    if (auto cit = j.obj.find("changelog"); cit != j.obj.end() && cit->second.type == bwded::JsonVal::kArr) {
+        for (const auto& item : cit->second.arr) {
+            if (item.type != bwded::JsonVal::kStr) continue;
+            const std::string clean = sanitize_single_line(item.s, 220);
+            if (!clean.empty()) {
+                m.changelog.push_back(clean);
+                if (m.changelog.size() >= kMaxChangelogItems) break;
+            }
+        }
+    }
     m.min_map_data_version = static_cast<int>(j.int_or("min_map_data_version", 0));
 
     if (auto it = j.obj.find("installer"); it != j.obj.end() && it->second.type == bwded::JsonVal::kObj) {
@@ -520,6 +547,26 @@ inline bool verify_and_parse_latest_manifest(const std::string& raw_latest_bytes
             return false;
         }
         m.map_data.summary = sanitize_single_line(md.str_or("summary", ""));
+        if (auto mhit = md.obj.find("highlights"); mhit != md.obj.end() && mhit->second.type == bwded::JsonVal::kArr) {
+            for (const auto& item : mhit->second.arr) {
+                if (item.type != bwded::JsonVal::kStr) continue;
+                const std::string clean = sanitize_single_line(item.s, 220);
+                if (!clean.empty()) {
+                    m.map_data.highlights.push_back(clean);
+                    if (m.map_data.highlights.size() >= kMaxHighlightItems) break;
+                }
+            }
+        }
+        if (auto mcit = md.obj.find("changelog"); mcit != md.obj.end() && mcit->second.type == bwded::JsonVal::kArr) {
+            for (const auto& item : mcit->second.arr) {
+                if (item.type != bwded::JsonVal::kStr) continue;
+                const std::string clean = sanitize_single_line(item.s, 220);
+                if (!clean.empty()) {
+                    m.map_data.changelog.push_back(clean);
+                    if (m.map_data.changelog.size() >= kMaxChangelogItems) break;
+                }
+            }
+        }
         if (!parse_download_asset(md, &m.map_data.full, err)) return false;
         if (auto dit = md.obj.find("delta"); dit != md.obj.end() && dit->second.type == bwded::JsonVal::kObj) {
             const auto& dj = dit->second;
@@ -760,6 +807,8 @@ struct UpdatePlan {
     uint64_t download_bytes = 0;
     std::string primary_url;
     std::string summary;
+    std::vector<std::string> highlights;
+    std::vector<std::string> changelog;
     DownloadAsset core_asset;
     DownloadAsset map_asset;
     DownloadAsset map_full_fallback;
@@ -843,18 +892,33 @@ inline UpdatePlan plan_update(const InstalledState& inst, const LatestManifest& 
         p.size_label = p.download_mb_str + " MB (Core + Map Data)";
         p.primary_url = p.core_asset.url;
         p.summary = !latest.summary.empty() ? latest.summary : latest.map_data.summary;
+        p.highlights = latest.highlights;
+        p.changelog = latest.changelog;
     } else if (p.need_core) {
         p.kind = UpdateKind::kCoreOnly;
         p.label = "v" + latest.version;
         p.size_label = p.download_mb_str + " MB (Mod Core)";
         p.primary_url = p.core_asset.url;
         p.summary = latest.summary;
+        p.highlights = latest.highlights;
+        p.changelog = latest.changelog;
     } else {
         p.kind = UpdateKind::kMapDataOnly;
         p.label = "Map Data v" + std::to_string(latest.map_data.version);
         p.size_label = p.download_mb_str + (p.use_map_delta ? " MB (Map Data Patch)" : " MB (Map Data Pack)");
         p.primary_url = p.map_asset.url;
         p.summary = !latest.map_data.summary.empty() ? latest.map_data.summary : latest.summary;
+        p.highlights = latest.map_data.highlights;
+        const std::string generic_md = "Map Data Pack v" + std::to_string(latest.map_data.version);
+        if (!latest.map_data.changelog.empty()) {
+            p.changelog = latest.map_data.changelog;
+        } else if (!latest.map_data.summary.empty() && latest.map_data.summary != generic_md) {
+            p.changelog.push_back(latest.map_data.summary);
+        } else if (!latest.changelog.empty()) {
+            p.changelog = latest.changelog;
+        } else if (!latest.map_data.summary.empty()) {
+            p.changelog.push_back(latest.map_data.summary);
+        }
     }
     return p;
 }
@@ -889,7 +953,17 @@ inline std::string format_updater_details(const InstalledState& inst, const Late
             details = "Do you want to download and install this update from GitHub?\r\n\r\n"
                       "Update: " + plan.label + " (" + plan.size_label + ")\r\n";
         }
-        if (!plan.summary.empty()) {
+        if (!plan.changelog.empty()) {
+            details += "What's New:\r\n";
+            for (const auto& item : plan.changelog) {
+                details += "  - " + item + "\r\n";
+            }
+        } else if (!plan.highlights.empty()) {
+            details += "What's New:\r\n";
+            for (const auto& item : plan.highlights) {
+                details += "  - " + item + "\r\n";
+            }
+        } else if (!plan.summary.empty()) {
             details += "Changes: " + plan.summary + "\r\n";
         }
         details += "\r\nDownload URL(s):\r\n";
@@ -961,6 +1035,24 @@ inline bool write_update_status(const fs::path& state_dir, const InstalledState&
     j.obj["size_label"] = bwded::JsonVal::make_str(plan.size_label);
     j.obj["download_url"] = bwded::JsonVal::make_str(plan.primary_url);
     j.obj["summary"] = bwded::JsonVal::make_str(plan.summary);
+    bwded::JsonVal hl_arr = bwded::JsonVal::make_arr();
+    for (const auto& item : plan.highlights) {
+        const std::string clean = sanitize_single_line(item, 220);
+        if (!clean.empty()) {
+            hl_arr.arr.push_back(bwded::JsonVal::make_str(clean));
+            if (hl_arr.arr.size() >= kMaxHighlightItems) break;
+        }
+    }
+    j.obj["highlights"] = std::move(hl_arr);
+    bwded::JsonVal cl_arr = bwded::JsonVal::make_arr();
+    for (const auto& item : plan.changelog) {
+        const std::string clean = sanitize_single_line(item, 220);
+        if (!clean.empty()) {
+            cl_arr.arr.push_back(bwded::JsonVal::make_str(clean));
+            if (cl_arr.arr.size() >= kMaxChangelogItems) break;
+        }
+    }
+    j.obj["changelog"] = std::move(cl_arr);
     j.obj["checked_utc"] = bwded::JsonVal::make_str(checked_utc);
     return bwded::write_file_atomic(state_dir / "update_status.json", bwded::json_dump(j) + "\n");
 }

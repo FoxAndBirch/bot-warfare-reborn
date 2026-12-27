@@ -168,6 +168,8 @@ struct CombatPeekIn {
     bool                          style_enabled = false;
     botstyle::FightLegsStyleSlice style{};
     float                         habits_0_100 = 50.0f;
+    // Combat Movement Tuning Rev 4 Section 3.3B (default 2 = normal).
+    uint8_t                       jumpshot_use_level = 2u;
 };
 
 struct TraversalJumpIn {
@@ -252,6 +254,17 @@ inline float rand01(uint32_t& s) noexcept {
 }
 
 }  // namespace detail
+
+// 6 jumpshot-hungry archetypes (Sweat, Femboy, Rusher, Streamer, Quickscoper, Gremlin):
+// receive 0.80x corner jump-peek cooldown tempo boost (Section 3.3B).
+inline bool is_jumpshot_hungry_archetype(uint8_t archetype_id) noexcept {
+    return archetype_id == kArchSweat ||
+           archetype_id == kArchFemboy ||
+           archetype_id == kArchRusher ||
+           archetype_id == kArchStreamer ||
+           archetype_id == kArchQuickscoper ||
+           archetype_id == kArchGremlin;
+}
 
 // Strict archetype whitelist for 0-trace combat sprint-jump -> mid-air ADS corner peeks:
 // aggressive roles only (sweat, rusher, quickscoper, streamer, pointman, femboy); 0% camper/sniper/bot!
@@ -408,6 +421,11 @@ public:
             }
 #endif
         }
+        if (in.jumpshot_use_level == 0u) {
+            ++stats_.rej_peek_ctx;
+            out.reject = REJ_PEEK_CONTEXT;
+            return out;
+        }
         if (in.is_scoped_sniper || in.is_launcher) {
             ++stats_.rej_peek_ctx;
             out.reject = REJ_PEEK_CONTEXT;
@@ -425,7 +443,13 @@ public:
             return out;
         }
         // Require real hot-corner context (NEVER open-courtyard RNG hop!)
-        const bool hot_corner = (in.threat_prob >= 0.20f) || in.enemy_recently_seen;
+        // Rev 4 Section 3.3B: sync threat gate with botnav_body_step.inl (0.14 at high, 0.20 at normal/low).
+#ifdef IMPROMPTU_MUTANT_HIGH_THREAT_GATE_STAYS_020
+        const float min_threat_prob = 0.20f;
+#else
+        const float min_threat_prob = (in.jumpshot_use_level >= 3u) ? 0.14f : 0.20f;
+#endif
+        const bool hot_corner = (in.threat_prob >= min_threat_prob) || in.enemy_recently_seen;
         if (!hot_corner || in.corner_dist_u < 24.0f || in.corner_dist_u > 96.0f ||
             in.horiz_speed_ups < in.min_horiz_speed_ups) {
             ++stats_.rej_peek_ctx;
@@ -486,17 +510,28 @@ public:
         (void)btz;
 #endif
 
-        // Stamp 8-15 s cooldown (shortened ~30% during post-kill bloodlust momentum surge,
-        // and scaled by Difficulty v3.2 habits curve3 when style_enabled!)
+        // Stamp 4-8 s cooldown: hungry 6 get 0.80x base cd, menu level scales (1.45x / 1.00x / 0.65x),
+        // Difficulty v3.2 habits curve3, bloodlust 0.70x, clamped >= 2000 ms (Section 3.3B).
         const float r = detail::rand01(s.rng);
         float cd_ms = static_cast<float>(kCombatPeekCdMinMs) +
                       r * static_cast<float>(kCombatPeekCdMaxMs - kCombatPeekCdMinMs);
+#ifndef IMPROMPTU_MUTANT_HUNGRY_NO_080_CD
+        if (is_jumpshot_hungry_archetype(in.archetype_id)) {
+            cd_ms *= 0.80f;
+        }
+#endif
+        if (in.jumpshot_use_level == 1u) {
+            cd_ms *= 1.45f;
+        } else if (in.jumpshot_use_level >= 3u) {
+            cd_ms *= 0.65f;
+        }
         if (in.style_enabled) {
             cd_ms *= botskill::curve3(in.habits_0_100, 1.45f, 1.00f, 0.78f);
         }
         if (in.bloodlust_01 >= 0.35f) {
             cd_ms *= 0.70f;
         }
+        if (cd_ms < 2000.0f) cd_ms = 2000.0f;
         s.next_combat_peek_ms = in.pre.now_ms + static_cast<int32_t>(cd_ms + 0.5f);
 
         out.accepted = true;

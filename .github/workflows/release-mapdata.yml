@@ -219,10 +219,16 @@ jobs:
           repo = "FoxAndBirch/bot-warfare-reborn"
           mdv = int(os.environ["MD_VERSION"])
           tag = os.environ["MD_TAG"]
-          summary = os.environ.get("MD_SUMMARY", "").strip() or f"Map Data Pack v{mdv}"
+          md_summary_in = os.environ.get("MD_SUMMARY", "").strip()
           out_dir = Path("release-out")
           latest_path = Path("build/latest-update/latest.json")
           latest = json.loads(latest_path.read_text(encoding="utf-8"))
+          existing_md = latest.get("map_data") if isinstance(latest.get("map_data"), dict) else {}
+          same_mdv = existing_md.get("version") == mdv
+
+          summary = md_summary_in or (
+              str(existing_md.get("summary", "")).strip() if same_mdv else ""
+          ) or f"Map Data Pack v{mdv}"
 
           full_name = f"BotWarfareReborn-MapData-v{mdv}.zip"
           full_raw = (out_dir / full_name).read_bytes()
@@ -234,6 +240,11 @@ jobs:
               "sha256": hashlib.sha256(full_raw).hexdigest(),
               "size_bytes": len(full_raw),
           }
+          if same_mdv:
+              if isinstance(existing_md.get("changelog"), list) and existing_md["changelog"]:
+                  md_block["changelog"] = existing_md["changelog"]
+              if isinstance(existing_md.get("highlights"), list) and existing_md["highlights"]:
+                  md_block["highlights"] = existing_md["highlights"]
 
           prev_str = os.environ.get("PREV_MD_VERSION", "").strip()
           if prev_str:

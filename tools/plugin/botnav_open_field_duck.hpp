@@ -107,6 +107,9 @@ struct OpenFieldIn {
     float             route_x = 0.0f;
     float             route_y = 0.0f;
     float             route_z = 0.0f;
+    // Lobby Chemistry v2 under-fire lean (0=balanced default, +1=prefer Lateral Crouch-Weave [Blitz],
+    // -1=prefer Cover Tuck & Open Prone [Tactical/Siege Fortress]). Strictly ignored when !enabled!
+    std::int8_t       lobby_open_field_lean = 0;
 };
 
 struct OpenFieldOut {
@@ -168,13 +171,17 @@ inline OpenFieldOut step_open_field_reaction(OpenFieldState& st,
     const float sy = in.stamp.to_shooter_y;
     if (!(sx * sx + sy * sy > 0.25f)) return out;
 
-    // Branch A: Safe nearby cover/corner crouch-tuck (<= 240 u, dot(step_dir, to_shooter) <= 0.20, walkable)
+    // Branch A: Safe nearby cover/corner crouch-tuck (<= 240 u base; tightened to 140 u for Blitz weave lean,
+    // widened to 280 u for Tactical/Fortress cover-tuck lean; dot(step_dir, to_shooter) <= 0.20, walkable)
+    const float eff_tuck_max_u = (in.lobby_open_field_lean > 0)
+        ? 140.0f
+        : ((in.lobby_open_field_lean < 0) ? (kCoverTuckMaxDistU + 40.0f) : kCoverTuckMaxDistU);
     auto try_tuck = [&](bool has_c, float cx, float cy, float cz) noexcept -> bool {
         if (!has_c) return false;
         const float dx = cx - in.origin_x;
         const float dy = cy - in.origin_y;
         const float d = std::hypot(dx, dy);
-        if (d < kCoverTuckMinDistU || d > kCoverTuckMaxDistU) return false;
+        if (d < kCoverTuckMinDistU || d > eff_tuck_max_u) return false;
         const float ux = dx / d;
         const float uy = dy / d;
         const float dot_sh = ux * sx + uy * sy;
@@ -215,7 +222,12 @@ inline OpenFieldOut step_open_field_reaction(OpenFieldState& st,
     h = (h ^ (h >> 16u)) * 0x45d9f3bu;
     h = (h ^ (h >> 16u));
     const float u_roll = static_cast<float>(h & 0xFFFFu) * (1.0f / 65535.0f);
-    const float prone_prob = in.outranged_short_or_high_kick ? 0.50f : 0.35f;
+    float prone_prob = in.outranged_short_or_high_kick ? 0.50f : 0.35f;
+    if (in.lobby_open_field_lean > 0) {
+        prone_prob = (prone_prob > 0.30f) ? (prone_prob - 0.25f) : 0.05f;
+    } else if (in.lobby_open_field_lean < 0) {
+        prone_prob = (prone_prob < 0.60f) ? (prone_prob + 0.25f) : 0.85f;
+    }
 
     // Open-Field Hit-the-Dirt Prone (~35% base / ~50% outranged): dual-ray 48 u clearance along -view_fwd AND -to_shooter!
     if (u_roll < prone_prob) {

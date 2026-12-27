@@ -541,6 +541,14 @@ bool g_map_data_missing_set = false;
 bool g_last_map_data_missing = false;
 bool g_installed_versions_set = false;
 InstalledVersionInfo g_last_installed_versions{};
+size_t g_last_update_note_count = 0;
+bool g_changelog_published = false;
+fs::file_time_type g_changelog_mtime{};
+bool g_changelog_file_existed = false;
+std::string g_changelog_incoming_sig;
+std::vector<std::string> g_changelog_lines;
+size_t g_changelog_page = 1;
+UpdateStatusSnapshot g_last_update_snapshot{};
 
 bool refresh_map_data_missing_dvar(bool force) {
     const bool missing = detect_map_data_missing(g_plutonium_root, g_plugins_dir);
@@ -637,6 +645,73 @@ bool spawn_detached_visible_w(const std::vector<std::string>& argv, const fs::pa
     return true;
 }
 
+void publish_changelog_dvars(const UpdateStatusSnapshot* snap, bool force) {
+    fs::path cl_path;
+    if (!g_plugins_dir.empty()) {
+        cl_path = g_plugins_dir / "bwded" / "CHANGELOG.md";
+    } else if (!g_plutonium_root.empty()) {
+        cl_path = g_plutonium_root / "plugins" / "bwded" / "CHANGELOG.md";
+    }
+    std::error_code ec;
+    const bool exists = !cl_path.empty() && fs::is_regular_file(cl_path, ec);
+    fs::file_time_type mtime{};
+    if (exists) {
+        mtime = fs::last_write_time(cl_path, ec);
+        if (ec) ec.clear();
+    }
+
+    std::string incoming_sig;
+    if (snap && snap->available) {
+        incoming_sig = snap->version_key + "|" + snap->label + "|" + snap->summary + "|" +
+                       std::to_string(snap->highlights.size()) + "|" +
+                       std::to_string(snap->changelog.size());
+        if (!snap->changelog.empty()) incoming_sig += "|" + snap->changelog.front();
+        else if (!snap->highlights.empty()) incoming_sig += "|" + snap->highlights.front();
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_update_mu);
+        if (!force && g_changelog_published && exists == g_changelog_file_existed &&
+            (!exists || mtime == g_changelog_mtime) && incoming_sig == g_changelog_incoming_sig) {
+            return;
+        }
+    }
+
+    std::string md_text;
+    if (exists) {
+        read_file_text(cl_path, &md_text);
+    }
+    std::vector<std::string> lines = build_full_changelog_lines(md_text, snap);
+    const size_t line_count = lines.size();
+    const size_t total_pages = changelog_total_pages(line_count);
+    std::string page_cmd;
+    {
+        std::lock_guard<std::mutex> lk(g_update_mu);
+        g_changelog_published = true;
+        g_changelog_file_existed = exists;
+        g_changelog_mtime = mtime;
+        g_changelog_incoming_sig = incoming_sig;
+        g_changelog_lines = std::move(lines);
+        g_changelog_page = std::clamp<size_t>(g_changelog_page, 1, total_pages);
+        page_cmd = format_changelog_page_dvar_cmds(g_changelog_lines, g_changelog_page);
+    }
+    queue_cmd(page_cmd);
+    log_line("changelog published: lines=" + std::to_string(line_count) +
+             " pages=" + std::to_string(total_pages) +
+             " file=" + std::string(exists ? "1" : "0"));
+}
+
+void handle_changelog_page_req(const std::string& raw_req) {
+    std::string page_cmd;
+    {
+        std::lock_guard<std::mutex> lk(g_update_mu);
+        const size_t total_pages = changelog_total_pages(g_changelog_lines.size());
+        g_changelog_page = apply_changelog_page_req(g_changelog_page, total_pages, raw_req);
+        page_cmd = format_changelog_page_dvar_cmds(g_changelog_lines, g_changelog_page);
+    }
+    queue_cmd(page_cmd);
+}
+
 void poll_update_status_file(bool force) {
     const fs::path state_dir = get_bwr_updater_state_dir();
     if (state_dir.empty()) return;
@@ -645,38 +720,58 @@ void poll_update_status_file(bool force) {
     const bool exists = fs::is_regular_file(status_path, ec);
     if (!exists) {
         bool need_clear = false;
+        size_t prev_notes = 0;
         {
             std::lock_guard<std::mutex> lk(g_update_mu);
             if (g_update_status_loaded) {
                 g_update_status_loaded = false;
                 g_last_update_key.clear();
+                g_last_update_snapshot = UpdateStatusSnapshot{};
+                prev_notes = g_last_update_note_count;
+                g_last_update_note_count = 0;
                 need_clear = true;
             }
         }
         if (need_clear) {
-            queue_cmd(format_update_status_dvar_cmds(UpdateStatusSnapshot{}));
+            queue_cmd(format_update_status_dvar_cmds(UpdateStatusSnapshot{}, prev_notes));
         }
+        publish_changelog_dvars(nullptr, force);
         return;
     }
     const auto mtime = fs::last_write_time(status_path, ec);
     if (ec) return;
+    bool unchanged = false;
+    UpdateStatusSnapshot cached_snap;
     {
         std::lock_guard<std::mutex> lk(g_update_mu);
-        if (!force && g_update_status_loaded && mtime == g_update_status_mtime) return;
+        if (!force && g_update_status_loaded && mtime == g_update_status_mtime) {
+            unchanged = true;
+            cached_snap = g_last_update_snapshot;
+        }
+    }
+    if (unchanged) {
+        publish_changelog_dvars(&cached_snap, /*force=*/false);
+        return;
     }
     std::string text;
     if (!read_file_text(status_path, &text)) return;
     UpdateStatusSnapshot snap;
     if (!parse_update_status_json(text, &snap)) return;
+    size_t prev_notes = 0;
+    const size_t new_notes = build_update_note_lines(snap).size();
     {
         std::lock_guard<std::mutex> lk(g_update_mu);
         g_update_status_loaded = true;
         g_update_status_mtime = mtime;
         g_last_update_key = snap.version_key;
+        g_last_update_snapshot = snap;
+        prev_notes = g_last_update_note_count;
+        g_last_update_note_count = new_notes;
     }
-    queue_cmd(format_update_status_dvar_cmds(snap));
+    queue_cmd(format_update_status_dvar_cmds(snap, prev_notes));
+    publish_changelog_dvars(&snap, force);
     log_line("update_status published: available=" + std::string(snap.available ? "1" : "0") +
-             " label=" + snap.label);
+             " label=" + snap.label + " notes=" + std::to_string(new_notes));
 }
 
 void maybe_launch_startup_update_check() {
@@ -793,18 +888,36 @@ void handle_update_request_action(const std::string& action) {
     }
 }
 
+// Persist the live `name` dvar into updater.json once Com_AddStartupCommands has populated it.
+// Startup arming runs inside Com_Init (0x556060) right when CL_Init registers xpartygo, BEFORE
+// Com_AddStartupCommands (0x5557f0) applies `+name`, so startup sees "Unknown Soldier".
+// Tracks last_saved_name to avoid redundant disk writes while still picking up `/name` changes;
+// sanitize_relaunch_name skips empty/"Unknown Soldier" so valid saved names are never clobbered.
+void maybe_persist_live_player_name(std::string* last_saved_name) {
+    const std::string clean = sanitize_relaunch_name(seh_read_string_dvar("name"));
+    if (clean.empty()) return;
+    if (last_saved_name && *last_saved_name == clean) return;
+    const fs::path state_dir = get_bwr_updater_state_dir();
+    if (state_dir.empty()) return;
+    if (persist_updater_last_game_dir(state_dir, "", clean) && last_saved_name) {
+        *last_saved_name = clean;
+    }
+}
+
 // Polls bw_lobby_roll_req on g_arm_thread every ~50 ms using only thread-safe engine calls
 // (Dvar_GetBool, Dvar_GetInt, Dvar_GetString on type-7 string dvar, CS-locked Cbuf_AddText).
 // Publishes monotonic wall-clock bw_lobby_clock_ms while in Private Match lobby so Lua bot-join
 // trickle is decoupled from FPS, refreshes bw_usermaps + update_status.json + bw_map_data_missing
-// every ~2 s, and processes latched bw_update_req commands both in lobby and in-game.
-// Zero SDK scheduler(), zero Cmd_AddCommand off main thread.
+// every ~2 s, persists live player name once populated, and processes latched bw_update_req
+// commands both in lobby and in-game. Zero SDK scheduler(), zero Cmd_AddCommand off main thread.
 void lobby_roll_poll_loop() {
     auto get_bool = reinterpret_cast<DvarGetBoolFn>(kFnDvarGetBool);
     auto get_int = reinterpret_cast<DvarGetIntFn>(kFnDvarGetInt);
     const uint64_t t0 = GetTickCount64();
     int last_req = 0;
     int ticks_since_usermaps = 40;
+    std::string last_saved_player_name;
+    std::string last_cl_page_req;
     UpdateReqLatch update_latch;
     while (!g_arm_stop.load()) {
         if (g_armed.load()) {
@@ -812,6 +925,11 @@ void lobby_roll_poll_loop() {
             if (!upd_action.empty()) {
                 queue_cmd("set bw_update_req \"\"\n");
                 handle_update_request_action(upd_action);
+            }
+            const std::string cl_req = seh_read_string_dvar("bw_cl_page_req");
+            if (!cl_req.empty() && cl_req != last_cl_page_req) {
+                last_cl_page_req = cl_req;
+                handle_changelog_page_req(cl_req);
             }
             if (!get_bool("cl_ingame")) {
                 if (get_bool("xblive_privatematch")) {
@@ -837,6 +955,7 @@ void lobby_roll_poll_loop() {
                     refresh_map_data_missing_dvar(/*force=*/false);
                     refresh_installed_versions_dvar(/*force=*/false);
                     poll_update_status_file(/*force=*/false);
+                    maybe_persist_live_player_name(&last_saved_player_name);
                     ticks_since_usermaps = 0;
                 } else if (++ticks_since_usermaps >= 40) {
                     ticks_since_usermaps = 0;
@@ -844,12 +963,14 @@ void lobby_roll_poll_loop() {
                     refresh_map_data_missing_dvar(/*force=*/false);
                     refresh_installed_versions_dvar(/*force=*/false);
                     poll_update_status_file(/*force=*/false);
+                    maybe_persist_live_player_name(&last_saved_player_name);
                 }
             } else if (++ticks_since_usermaps >= 40) {
                 ticks_since_usermaps = 0;
                 refresh_map_data_missing_dvar(/*force=*/false);
                 refresh_installed_versions_dvar(/*force=*/false);
                 poll_update_status_file(/*force=*/false);
+                maybe_persist_live_player_name(&last_saved_player_name);
             }
         }
         std::this_thread::sleep_for(std::chrono::milliseconds(50));
@@ -932,6 +1053,7 @@ void poll_host_worker(fs::path status_path, int port, uint32_t host_pid,
     bool connected = false;
     bool need_wait_host_exit = false;
     bool logged_grace_start = false;
+    bool nm_changing_clear_queued = false;
     int last_nm_open = 0;
     int last_ig_open = 0;
     std::string last_text;
@@ -992,7 +1114,8 @@ void poll_host_worker(fs::path status_path, int port, uint32_t host_pid,
         }
         // Pause -> Leave Game vs ExitLevel/InitGame map transition (including custom usermap reloads):
         // Never fire on a transient (conn_state=0, cl_ingame=0) blip; require >= 2.5 s at a menu,
-        // 15 s while activeMenu==UIMENU_NONE (CL_Disconnect/DB_LoadXAssets), or 25 s after bw_nm_open>0.
+        // 15 s while activeMenu==UIMENU_NONE (CL_Disconnect/DB_LoadXAssets), or 25 s after
+        // bw_nm_open>0 / bw_nm_changing>0 (end-of-match Next Match or in-game Play Now).
         if (connected) {
             int cs = kConnStateDisconnected;
             const bool cs_ok = conn_site.ok && read_conn_state(&cs);
@@ -1000,13 +1123,26 @@ void poll_host_worker(fs::path status_path, int port, uint32_t host_pid,
             const bool am_ok = menu_site.ok && read_active_menu(&am);
             cur_ingame = get_bool("cl_ingame");
             const int nm_open_val = get_int("bw_nm_open");
+            const int nm_changing_val = get_int("bw_nm_changing");
             const int ig_open_val = get_int("bw_ig_open");
+            if (nm_changing_val > 0) {
+                if (!nm_changing_clear_queued) {
+                    nm_changing_clear_queued = true;
+                    log_line("bw_nm_changing=" + std::to_string(nm_changing_val) +
+                             " -> armed 25s map-transition grace");
+                    queue_cmd("set bw_nm_changing \"0\"\n");
+                }
+            } else {
+                nm_changing_clear_queued = false;
+            }
             const uint64_t now_ms = static_cast<uint64_t>(
                 std::chrono::duration_cast<std::chrono::milliseconds>(
                     std::chrono::steady_clock::now() - poll_t0).count());
             const bool was_in_grace = conn_tracker.has_disconnected_since;
             if (update_session_conn_tracker(&conn_tracker, cs_ok, cs, cur_ingame, now_ms,
-                                            am_ok, am, nm_open_val > 0)) {
+                                            am_ok, am, nm_open_val > 0,
+                                            kLeaveGraceNormalMs, kLeaveGraceLoadingUiMs,
+                                            kLeaveGraceNextMatchMs, 2, nm_changing_val > 0)) {
                 last_nm_open = 0;
                 last_ig_open = 0;
                 logged_grace_start = false;
@@ -1048,6 +1184,7 @@ void poll_host_worker(fs::path status_path, int port, uint32_t host_pid,
             last_nm_open = 0;
             last_ig_open = 0;
             logged_grace_start = false;
+            nm_changing_clear_queued = false;
         }
         if (host_pid != 0 && !pid_alive(host_pid)) {
             if (!connected) {
@@ -1382,7 +1519,7 @@ void __cdecl hooked_xpartygo() {
         g_active_port = port;
     }
 
-    queue_cmd("set bw_ded_back \"0\"\nset bw_nm_open \"0\"\nset bw_ig_open \"0\"\n");
+    queue_cmd("set bw_ded_back \"0\"\nset bw_nm_open \"0\"\nset bw_ig_open \"0\"\nset bw_nm_changing \"0\"\n");
     if (playtest_feedback) {
         queue_cmd("set theater_active \"1\"\nset cl_demo_enabled \"1\"\n");
     }
@@ -1540,6 +1677,19 @@ public:
         if (!sc.ok) {
             report_arm_error("site check failed: " + sc.reason);
             return;
+        }
+
+        // Synchronously re-apply Weapon Lab's patched plutonium_common_mp.ff BEFORE Com_Init
+        // opens fastfiles (FUN_0048ef80), so Plutonium Launcher LAN launches keep AK-74u /
+        // Intervention edits intact on both the client and bwded-host.exe.
+        {
+            const WeaponLabPatchResult wl = reapply_weaponlab_plutonium_patch(g_plutonium_root);
+            if (wl.state == WeaponLabPatchState::kReapplied ||
+                wl.state == WeaponLabPatchState::kUpstreamChanged ||
+                wl.state == WeaponLabPatchState::kSourceMismatch ||
+                wl.state == WeaponLabPatchState::kCopyFailed) {
+                log_line("weaponlab patch: " + wl.detail);
+            }
         }
 
         sweep_stale_session_if_needed();

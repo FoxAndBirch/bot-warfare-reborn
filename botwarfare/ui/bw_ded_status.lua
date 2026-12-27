@@ -6,12 +6,15 @@
 BW_DedMenuName = "bw_ded_status"
 BW_DedArmPopupName = "bw_ded_arm_error_popup"
 BW_UpdatePopupName = "bw_update_popup"
+BW_ChangelogPopupName = "bw_changelog_popup"
 BW_DedRefs = {}
 BW_DedArmRefs = {}
 BW_UpdateRefs = {}
+BW_ChangelogRefs = {}
 BW_DedMenu = nil
 BW_DedArmMenu = nil
 BW_UpdateMenu = nil
+BW_ChangelogMenu = nil
 BW_DedStatusItem = nil
 BW_DedDetailItem = nil
 BW_DedLastText = ""
@@ -19,14 +22,26 @@ BW_DedLastDetail = ""
 BW_UpdTitleItem = nil
 BW_UpdQuestionItem = nil
 BW_UpdInfoItem = nil
-BW_UpdSummaryItem = nil
+BW_UpdNoteItems = {}
+BW_UpdLastNotes = {}
+BW_UpdLinkBtn = nil
+BW_UpdLastLinkText = ""
 BW_UpdUrlItem = nil
 BW_UpdErrItem = nil
 BW_UpdLastMissing = nil
 BW_UpdLastInfo = ""
-BW_UpdLastSummary = ""
+BW_UpdLastNotesSig = ""
 BW_UpdLastUrl = ""
 BW_UpdLastErr = ""
+BW_ClReqSeq = 0
+BW_ClPageItem = nil
+BW_ClRowItems = {}
+BW_ClLastRows = {}
+BW_ClLastPageText = ""
+BW_ClLastSourceSig = ""
+
+local BW_UPD_NOTE_ROWS = 7
+local BW_CL_ROWS_PER_PAGE = 14
 
 local BW_INACTIVE_MSG = "Bot Server inactive - disabled in Online mode for account safety."
 local BW_INACTIVE_DETAIL = "Launch in LAN mode for bots (or check plugins/bwded/arm_error.txt if Plutonium updated)."
@@ -214,6 +229,24 @@ local function build_arm_error_popup()
     end)
 end
 
+local function collect_update_note_lines()
+    local lines = {}
+    for i = 1, 12 do
+        local line = Game.GetDvarString("bw_update_note_" .. i)
+        if line == nil or line == "" then
+            break
+        end
+        lines[#lines + 1] = line
+    end
+    if #lines == 0 then
+        local sum = Game.GetDvarString("bw_update_summary")
+        if sum ~= nil and sum ~= "" then
+            lines[1] = "^7- " .. sum
+        end
+    end
+    return lines
+end
+
 local function refresh_update_popup()
     local missing = (Game.GetDvarString("bw_map_data_missing") == "1")
     if missing ~= BW_UpdLastMissing then
@@ -252,14 +285,39 @@ local function refresh_update_popup()
         BW_UpdInfoItem:SetText(info)
     end
 
-    local sum = Game.GetDvarString("bw_update_summary")
-    local sum_txt = ""
-    if sum ~= nil and sum ~= "" then
-        sum_txt = "^7Changes: " .. sum
-    end
-    if BW_UpdSummaryItem ~= nil and sum_txt ~= BW_UpdLastSummary then
-        BW_UpdLastSummary = sum_txt
-        BW_UpdSummaryItem:SetText(sum_txt)
+    local note_sig = (Game.GetDvarString("bw_update_note_count") or "") .. "|" ..
+                     (Game.GetDvarString("bw_update_note_1") or "") .. "|" ..
+                     (Game.GetDvarString("bw_update_summary") or "") .. "|" ..
+                     (missing and "1" or "0")
+    if note_sig ~= BW_UpdLastNotesSig then
+        BW_UpdLastNotesSig = note_sig
+        local lines = collect_update_note_lines()
+        if #lines == 0 then
+            if missing then
+                lines[1] = "^7- Downloads and installs all 66 pre-baked MW3 bot navigation maps."
+            else
+                lines[1] = "^7- Review full release notes via FULL CHANGELOG below."
+            end
+        end
+        local overflow = (#lines > BW_UPD_NOTE_ROWS)
+        for i = 1, BW_UPD_NOTE_ROWS do
+            local txt = ""
+            if i <= #lines then
+                txt = lines[i]
+            end
+            if BW_UpdNoteItems[i] ~= nil and BW_UpdLastNotes[i] ~= txt then
+                BW_UpdLastNotes[i] = txt
+                BW_UpdNoteItems[i]:SetText(txt)
+            end
+        end
+        local link_txt = "^3> View Full Changelog..."
+        if overflow then
+            link_txt = "^3> View Full Changelog (more notes)..."
+        end
+        if BW_UpdLinkBtn ~= nil and BW_UpdLastLinkText ~= link_txt then
+            BW_UpdLastLinkText = link_txt
+            BW_UpdLinkBtn:SetText(link_txt)
+        end
     end
 
     local url = Game.GetDvarString("bw_update_url")
@@ -294,7 +352,9 @@ local function build_update_popup()
         end
         BW_UpdLastMissing = nil
         BW_UpdLastInfo = ""
-        BW_UpdLastSummary = ""
+        BW_UpdLastNotesSig = ""
+        BW_UpdLastNotes = {}
+        BW_UpdLastLinkText = ""
         BW_UpdLastUrl = ""
         BW_UpdLastErr = ""
         refresh_update_popup()
@@ -303,15 +363,15 @@ local function build_update_popup()
         Game.CloseMenu(BW_UpdatePopupName)
     end)
 
-    -- Centered (2, 2) full-screen scrim + consent card
-    add_rect(menu, BW_UpdateRefs, -960, -540, 1920, 1080, 0.0, 0.0, 0.0, 0.60)
-    add_rect(menu, BW_UpdateRefs, -290, -135, 580, 270, 0.06, 0.08, 0.07, 0.96)
-    add_rect(menu, BW_UpdateRefs, -290, -135, 580, 34, 0.12, 0.16, 0.13, 0.98)
-    add_rect(menu, BW_UpdateRefs, -290, -135, 580, 3, 0.85, 0.65, 0.16, 0.98)
+    -- Centered (2, 2) full-screen scrim + expanded 600x360 consent card (safe inside 4:3/16:9)
+    add_rect(menu, BW_UpdateRefs, -960, -540, 1920, 1080, 0.0, 0.0, 0.0, 0.62)
+    add_rect(menu, BW_UpdateRefs, -300, -180, 600, 360, 0.06, 0.08, 0.07, 0.96)
+    add_rect(menu, BW_UpdateRefs, -300, -180, 600, 34, 0.12, 0.16, 0.13, 0.98)
+    add_rect(menu, BW_UpdateRefs, -300, -180, 600, 3, 0.85, 0.65, 0.16, 0.98)
 
     local title = UI.Item.new()
     title:SetType(UI.ItemType.Text)
-    title:SetRect(-274, -129, 548, 26, 2, 2)
+    title:SetRect(-284, -174, 568, 26, 2, 2)
     title:SetFont(UI.Fonts.HudBigFont)
     title:SetTextScale(0.36)
     title:SetTextOffset(0, 21)
@@ -321,59 +381,100 @@ local function build_update_popup()
 
     local q = UI.Item.new()
     q:SetType(UI.ItemType.Text)
-    q:SetRect(-274, -92, 548, 22, 2, 2)
+    q:SetRect(-284, -140, 568, 20, 2, 2)
     q:SetFont(UI.Fonts.NormalFont)
-    q:SetTextScale(0.30)
-    q:SetTextOffset(0, 16)
+    q:SetTextScale(0.28)
+    q:SetTextOffset(0, 15)
     q:SetText("^7Do you want to download and install this update from GitHub?")
     add_item(menu, BW_UpdateRefs, q)
     BW_UpdQuestionItem = q
 
     local info = UI.Item.new()
     info:SetType(UI.ItemType.Text)
-    info:SetRect(-274, -68, 548, 22, 2, 2)
+    info:SetRect(-284, -118, 568, 20, 2, 2)
     info:SetFont(UI.Fonts.NormalFont)
-    info:SetTextScale(0.30)
-    info:SetTextOffset(0, 16)
+    info:SetTextScale(0.29)
+    info:SetTextOffset(0, 15)
     info:SetText("")
     add_item(menu, BW_UpdateRefs, info)
     BW_UpdInfoItem = info
 
-    local summary = UI.Item.new()
-    summary:SetType(UI.ItemType.Text)
-    summary:SetRect(-274, -44, 548, 20, 2, 2)
-    summary:SetFont(UI.Fonts.NormalFont)
-    summary:SetTextScale(0.25)
-    summary:SetTextOffset(0, 15)
-    summary:SetText("")
-    add_item(menu, BW_UpdateRefs, summary)
-    BW_UpdSummaryItem = summary
+    -- Inset What's New bullet panel (7 text rows + clickable row-8 Full Changelog link button)
+    add_rect(menu, BW_UpdateRefs, -284, -92, 568, 154, 0.04, 0.05, 0.05, 0.94)
+    add_rect(menu, BW_UpdateRefs, -284, -92, 568, 1, 0.30, 0.36, 0.31, 0.90)
+
+    local wn_hdr = UI.Item.new()
+    wn_hdr:SetType(UI.ItemType.Text)
+    wn_hdr:SetRect(-274, -88, 548, 16, 2, 2)
+    wn_hdr:SetFont(UI.Fonts.NormalFont)
+    wn_hdr:SetTextScale(0.24)
+    wn_hdr:SetTextOffset(0, 13)
+    wn_hdr:SetText("^3WHAT'S NEW")
+    add_item(menu, BW_UpdateRefs, wn_hdr)
+
+    BW_UpdNoteItems = {}
+    for i = 1, BW_UPD_NOTE_ROWS do
+        local row = UI.Item.new()
+        row:SetType(UI.ItemType.Text)
+        row:SetRect(-274, -70 + ((i - 1) * 16), 548, 16, 2, 2)
+        row:SetFont(UI.Fonts.NormalFont)
+        row:SetTextScale(0.24)
+        row:SetTextOffset(0, 13)
+        row:SetText("")
+        add_item(menu, BW_UpdateRefs, row)
+        BW_UpdNoteItems[i] = row
+    end
+
+    local link_btn = UI.Item.new()
+    link_btn:SetRect(-274, 42, 548, 18, 2, 2)
+    link_btn:SetType(UI.ItemType.Button)
+    link_btn:SetFont(UI.Fonts.NormalFont)
+    link_btn:SetTextScale(0.24)
+    link_btn:SetTextOffset(4, 14)
+    link_btn:SetTextInvertX(false)
+    link_btn:SetText("^3> View Full Changelog...")
+    link_btn:SetBackColor(0.06, 0.09, 0.08, 0.72)
+    link_btn:OnFocus(function(m, btn)
+        btn:SetMaterial("navbar_selection_bar")
+        btn:SetBackColor(0.18, 0.28, 0.21, 0.94)
+        Game.PlaySound("mouse_over")
+    end)
+    link_btn:OnLeaveFocus(function(m, btn)
+        btn:SetMaterial("")
+        btn:SetBackColor(0.06, 0.09, 0.08, 0.72)
+    end)
+    link_btn:OnClick(function(m, btn)
+        Game.PlaySound("mouse_click")
+        Game.OpenMenu(BW_ChangelogPopupName)
+    end)
+    add_item(menu, BW_UpdateRefs, link_btn)
+    BW_UpdLinkBtn = link_btn
 
     local url_item = UI.Item.new()
     url_item:SetType(UI.ItemType.Text)
-    url_item:SetRect(-274, -22, 548, 20, 2, 2)
+    url_item:SetRect(-284, 66, 568, 16, 2, 2)
     url_item:SetFont(UI.Fonts.NormalFont)
-    url_item:SetTextScale(0.22)
-    url_item:SetTextOffset(0, 14)
+    url_item:SetTextScale(0.21)
+    url_item:SetTextOffset(0, 13)
     url_item:SetText("")
     add_item(menu, BW_UpdateRefs, url_item)
     BW_UpdUrlItem = url_item
 
     local note = UI.Item.new()
     note:SetType(UI.ItemType.Text)
-    note:SetRect(-274, 4, 548, 20, 2, 2)
+    note:SetRect(-284, 83, 568, 16, 2, 2)
     note:SetFont(UI.Fonts.NormalFont)
-    note:SetTextScale(0.25)
-    note:SetTextOffset(0, 15)
+    note:SetTextScale(0.23)
+    note:SetTextOffset(0, 13)
     note:SetText("^7MW3 will close, download & install the update, and reopen in LAN mode.")
     add_item(menu, BW_UpdateRefs, note)
 
     local err_item = UI.Item.new()
     err_item:SetType(UI.ItemType.Text)
-    err_item:SetRect(-274, 28, 548, 22, 2, 2)
+    err_item:SetRect(-284, 100, 568, 16, 2, 2)
     err_item:SetFont(UI.Fonts.NormalFont)
-    err_item:SetTextScale(0.26)
-    err_item:SetTextOffset(0, 16)
+    err_item:SetTextScale(0.24)
+    err_item:SetTextOffset(0, 13)
     err_item:SetText("")
     err_item:OnFrame(function(m, item)
         refresh_update_popup()
@@ -381,17 +482,23 @@ local function build_update_popup()
     add_item(menu, BW_UpdateRefs, err_item)
     BW_UpdErrItem = err_item
 
-    add_button(menu, BW_UpdateRefs, -274, 62, 336, "^2DOWNLOAD & INSTALL (RELAUNCH MW3)", function(m, btn)
+    -- Row 1: primary actions (zero overlap: -284..12, 20..172, 180..284)
+    add_button(menu, BW_UpdateRefs, -284, 118, 296, "^2DOWNLOAD & INSTALL (RELAUNCH MW3)", function(m, btn)
         if Game.GetDvarString("bw_map_data_missing") == "1" then
             Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
         else
             Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "apply"')
         end
     end)
-    add_button(menu, BW_UpdateRefs, 72, 62, 202, "^7NOT NOW", function(m, btn)
+    add_button(menu, BW_UpdateRefs, 20, 118, 152, "^3FULL CHANGELOG", function(m, btn)
+        Game.OpenMenu(BW_ChangelogPopupName)
+    end)
+    add_button(menu, BW_UpdateRefs, 180, 118, 104, "^7NOT NOW", function(m, btn)
         Game.CloseMenu(BW_UpdatePopupName)
     end)
-    add_button(menu, BW_UpdateRefs, -274, 96, 220, "^7SKIP VERSION", function(m, btn)
+
+    -- Row 2: dismiss / opt-out actions (zero overlap: -284..-64, -56..284)
+    add_button(menu, BW_UpdateRefs, -284, 148, 220, "^7SKIP VERSION", function(m, btn)
         Game.SetDvar("bw_update_available", "0")
         Game.ExecuteCommand('set bw_update_available "0"; set bw_update_req "skip"')
         if BW_refresh_update_btn ~= nil then
@@ -399,7 +506,7 @@ local function build_update_popup()
         end
         Game.CloseMenu(BW_UpdatePopupName)
     end)
-    add_button(menu, BW_UpdateRefs, -44, 96, 318, "^3STOP CHECKING FOR UPDATES", function(m, btn)
+    add_button(menu, BW_UpdateRefs, -56, 148, 340, "^3STOP CHECKING FOR UPDATES", function(m, btn)
         Game.SetDvar("bw_update_available", "0")
         Game.ExecuteCommand('set bw_update_available "0"; set bw_update_req "disable"')
         if BW_refresh_update_btn ~= nil then
@@ -409,8 +516,157 @@ local function build_update_popup()
     end)
 end
 
+local function collect_changelog_page_rows()
+    local rows = {}
+    local has_any = false
+    for i = 1, BW_CL_ROWS_PER_PAGE do
+        local line = Game.GetDvarString("bw_cl_" .. i) or ""
+        rows[i] = line
+        if line ~= "" then
+            has_any = true
+        end
+    end
+    if has_any then
+        local cur_pg = Game.GetDvarString("bw_cl_page") or ""
+        local tot_pg = Game.GetDvarString("bw_cl_pages") or ""
+        if cur_pg == "" then cur_pg = "1" end
+        if tot_pg == "" then tot_pg = "1" end
+        return rows, "^3Page " .. cur_pg .. " / " .. tot_pg
+    end
+
+    local fallback = {}
+    local upd_lines = collect_update_note_lines()
+    if #upd_lines > 0 then
+        local lbl = Game.GetDvarString("bw_update_label") or ""
+        if lbl ~= "" then
+            fallback[1] = "^2NEW UPDATE: " .. lbl
+        else
+            fallback[1] = "^2LATEST UPDATE"
+        end
+        for i = 1, #upd_lines do
+            if #fallback >= BW_CL_ROWS_PER_PAGE then
+                break
+            end
+            fallback[#fallback + 1] = upd_lines[i]
+        end
+        return fallback, "^3Page 1 / 1"
+    end
+
+    fallback[1] = "^3Bot Warfare Reborn Changelog"
+    fallback[2] = "^7"
+    fallback[3] = "^7No local changelog file was found at plugins/bwded/CHANGELOG.md."
+    fallback[4] = "^7Visit GitHub Releases for the full version history."
+    return fallback, "^3Page 1 / 1"
+end
+
+local function refresh_changelog_popup(force)
+    local src_sig = (Game.GetDvarString("bw_cl_page") or "") .. "|" ..
+                    (Game.GetDvarString("bw_cl_pages") or "") .. "|" ..
+                    (Game.GetDvarString("bw_cl_count") or "") .. "|" ..
+                    (Game.GetDvarString("bw_cl_1") or "") .. "|" ..
+                    (Game.GetDvarString("bw_cl_14") or "") .. "|" ..
+                    (Game.GetDvarString("bw_update_note_count") or "") .. "|" ..
+                    (Game.GetDvarString("bw_update_summary") or "")
+    if not force and src_sig == BW_ClLastSourceSig then
+        return
+    end
+    BW_ClLastSourceSig = src_sig
+
+    local rows, pg_txt = collect_changelog_page_rows()
+    if BW_ClPageItem ~= nil and pg_txt ~= BW_ClLastPageText then
+        BW_ClLastPageText = pg_txt
+        BW_ClPageItem:SetText(pg_txt)
+    end
+
+    for i = 1, BW_CL_ROWS_PER_PAGE do
+        local txt = rows[i] or ""
+        if BW_ClRowItems[i] ~= nil and BW_ClLastRows[i] ~= txt then
+            BW_ClLastRows[i] = txt
+            BW_ClRowItems[i]:SetText(txt)
+        end
+    end
+end
+
+local function build_changelog_popup()
+    local menu = UI.Menu.new(BW_ChangelogPopupName)
+    -- Deliberately NO menu:SetPopup(true) so Alt-Tab / outside clicks never dismiss the viewer.
+    BW_ChangelogMenu = menu
+    menu:OnOpen(function(m)
+        BW_ClLastRows = {}
+        BW_ClLastPageText = ""
+        BW_ClLastSourceSig = ""
+        if (Game.GetDvarString("bw_cl_page") or "") ~= "1" then
+            BW_ClReqSeq = BW_ClReqSeq + 1
+            Game.ExecuteCommand('set bw_cl_page_req "first:' .. BW_ClReqSeq .. '"')
+        end
+        refresh_changelog_popup(true)
+    end)
+    menu:OnEsc(function(m)
+        Game.CloseMenu(BW_ChangelogPopupName)
+    end)
+
+    -- Centered (2, 2) full-screen scrim + 620x390 changelog card
+    add_rect(menu, BW_ChangelogRefs, -960, -540, 1920, 1080, 0.0, 0.0, 0.0, 0.65)
+    add_rect(menu, BW_ChangelogRefs, -310, -195, 620, 390, 0.06, 0.08, 0.07, 0.97)
+    add_rect(menu, BW_ChangelogRefs, -310, -195, 620, 34, 0.12, 0.16, 0.13, 0.98)
+    add_rect(menu, BW_ChangelogRefs, -310, -195, 620, 3, 0.24, 0.66, 0.28, 0.98)
+
+    local title = UI.Item.new()
+    title:SetType(UI.ItemType.Text)
+    title:SetRect(-294, -189, 430, 26, 2, 2)
+    title:SetFont(UI.Fonts.HudBigFont)
+    title:SetTextScale(0.36)
+    title:SetTextOffset(0, 21)
+    title:SetText("BOT WARFARE REBORN - CHANGELOG")
+    add_item(menu, BW_ChangelogRefs, title)
+
+    local page_lbl = UI.Item.new()
+    page_lbl:SetType(UI.ItemType.Text)
+    page_lbl:SetRect(154, -187, 140, 24, 2, 2)
+    page_lbl:SetFont(UI.Fonts.NormalFont)
+    page_lbl:SetTextScale(0.28)
+    page_lbl:SetTextOffset(0, 18)
+    page_lbl:SetText("^3Page 1 / 1")
+    page_lbl:OnFrame(function(m, item)
+        refresh_changelog_popup(false)
+    end)
+    add_item(menu, BW_ChangelogRefs, page_lbl)
+    BW_ClPageItem = page_lbl
+
+    -- Inset scrolling page box (14 pre-allocated rows)
+    add_rect(menu, BW_ChangelogRefs, -294, -152, 588, 294, 0.04, 0.05, 0.05, 0.94)
+    add_rect(menu, BW_ChangelogRefs, -294, -152, 588, 1, 0.30, 0.36, 0.31, 0.90)
+
+    BW_ClRowItems = {}
+    for i = 1, BW_CL_ROWS_PER_PAGE do
+        local row = UI.Item.new()
+        row:SetType(UI.ItemType.Text)
+        row:SetRect(-284, -146 + ((i - 1) * 20), 568, 20, 2, 2)
+        row:SetFont(UI.Fonts.NormalFont)
+        row:SetTextScale(0.25)
+        row:SetTextOffset(0, 15)
+        row:SetText("")
+        add_item(menu, BW_ChangelogRefs, row)
+        BW_ClRowItems[i] = row
+    end
+
+    -- Bottom pagination & close bar (zero overlap: -294..-134, -124..36, 134..294)
+    add_button(menu, BW_ChangelogRefs, -294, 152, 160, "^7< PREV PAGE", function(m, btn)
+        BW_ClReqSeq = BW_ClReqSeq + 1
+        Game.ExecuteCommand('set bw_cl_page_req "prev:' .. BW_ClReqSeq .. '"')
+    end)
+    add_button(menu, BW_ChangelogRefs, -124, 152, 160, "^7NEXT PAGE >", function(m, btn)
+        BW_ClReqSeq = BW_ClReqSeq + 1
+        Game.ExecuteCommand('set bw_cl_page_req "next:' .. BW_ClReqSeq .. '"')
+    end)
+    add_button(menu, BW_ChangelogRefs, 134, 152, 160, "^3CLOSE", function(m, btn)
+        Game.CloseMenu(BW_ChangelogPopupName)
+    end)
+end
+
 function Init()
     build_status_popup()
     build_arm_error_popup()
     build_update_popup()
+    build_changelog_popup()
 end

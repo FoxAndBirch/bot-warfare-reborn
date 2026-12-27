@@ -62,6 +62,11 @@
 #include "botnav_reload_cover.hpp"     // local mid-fight reload-cover reflex (reload-time & SoH aware)
 #include "botnav_tactical_utility.hpp"  // Shared FlashLockoutState (12 s zone / 4 s team lockouts)
 
+// Cross-TU declarations defined by botnav_brain_glue.inl.
+bool trace_brain_is_forward_obj_perch(int bot_ent);
+botstyle::LobbyStyleMod trace_brain_style_mod_for_team(int team);
+std::uint32_t trace_brain_lobby_profile_gen();
+
 namespace bodyg {
 
 static_assert(sizeof(botbody::OffhandCmdAbi) == sizeof(botoffhand::OffhandCmd), "OffhandCmd ABI size mismatch");
@@ -454,6 +459,8 @@ std::uint32_t g_style_v2_wid[botbody::kBotBodyMaxSlots] = {};
 bool g_style_v2_alt[botbody::kBotBodyMaxSlots] = {};
 std::uint32_t g_style_v2_gen[botbody::kBotBodyMaxSlots] = {};
 std::uint32_t g_style_v2_built_gen[botbody::kBotBodyMaxSlots] = {};
+std::uint32_t g_style_v2_built_lobby_gen[botbody::kBotBodyMaxSlots] = {};
+int g_style_v2_built_team[botbody::kBotBodyMaxSlots] = {};
 
 // Per-missile first-seen timestamp ring (zero heap) for Difficulty v3.2 evasion_delay_ms curve3.
 struct MissileFirstSeen {
@@ -650,6 +657,8 @@ struct LegsTrack {
     std::int32_t dropshot_cap_ms = 0;
     float dropshot_yaw = 0.0f;
     bool dropshot_active = false;
+    bool prev_weave_active = false;
+    std::int32_t last_weave_end_ms = -100000;
     // gunfire-only far-hit (>1000 u) stamp & open-field crouch-tuck / weave / dual-ray prone
     botopen::FarBulletHitStamp far_bullet_hit{};
     botopen::OpenFieldState open_field{};
@@ -719,7 +728,14 @@ static_assert(botcost::kMaxBots == static_cast<int>(botbody::kBotBodyMaxSlots), 
 // bottickfix.dll that has it. g_arrive_crouched counts the held steps in which the bot really was crouched.
 bool g_arrival_crouch_on = false;
 bool g_ambush_prone_on = false;
+std::uint8_t g_prone_use_level = 2u;      // bots_prone_use (0..3, default 2)
+std::uint8_t g_jumpshot_use_level = 2u;   // bots_jumpshot_use (0..3, default 2)
+std::uint8_t g_crouch_weave_level = 2u;   // bots_crouch_weave (0..3, default 2)
 bool g_obj_tactics_on = false;
+
+botstyle::CombatMoveTuning current_move_tuning() noexcept {
+    return botstyle::make_combat_move_tuning(g_prone_use_level, g_jumpshot_use_level, g_crouch_weave_level);
+}
 std::array<botattn::ObjSectorSlot, botbody::kBotBodyMaxSlots> g_obj_sector{};
 botarrive::Table g_arrive;
 botarrive::Counters g_arrive_c{};
@@ -731,6 +747,7 @@ std::array<std::int32_t, botbody::kBotBodyMaxSlots> g_last_dmg_yaw_ms{};
 std::int32_t g_prone_ray_frame_ms = -1;
 int g_prone_rays_used_frame = 0;
 std::uint64_t g_arrive_crouched = 0u;
+std::uint64_t g_ambush_prone_actual = 0u;
 static_assert(botarrive::kMaxBots == static_cast<int>(botbody::kBotBodyMaxSlots), "arrival-crouch table size");
 
 // Stage A (bots_foresight, default 0 in C): 6-slot LocalThreatSlate + Dual-Distance Route Foresight.
@@ -1225,6 +1242,12 @@ botquiet::StepOut eval_quiet_approach_step(int bot_ent, const botbody::PlannerIn
         qi.adoption_roll_0_1 = event_roll_01(
             static_cast<std::uint32_t>(bot_ent), cin.goal_seq, static_cast<std::uint32_t>(g_spawn_seq[bot_ent]));
     }
+    const botstyle::LobbyStyleMod lmod_q = trace_brain_style_mod_for_team(my_team);
+    if (lmod_q.active) {
+        qi.lobby_sprint_band_delta_u = lmod_q.quiet_sprint_band_delta_u;
+        qi.lobby_ads_pie_band_delta_u = lmod_q.quiet_ads_pie_band_delta_u;
+        qi.lobby_rifle_teamplayer_enter = lmod_q.quiet_rifle_teamplayer_enter;
+    }
 
     // Measure d_door along the corridor path to the entry doorway of the target zone.
     float d_door = botquiet::kNoDoorDist;
@@ -1562,7 +1585,7 @@ botstyle::SkillStyleInput style_input_from_v32(const botskill::BotSkillProfile& 
 
 void rebuild_style_v2(int bot_ent, const WeapMetaCache* wm, bool is_akimbo,
                       const weapoptics::LiveOpticOut* opt, std::uint32_t ps_perks0,
-                      std::uint32_t ps_perks1) {
+                      std::uint32_t ps_perks1, int team_id = 0) {
     if (bot_ent < 0 || bot_ent >= static_cast<int>(botbody::kBotBodyMaxSlots)) return;
     botstyle::KitWeaponInput kw{};
     if (wm && wm->valid) {
@@ -1601,8 +1624,10 @@ void rebuild_style_v2(int bot_ent, const WeapMetaCache* wm, bool is_akimbo,
 
     const botstyle::KitCombatProfile kit = botstyle::build_kit_combat_profile(kw);
     const botstyle::SkillStyleInput sk_in = style_input_from_v32(g_profiles[bot_ent].skill_v32);
+    const botstyle::LobbyStyleMod lobby_mod = trace_brain_style_mod_for_team(team_id);
     g_style_v2[bot_ent] = botstyle::compose_combat_style(
-        g_profiles[bot_ent].archetype_id, kit, sk_in, g_is_gremlin_overlay[bot_ent]);
+        g_profiles[bot_ent].archetype_id, kit, sk_in, g_is_gremlin_overlay[bot_ent],
+        current_move_tuning(), lobby_mod.active ? &lobby_mod : nullptr);
     g_profiles[bot_ent].has_style_v2 = true;
     g_profiles[bot_ent].style_v2 = g_style_v2[bot_ent].body;
     g_bot_tact_dials[bot_ent] = bottact::dials_from_style(g_style_v2[bot_ent].tact);
@@ -1614,6 +1639,11 @@ void apply_skill_sheet(botbody::BotProfile& prof, bottact::SkillTactDials* out_d
     const bool sheet_on = (read_dvar_int("bots_skill_sheet", 0) == 1);
     const bool valid_slot = (bot_ent >= 0 && bot_ent < static_cast<int>(botbody::kBotBodyMaxSlots));
 
+    const int slot_team = (valid_slot && eyesg::g_eyes.snap(bot_ent).active)
+        ? eyesg::g_eyes.snap(bot_ent).team : 0;
+    const botstyle::LobbyStyleMod slot_lobby_mod =
+        valid_slot ? trace_brain_style_mod_for_team(slot_team) : botstyle::LobbyStyleMod{};
+
     botnav::hal::SkillProfileInput sp_in{};
     sp_in.skill_sheet_enabled = sheet_on;
     sp_in.sheet               = &g_skill_sheet;
@@ -1622,6 +1652,8 @@ void apply_skill_sheet(botbody::BotProfile& prof, bottact::SkillTactDials* out_d
     sp_in.dvar_aim_error_deg  = g_dvar_aim_error_deg;
     sp_in.is_gremlin_overlay  = valid_slot ? g_is_gremlin_overlay[bot_ent] : false;
     sp_in.compose_style       = valid_slot;
+    sp_in.move_tuning         = current_move_tuning();
+    sp_in.lobby_style_mod     = (valid_slot && slot_lobby_mod.active) ? &slot_lobby_mod : nullptr;
 
     botnav::hal::CombatStyleOut dummy_style{};
     botnav::hal::CombatStyleOut& style_dst = valid_slot ? g_style_v2[bot_ent] : dummy_style;
@@ -1837,7 +1869,28 @@ void refresh_frame_config(int now_ms) {
     if (was_sky_shadow_on && !g_sky_shadow_on) g_sky_route_threats.clear_all();
     // It needs the corridor: without it, nothing says that a bot has arrived.
     g_arrival_crouch_on = g_native_corridor_on && (read_dvar_int("bots_arrival_crouch", 0) != 0);
-    g_ambush_prone_on = g_native_corridor_on && (read_dvar_int("bots_ambush_prone", 0) != 0);
+    {
+        const auto clamp_u8_3 = [](int v) noexcept -> std::uint8_t {
+            return static_cast<std::uint8_t>(v < 0 ? 0 : (v > 3 ? 3 : v));
+        };
+        const std::uint8_t prev_prone_lvl = g_prone_use_level;
+        const std::uint8_t prev_jump_lvl  = g_jumpshot_use_level;
+        const std::uint8_t prev_weave_lvl = g_crouch_weave_level;
+        g_prone_use_level    = clamp_u8_3(read_dvar_int("bots_prone_use", 2));
+        g_jumpshot_use_level = clamp_u8_3(read_dvar_int("bots_jumpshot_use", 2));
+        g_crouch_weave_level = clamp_u8_3(read_dvar_int("bots_crouch_weave", 2));
+        if (prev_prone_lvl != g_prone_use_level ||
+            prev_jump_lvl != g_jumpshot_use_level ||
+            prev_weave_lvl != g_crouch_weave_level) {
+            for (std::uint32_t i = 0; i < botbody::kBotBodyMaxSlots; ++i) ++g_style_v2_gen[i];
+        }
+        const bool was_ambush_prone_on = g_ambush_prone_on;
+        g_ambush_prone_on = g_native_corridor_on && (read_dvar_int("bots_ambush_prone", 0) != 0) &&
+                            (g_prone_use_level > 0u);
+        if ((was_ambush_prone_on && !g_ambush_prone_on) || (prev_prone_lvl > 0u && g_prone_use_level == 0u)) {
+            g_ambush_prone.clear_all();
+        }
+    }
     const bool was_obj_tactics_on = g_obj_tactics_on;
     g_obj_tactics_on = g_native_corridor_on && (read_dvar_int("bots_obj_tactics", 0) != 0);
     if (was_obj_tactics_on && !g_obj_tactics_on) {

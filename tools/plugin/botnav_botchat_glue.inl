@@ -21,6 +21,8 @@
 #include "botnav_banter_queue.hpp"
 #include <functional>
 
+float trace_brain_banter_scale(int team_id = 0);
+
 // Shared guarded random stream used by banter scheduling (included later in this TU).
 namespace rnglue {
 std::string heads_differ();
@@ -476,6 +478,46 @@ Settings decode_settings(vm_value row) {
              int_at(13), float_at(9), float_at(0)},
             int_at(1), int_at(10) != 0, int_at(3) != 0, int_at(4),
             int_at(6) != 0, int_at(7), int_at(12) != 0};
+}
+
+int team_id_from_str(const std::string& team) noexcept {
+    if (team == "axis") return 1;
+    if (team == "allies") return 2;
+    return 0;
+}
+
+// Per-team Lobby Chemistry Rev 2 banter cadence scaling (Siege Blitz 1.15x vs Fortress 0.80x).
+// Strictly OFF when bots_banter==0 or bots_main_chat<=0; neutral 1.0x when bots_brain_chem_v2==0.
+chat_queue::VoiceSettings scaled_voice_for_team(const chat_queue::VoiceSettings& base, const std::string& team) {
+    chat_queue::VoiceSettings v = base;
+    if (!v.enabled || v.volume <= 0.0f) return v;
+    const float raw = trace_brain_banter_scale(team_id_from_str(team));
+    if (raw <= 0.0f) {
+        v.enabled = false;
+        return v;
+    }
+    const float s = (raw < 0.5f) ? 0.5f : ((raw > 1.8f) ? 1.8f : raw);
+    v.chance_scale *= s;
+    if (v.personal_seconds > 0) {
+        v.personal_seconds = static_cast<int>(static_cast<float>(v.personal_seconds) / s + 0.5f);
+        if (v.personal_seconds < 1) v.personal_seconds = 1;
+    }
+    if (v.global_seconds > 0) {
+        v.global_seconds = static_cast<int>(static_cast<float>(v.global_seconds) / s + 0.5f);
+        if (v.global_seconds < 1) v.global_seconds = 1;
+    }
+    return v;
+}
+
+int scaled_crossfire_chance_for_team(const Settings& config, const std::string& team) {
+    if (!config.voice.enabled || config.voice.volume <= 0.0f) return 0;
+    const float raw = trace_brain_banter_scale(team_id_from_str(team));
+    if (raw <= 0.0f) return 0;
+    const float s = (raw < 0.5f) ? 0.5f : ((raw > 1.8f) ? 1.8f : raw);
+    int c = static_cast<int>(static_cast<float>(config.crossfire_chance) * s + 0.5f);
+    if (c < 0) c = 0;
+    if (c > 100) c = 100;
+    return c;
 }
 
 int level_time() { return *reinterpret_cast<const int*>(0x01c6d980); }
@@ -1064,7 +1106,8 @@ struct Session {
                                                      first_addressed ? 100 : 75);
                     if (!offer.event.empty()) {
                         const auto* clock = speaker.speaker.personal_clock ? &*speaker.speaker.personal_clock : nullptr;
-                        offer.delay = banter::reply_wait(offer.delay, level_time(), clock, config.voice.personal_seconds);
+                        const auto sv = scaled_voice_for_team(config.voice, speaker.current.team);
+                        offer.delay = banter::reply_wait(offer.delay, level_time(), clock, sv.personal_seconds);
                         submit(speaker, &subject, nullptr, std::move(offer), subject.name, team_mode, false, {}, true);
                         return answer();
                     }
@@ -1120,7 +1163,10 @@ struct Session {
 
     void crossfire(ActorView speaker, std::string source_event, vm_value script_level, bool team_mode,
                    Settings config, Receipt returned) {
-        if (!config.crossfire || !banter::group_admit(config.crossfire_chance, chatglue::draw)) return returned({});
+        if (!config.crossfire ||
+            !banter::group_admit(scaled_crossfire_chance_for_team(config, speaker.current.team), chatglue::draw)) {
+            return returned({});
+        }
         roster(field(script_level, "players"), Capture::inspect,
                [this, speaker, source_event = std::move(source_event), team_mode, config, returned](ActorViews views) {
             std::erase_if(views, [speaker](const ActorView& view) {
@@ -1369,8 +1415,9 @@ struct Session {
                 if (!actor.bot || !actor.connected) return result(false, "nostore");
                 with_settings([this, actor, event, fill, family, result](Settings config) {
                     const auto now = level_time();
+                    const auto tv = scaled_voice_for_team(config.voice, actor.current.team);
                     const auto line = voice.callout(chatglue::g_table, event, fill, actor.team, family, actor.speaker,
-                                                    config.voice, now, chatglue::draw, &chatglue::g_deck,
+                                                    tv, now, chatglue::draw, &chatglue::g_deck,
                                                     chatglue::bc::fnv1a_seed(actor.name));
                     auto finalize = [this, actor, event, family, config, now, line, result](bool sent) {
                         if (line.offer) {
@@ -1531,7 +1578,8 @@ struct Session {
                 }
             });
         auto deliver = [this, script_level, team_mode, config](chat_queue::Lease selected, ActorView actor) {
-            const auto line = voice.ordinary(chatglue::g_table, selected.request, actor.speaker, config.voice,
+            const auto tv = scaled_voice_for_team(config.voice, actor.current.team);
+            const auto line = voice.ordinary(chatglue::g_table, selected.request, actor.speaker, tv,
                                              level_time(), chatglue::draw, &chatglue::g_deck,
                                              chatglue::bc::fnv1a_seed(actor.name));
             const auto complete = [this, script_level, team_mode, config, selected, actor, line](bool sent) {

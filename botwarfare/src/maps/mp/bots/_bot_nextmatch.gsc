@@ -510,7 +510,7 @@ nm_rows()
 
 	if ( g == "" )
 	{
-		g = "0";
+		g = "" + nm_cur_mode_index();
 	}
 
 	mode = nm_after( nm_get( "g" + g ), 1 );
@@ -623,8 +623,41 @@ nm_rows()
 	self maps\mp\bots\_menu::TrimMenu( "nextmatch", row );
 }
 
+nm_exit_now( mode )
+{
+	if ( isdefined( level.bots_nm_exiting ) )
+	{
+		return;
+	}
+	level.bots_nm_exiting = true;
+	nm_trim_excess_bots();
+	nm_clear_summary_all();
+	host = nm_find_host();
+	if ( isdefined( host ) && isdefined( host.pers ) )
+	{
+		if ( isdefined( host.bot_menu_binding ) && isdefined( host.bot_menu_binding.session ) )
+		{
+			maps\mp\bots\_menu::menu_close( host.bot_menu_binding.session );
+		}
+		host setclientdvars( "ui_opensummary", 0, "bw_ig_open", "0", "bw_nm_open", "0", "bw_nm_changing", "1" );
+		host closepopupmenu();
+		host closeingamemenu();
+		host maps\mp\bots\_menu::menu_clear_host_blur();
+		// Wait ~250 ms (5 server snapshots) so the client closes bots_ingame and bwded.dll's
+		// 100 ms poll loop latches bw_nm_changing=1 (25 s reload grace) before exitlevel(0).
+		wait 0.25;
+	}
+	setdvar( "g_gametype", mode );
+	exitlevel( 0 );
+}
+
 nm_stage_pick( what, g )
 {
+	if ( what == "now" && isdefined( level.bots_nm_exiting ) )
+	{
+		return;
+	}
+
 	if ( nm_get( "when" ) == "after" )
 	{
 		setdvar( "sv_maprotation", nm_get( "s1" ) );
@@ -648,7 +681,7 @@ nm_stage_pick( what, g )
 	nm_set( "s1", getdvar( "sv_maprotation" ) );
 	nm_set( "s2", getdvar( "sv_maprotationcurrent" ) );
 
-	if ( what == "hold_next" || getdvar( "sv_maprotation" ) == "" )
+	if ( what == "hold_next" || ( what == "now" && getdvar( "bw_ded_nonce" ) != "" ) || getdvar( "sv_maprotation" ) == "" )
 	{
 		setdvar( "sv_maprotation", "map " + id );
 		setdvar( "sv_maprotationcurrent", "map " + id );
@@ -686,14 +719,7 @@ nm_stage_pick( what, g )
 
 	if ( what == "now" )
 	{
-		nm_clear_summary_all();
-		host = nm_find_host();
-		if ( isdefined( host ) )
-		{
-			host maps\mp\bots\_menu::menu_clear_host_blur();
-		}
-		setdvar( "g_gametype", nm_get( "cg" ) );
-		exitlevel( 0 );
+		level thread nm_exit_now( nm_get( "cg" ) );
 	}
 }
 
@@ -760,7 +786,7 @@ nm_press( what, arg )
 
 	if ( g == "" )
 	{
-		g = "0";
+		g = "" + nm_cur_mode_index();
 	}
 
 	if ( what == "map" )
@@ -823,6 +849,11 @@ nm_press( what, arg )
 
 	// "now" or "after".  A pick that is already waiting is taken back first: the rotation
 	// is put as it stood, so that a second press never stacks a second map on the first.
+	if ( what == "now" )
+	{
+		m.nm_sure = undefined;
+		self.bots_nm_sure = undefined;
+	}
 	nm_stage_pick( what, g );
 }
 
@@ -1676,6 +1707,7 @@ nm_level()
 		nm_set( "cg", "" );
 		nm_set( "when", "" );
 		nm_set( "pm", "" );
+		nm_set( "pg", "" );
 
 		if ( mode != "" )
 		{
@@ -1702,6 +1734,11 @@ nm_level()
 
 	if ( nm_get( "when" ) == "after" )
 	{
+		host = nm_find_host();
+		if ( isdefined( host ) && isdefined( host.pers ) )
+		{
+			host setclientdvar( "bw_nm_changing", "1" );
+		}
 		setdvar( "g_gametype", nm_get( "cg" ) );
 	}
 }

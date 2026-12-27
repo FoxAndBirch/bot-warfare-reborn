@@ -50,9 +50,11 @@ constexpr int kStanceStand  = 0;
 constexpr int kStanceCrouch = 1;
 
 // Archetype ids (matches botbrain::ArchetypeId).
-constexpr std::uint8_t kArchCoward    = 9u;
-constexpr std::uint8_t kArchLurker    = 14u;
-constexpr std::uint8_t kArchCornerRat = 18u;
+constexpr std::uint8_t kArchTeamplayer = 8u;
+constexpr std::uint8_t kArchCoward     = 9u;
+constexpr std::uint8_t kArchRifleman   = 13u;
+constexpr std::uint8_t kArchLurker     = 14u;
+constexpr std::uint8_t kArchCornerRat  = 18u;
 
 inline bool is_stealth_archetype(std::uint8_t arch) noexcept {
     return arch == kArchCoward || arch == kArchLurker || arch == kArchCornerRat;
@@ -232,6 +234,11 @@ struct StepIn {
     botstyle::TacticalPosStyleSlice style{};
     float habits_0_100 = 50.0f;
     float adoption_roll_0_1 = 0.0f;
+
+    // Lobby Chemistry v2 doorway band & eligibility bias (neutral defaults = 0/false; strictly 0 when !enabled!)
+    float lobby_sprint_band_delta_u      = 0.0f;   // shifts outer sprint-drop distance (clamped [max(180,slice+40), 560])
+    float lobby_ads_pie_band_delta_u     = 0.0f;   // shifts doorway ADS-pie slice distance (clamped [80, 240])
+    bool  lobby_rifle_teamplayer_enter   = false;  // Tactical/Siege Fortress: Rifleman & Teamplayer also quiet-enter
 };
 
 struct StepOut {
@@ -361,6 +368,18 @@ public:
             max_crouch_ms = qa.sd_crouch_max_ms;
 #endif
         }
+        // Lobby Chemistry v2 band deltas (strictly unreachable when !in.enabled).
+        if (std::isfinite(in.lobby_ads_pie_band_delta_u) && in.lobby_ads_pie_band_delta_u != 0.0f) {
+            door_slice_u += in.lobby_ads_pie_band_delta_u;
+            if (door_slice_u < 80.0f) door_slice_u = 80.0f;
+            else if (door_slice_u > 240.0f) door_slice_u = 240.0f;
+        }
+        if (std::isfinite(in.lobby_sprint_band_delta_u) && in.lobby_sprint_band_delta_u != 0.0f) {
+            door_outer_u += in.lobby_sprint_band_delta_u;
+            const float min_outer = (door_slice_u + 40.0f > 180.0f) ? (door_slice_u + 40.0f) : 180.0f;
+            if (door_outer_u < min_outer) door_outer_u = min_outer;
+            else if (door_outer_u > 560.0f) door_outer_u = 560.0f;
+        }
 
         // Eligibility (archetype & posture rules).
         const bool believed_enemy =
@@ -375,6 +394,10 @@ public:
                 return out;
             }
 #endif
+        }
+        if (in.lobby_rifle_teamplayer_enter &&
+            (in.archetype == kArchRifleman || in.archetype == kArchTeamplayer)) {
+            arch_stealth = true;
         }
         const bool stealth_eligible =
             (arch_stealth || in.has_dead_silence) && believed_enemy;

@@ -515,6 +515,17 @@ struct DomInput {
     HumanContext              human{};
     std::array<DomFlag, 3>    flags{};
     float                     greedy_roll_01   = 0.5f;  // deterministic caller roll in [0..1]
+    // Lobby Chemistry v2 per-team Domination 2-cap discipline delta (d-1221-205737-db2d §4.4):
+    // When use_lobby_dom_discipline_delta==true, replaces coarse chemistry switch with exact team delta
+    // (Blitz -0.20, Tac +0.18, PK -0.18, Siege Blitz -0.22, Siege Fortress +0.20; human streak lock still wins!).
+    bool                      use_lobby_dom_discipline_delta = false;
+    float                     lobby_dom_discipline_delta     = 0.0f;
+    // Domination opening home-flag pin: team-spawn consensus neutral flag index
+    // (-1 = legacy per-bot sorting; 0..2 = keep home cappers on pinned flag and B-pushers on nearest != pinned).
+    int8_t                    pinned_home_flag_idx           = -1;
+    // Stable 2-cap defender assignment (default -1 = legacy walk-sorted team_rank parity;
+    // 0..2 = team-stable owned flag index when holding 2 flags and neither is contested).
+    int8_t                    pinned_defend_flag_idx         = -1;
 };
 
 struct DomOut {
@@ -588,10 +599,16 @@ inline DomOut eval_domination_2cap(const DomInput& in) noexcept {
         float discipline = curve3(in.skill.game_sense, 0.15f, 0.68f, 0.96f);
         if (in.skill.is_unc) discipline = std::max(discipline, 0.97f);
 
-        // Anti-stagnation: bold archetypes & Blitz/Powder-Keg occasionally get greedy in Regular lobbies
+        // Anti-stagnation: bold archetypes & lobby chemistry modulate 2-cap discipline
         if (is_bold_archetype(in.archetype_id)) discipline -= 0.18f;
-        if (in.chemistry == CHEM_BLITZ || in.chemistry == CHEM_POWDER_KEG) discipline -= 0.12f;
-        if (in.chemistry == CHEM_TACTICAL || in.chemistry == CHEM_SIEGE) discipline += 0.10f;
+        if (in.use_lobby_dom_discipline_delta) {
+            if (std::isfinite(in.lobby_dom_discipline_delta)) {
+                discipline += clampf(in.lobby_dom_discipline_delta, -0.35f, 0.35f);
+            }
+        } else {
+            if (in.chemistry == CHEM_BLITZ || in.chemistry == CHEM_POWDER_KEG) discipline -= 0.12f;
+            if (in.chemistry == CHEM_TACTICAL || in.chemistry == CHEM_SIEGE) discipline += 0.10f;
+        }
 
         // Human 5+ streak guardrail overrides pub greed so friendly bots don't flip spawns!
         if (out.human_streak_lock) {
@@ -608,15 +625,21 @@ inline DomOut eval_domination_2cap(const DomInput& in) noexcept {
             return out;
         }
 
-        // Defend whichever 2 flags we currently hold (preferring any contested flag, else nearer)
+        // Defend whichever 2 flags we currently hold (preferring any contested flag, else pinned/legacy split)
         out.action = DOM_DEFEND_OWNED_TWO;
         out.third_cap_penalty = -1.0f * discipline;
+        const bool c0 = in.flags[static_cast<size_t>(owned_idx[0])].contested;
+        const bool c1 = in.flags[static_cast<size_t>(owned_idx[1])].contested;
         int def_pick = owned_idx[0];
-        if (in.flags[static_cast<size_t>(owned_idx[1])].contested &&
-            !in.flags[static_cast<size_t>(owned_idx[0])].contested) {
+        if (c1 && !c0) {
             def_pick = owned_idx[1];
-        } else if ((in.team_rank & 1u) != 0u && !in.flags[static_cast<size_t>(owned_idx[0])].contested) {
-            def_pick = owned_idx[1];  // split defenders across both held flags
+        } else if (!c0 && !c1) {
+            if (in.pinned_defend_flag_idx >= 0 && in.pinned_defend_flag_idx < 3 &&
+                in.flags[static_cast<size_t>(in.pinned_defend_flag_idx)].owner_team == in.bot_team) {
+                def_pick = in.pinned_defend_flag_idx;
+            } else if ((in.team_rank & 1u) != 0u) {
+                def_pick = owned_idx[1];  // legacy standalone fallback
+            }
         }
         out.target_flag_idx = static_cast<int8_t>(def_pick);
         return out;
@@ -649,12 +672,27 @@ inline DomOut eval_domination_2cap(const DomInput& in) noexcept {
         const bool take_nearest = (in.team_rank < 2u) ||
                                   (split_iq < 0.30f);  // Rookie clumps more on 1st flag
 #endif
+        const bool pinned_valid = (in.pinned_home_flag_idx >= 0 && in.pinned_home_flag_idx < 3 &&
+                                   in.flags[static_cast<size_t>(in.pinned_home_flag_idx)].owner_team != in.bot_team);
         if (take_nearest) {
             out.action = DOM_CAP_NEAREST_UNOWNED;
-            out.target_flag_idx = static_cast<int8_t>(unowned_idx[0]);
+            out.target_flag_idx = pinned_valid
+                ? in.pinned_home_flag_idx
+                : static_cast<int8_t>(unowned_idx[0]);
         } else {
             out.action = DOM_CONTEST_SECOND_FLAG;
-            out.target_flag_idx = static_cast<int8_t>(unowned_idx[1]);
+            if (pinned_valid) {
+                int second_pick = unowned_idx[0];
+                for (int k = 0; k < unowned_count; ++k) {
+                    if (unowned_idx[k] != static_cast<int>(in.pinned_home_flag_idx)) {
+                        second_pick = unowned_idx[k];
+                        break;
+                    }
+                }
+                out.target_flag_idx = static_cast<int8_t>(second_pick);
+            } else {
+                out.target_flag_idx = static_cast<int8_t>(unowned_idx[1]);
+            }
         }
         return out;
     }

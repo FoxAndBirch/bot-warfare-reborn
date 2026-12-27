@@ -121,6 +121,14 @@ constexpr std::int32_t kStallDirCooldownMs = 1500;  // cooldown on the blocked u
 constexpr float kStallBlockCos = 0.45f;             // ~63 deg cone (covers full +/-30 deg same-side turn; never opposite side)
 constexpr float kStallClearDistU = 32.0f;           // moving away from stall point clears local obstacle cone
 
+// Combat Movement Tuning Rev 4 Section 3.4B: in-fight duck & weave (crouch-strafe evasion).
+constexpr float kCrouchWeaveMinDistU = 140.0f;
+constexpr float kCrouchWeaveMaxDistU = 1050.0f;
+constexpr std::int32_t kCrouchWeaveMinHoldMs = 300;
+constexpr std::int32_t kCrouchWeaveCdMs = 1100;
+constexpr std::int32_t kCrouchWeaveSlowCdMs = 1400;     // Casual / Unc (!sync_reversal)
+constexpr std::int32_t kCrouchWeaveHitWindowMs = 250;
+
 struct V3 {
     float x = 0.0f;
     float y = 0.0f;
@@ -298,6 +306,9 @@ struct In {
     bool stance_ready = true;          // Stage B fix: false during kVisOrientOnly so stance_rolled isn't burned early
     bool hold_launcher_settle = false; // hold still standing (no strafe/kAdvance/jumpshot) while launcher settles
     bool cover_duck_active = false;    // Believable Shooting #4: real-bullet hit >1000 u in open -> bias toward cover_tuck_pos
+    // Combat Movement Tuning Rev 4 Section 3.4B (default-safe = exact legacy / WaW T4 behavior).
+    bool crouch_weave_enabled = false; // bots_crouch_weave > 0 && bots_fight_stance > 0
+    bool jumpshot_active = false;      // live trigger_fight_jumpshot || fight_jump_air_now (not latched kJumpShot!)
 };
 
 enum class Choice : std::uint32_t { kNotMine = 0u, kAdvance = 1u, kStep = 2u, kHold = 3u };
@@ -317,6 +328,7 @@ struct Out {
     bool peek_pop_tuck_active = false;
     bool bolt_weave_active = false;
     bool hipfire_stride_active = false;
+    bool crouch_weave_active = false;  // Rev 4: in-fight duck & weave dip active this tick
 };
 
 enum class End : std::uint32_t { kLostSight = 0u, kNoTarget = 1u, kProtected = 2u, kGone = 3u, kOff = 4u };
@@ -541,6 +553,15 @@ private:
         bool peek_tuck_step = false;
         bool bolt_weave_step = false;
 
+        // Rev 4: in-fight duck & weave state (idle when crouch_weave_enabled == false)
+        bool crouch_weave_active = false;
+        std::int32_t crouch_weave_until_ms = 0;
+        std::int32_t crouch_weave_cd_until_ms = 0;
+        std::int32_t crouch_weave_pending_at_ms = -1;
+        std::int32_t crouch_weave_last_hit_ms = -100000;
+        std::uint8_t crouch_weave_dips_used = 0u;
+        bool crouch_weave_reversed_this_tick = false;
+
         FightRow row{};
     };
 
@@ -584,15 +605,23 @@ private:
     }
 
     // Current expected sideways speed cap (u/s), normalized for weapon class, ADS, and stance.
-    static float effective_side_speed(const In& in) noexcept {
+    // Rev 4 Fix R2-#8: when crouch_weave_active is true while in.stance == 0 (transition ticks),
+    // normalize speed by 0.65x crouched stance so BOTH stall_exp_u and step_until_ms never false-stall!
+    static float effective_side_speed(const In& in, bool crouch_weave_active = false) noexcept {
 #ifndef LEGS_MUTANT_STALL_IGNORES_ADS
         const float ads = std::isfinite(in.ads_frac) ? std::clamp(in.ads_frac, 0.0f, 1.0f) : 0.0f;
 #else
         const float ads = 0.0f;
 #endif
 #ifndef LEGS_MUTANT_STALL_IGNORES_STANCE
-        const std::uint8_t st = in.stance;
+#ifndef LEGS_MUTANT_CROUCH_WEAVE_STALL_UNNORMALIZED
+        const std::uint8_t st = (crouch_weave_active && in.stance == 0u) ? 1u : in.stance;
 #else
+        (void)crouch_weave_active;
+        const std::uint8_t st = in.stance;
+#endif
+#else
+        (void)crouch_weave_active;
         const std::uint8_t st = 0u;
 #endif
         if (std::isfinite(in.walk_speed_u) && in.walk_speed_u > 0.0f) {
@@ -635,7 +664,7 @@ private:
             s.stall_grace_ms += s.tick_dt_ms;
             return false;
         }
-        const float cap = (std::max)(effective_side_speed(in), kStallMinUps);
+        const float cap = (std::max)(effective_side_speed(in, s.crouch_weave_active), kStallMinUps);
         const float slope = (s.tick_dz > 0.5f * s.tick_dxy) ? 0.75f : 1.0f;
         s.stall_exp_u += cap * (static_cast<float>(s.tick_dt_ms) * 0.001f) * slope;
         s.stall_active_ms += s.tick_dt_ms;
@@ -756,8 +785,8 @@ private:
 
         Out out{};
         out.no_sprint = true;
+        const float target_d = flat_dist(in.origin, in.seen_at);
         if (in.style_enabled) {
-            const float target_d = flat_dist(in.origin, in.seen_at);
             if (in.style.hipfire_stride_enabled && in.style.hipfire_stride_max_u > 0.0f &&
                 target_d <= in.style.hipfire_stride_max_u) {
                 out.hipfire_stride_active = true;
@@ -770,6 +799,8 @@ private:
             s.stepping = false;
             s.peek_tuck_step = false;
             s.bolt_weave_step = false;
+            s.crouch_weave_active = false;
+            s.crouch_weave_pending_at_ms = -1;
             return out;
         }
 #ifndef LEGS_MUTANT_LAUNCHER_SETTLE_WALKS
@@ -783,12 +814,16 @@ private:
             s.stepping = false;
             s.peek_tuck_step = false;
             s.bolt_weave_step = false;
+            s.crouch_weave_active = false;
+            s.crouch_weave_pending_at_ms = -1;
             return out;
         }
 #endif
         if (s.mode == Mode::kAdvance) {
             out.choice = Choice::kAdvance;
             out.corridor_walks = true;
+            s.crouch_weave_active = false;
+            s.crouch_weave_pending_at_ms = -1;
 #ifndef LEGS_MUTANT_ADVANCE_KEEPS_QUIET
             out.gave_back = s.walked;
             s.walked = false;
@@ -816,12 +851,113 @@ private:
                 s.peek_tuck_step = false;
                 s.bolt_weave_step = false;
             }
+            out.crouch_weave_active = update_crouch_weave(s, in, target_d, out.fight_stance);
         } else {
             out.choice = Choice::kHold;
             s.peek_tuck_step = false;
             s.bolt_weave_step = false;
+            s.crouch_weave_active = false;
+            s.crouch_weave_pending_at_ms = -1;
         }
         return out;
+    }
+
+    // Combat Movement Tuning Rev 4 Section 3.4B: reversal-synced & hit-flinch duck-and-weave.
+    // Fast-returns with zero RNG consumption when crouch_weave_enabled == false.
+    static bool update_crouch_weave(Slot& s, const In& in, float target_dist_u, FightStance fs) noexcept {
+        if (!in.crouch_weave_enabled) {
+            s.crouch_weave_active = false;
+            s.crouch_weave_pending_at_ms = -1;
+            return false;
+        }
+        const std::int32_t cd_ms =
+            in.style.crouch_weave_sync_reversal ? kCrouchWeaveCdMs : kCrouchWeaveSlowCdMs;
+        const bool jump_suppress =
+#ifdef LEGS_MUTANT_CROUCH_WEAVE_STARVED_BY_JUMPSHOT
+            in.jumpshot_active || (fs == FightStance::kJumpShot);
+#else
+            in.jumpshot_active;
+#endif
+        const bool suppressed =
+            !in.style_enabled ||
+            s.mode != Mode::kFightOn ||
+            fs == FightStance::kCrouchPlant ||
+            in.dropshot_active ||
+            jump_suppress ||
+            in.hold_launcher_settle ||
+            target_dist_u < kCrouchWeaveMinDistU ||
+            target_dist_u > kCrouchWeaveMaxDistU ||
+            in.style.crouch_weave_chance <= 0.0f ||
+            in.style.crouch_weave_max_dips == 0u;
+        if (suppressed) {
+            if (s.crouch_weave_active) {
+                s.crouch_weave_active = false;
+                s.crouch_weave_cd_until_ms = in.now_ms + cd_ms;
+            }
+            s.crouch_weave_pending_at_ms = -1;
+            return false;
+        }
+        if (s.crouch_weave_active) {
+            if (in.now_ms >= s.crouch_weave_until_ms) {
+                s.crouch_weave_active = false;
+                s.crouch_weave_cd_until_ms = in.now_ms + cd_ms;
+            }
+            return s.crouch_weave_active;
+        }
+        const std::uint8_t max_dips = (std::min)(in.style.crouch_weave_max_dips, static_cast<std::uint8_t>(2u));
+        if (s.crouch_weave_dips_used >= max_dips || in.now_ms < s.crouch_weave_cd_until_ms) {
+            s.crouch_weave_pending_at_ms = -1;
+            return false;
+        }
+
+        auto start_dip = [&]() noexcept {
+            const std::int32_t hmin =
+                (std::max)(kCrouchWeaveMinHoldMs, static_cast<std::int32_t>(in.style.crouch_weave_hold_min_ms));
+            const std::int32_t hmax =
+                (std::max)(hmin, static_cast<std::int32_t>(in.style.crouch_weave_hold_max_ms));
+            const std::int32_t hold_ms =
+                hmin + static_cast<std::int32_t>(roll(s) * static_cast<float>((hmax - hmin) + 1));
+            s.crouch_weave_active = true;
+            s.crouch_weave_until_ms = in.now_ms + hold_ms;
+            ++s.crouch_weave_dips_used;
+#ifndef LEGS_MUTANT_CROUCH_WEAVE_STALL_UNNORMALIZED
+            if (s.stepping && in.stance == 0u && s.step_until_ms > in.now_ms) {
+                const std::int32_t rem_ms = s.step_until_ms - in.now_ms;
+                const std::int32_t overlap_ms = (std::min)(rem_ms, hold_ms);
+                s.step_until_ms += static_cast<std::int32_t>(static_cast<float>(overlap_ms) * (1.0f / 0.65f - 1.0f) + 0.5f);
+            }
+#endif
+        };
+
+        if (s.crouch_weave_pending_at_ms >= 0) {
+            if (in.now_ms >= s.crouch_weave_pending_at_ms) {
+                s.crouch_weave_pending_at_ms = -1;
+                start_dip();
+                return true;
+            }
+            return false;
+        }
+        if (in.style.crouch_weave_sync_reversal && s.crouch_weave_reversed_this_tick) {
+            if (roll(s) < in.style.crouch_weave_chance) {
+                start_dip();
+                return true;
+            }
+        }
+        const bool fresh_hit = in.hit_ms > s.crouch_weave_last_hit_ms &&
+                               in.now_ms >= in.hit_ms &&
+                               (in.now_ms - in.hit_ms) <= kCrouchWeaveHitWindowMs;
+        if (fresh_hit) {
+            s.crouch_weave_last_hit_ms = in.hit_ms;
+            if (roll(s) < in.style.crouch_weave_chance) {
+                if (in.style.crouch_weave_delay_ms > 0) {
+                    s.crouch_weave_pending_at_ms = in.now_ms + static_cast<std::int32_t>(in.style.crouch_weave_delay_ms);
+                    return false;
+                }
+                start_dip();
+                return true;
+            }
+        }
+        return false;
     }
 
     // Archetype & Weapon Expression v2.0 in-fight stance (bots_fight_stance):
@@ -879,6 +1015,7 @@ private:
     // Is there a step to walk now?
     template <class FloorFn, class JoinedFn>
     static bool sidestep(Slot& s, const In& in, FloorFn& floor_at, JoinedFn& joined, Counters& c) {
+        s.crouch_weave_reversed_this_tick = false;
 #ifdef LEGS_MUTANT_STYLE_IGNORES_POSTURE
         bool use_style = false;
 #else
@@ -979,7 +1116,7 @@ private:
                 s.stall_exp_u = 0.0f;
                 s.stall_active_ms = 0;
                 s.stall_grace_ms = 0;
-                const float ups = (std::max)(effective_side_speed(in), kStallMinUps);
+                const float ups = (std::max)(effective_side_speed(in, s.crouch_weave_active), kStallMinUps);
                 s.step_until_ms = in.now_ms + static_cast<std::int32_t>(kTimeFactor * 1000.0f * tlen / ups);
                 ++s.row.steps;
                 ++c.steps;
@@ -1010,7 +1147,7 @@ private:
                     s.stall_exp_u = 0.0f;
                     s.stall_active_ms = 0;
                     s.stall_grace_ms = 0;
-                    const float ups = (std::max)(effective_side_speed(in), kStallMinUps);
+                    const float ups = (std::max)(effective_side_speed(in, s.crouch_weave_active), kStallMinUps);
                     s.step_until_ms = in.now_ms + static_cast<std::int32_t>(kTimeFactor * 1000.0f * step_u / ups);
                     ++s.row.steps;
                     ++c.steps;
@@ -1094,8 +1231,11 @@ private:
                 s.stall_exp_u = 0.0f;
                 s.stall_active_ms = 0;
                 s.stall_grace_ms = 0;
-                const float ups = (std::max)(effective_side_speed(in), kStallMinUps);
+                const float ups = (std::max)(effective_side_speed(in, s.crouch_weave_active), kStallMinUps);
                 s.step_until_ms = in.now_ms + static_cast<std::int32_t>(kTimeFactor * 1000.0f * lengths[k] / ups);
+                if (s.last_side != 0.0f && (to_side * s.last_side) < 0.0f) {
+                    s.crouch_weave_reversed_this_tick = true;
+                }
                 s.last_side = to_side;
                 ++s.row.steps;
                 ++c.steps;

@@ -49,7 +49,8 @@ struct PersonMeta {
     float weight;
     float talk;
     const char* voice_pool;
-    std::uint8_t unique_cap;  // 1 = at most one per match (streamer / actualbot), 0 = unlimited
+    std::uint8_t unique_cap;  // 1 = max_alive == 1 wildcard/cameo, 0 = unlimited
+    std::uint8_t adapts;      // 0..100 willingness to counter-switch loadouts (_bot_personality.gsc)
 };
 
 // Name-lean / name-deny row generated straight from _bot_personality.gsc::build_name_leans().
@@ -330,9 +331,132 @@ inline ScriptV32Block script_values_legacy_skill(int bots_skill, std::size_t per
 constexpr std::size_t kArchetypeCount = sizeof(kPersonScripts) / sizeof(kPersonScripts[0]);
 constexpr int kPersonaMaxClients = botnav::hal::GameTraits::kMaxClients;
 
-constexpr std::uint32_t kPersonaFlagDisableNameLeans = 1u << 0;
-constexpr std::uint32_t kPersonaFlagUncRoster        = 1u << 1;
-constexpr std::uint32_t kPersonaFlagDisableFemboy    = 1u << 2;
+constexpr std::uint32_t kPersonaFlagDisableNameLeans   = 1u << 0;
+constexpr std::uint32_t kPersonaFlagUncRoster          = 1u << 1;
+constexpr std::uint32_t kPersonaFlagDisableFemboy      = 1u << 2;
+constexpr std::uint32_t kPersonaFlagPreserveIfAssigned = 1u << 3;
+
+// Canonical MW3 _bot_personality.gsc roster predicates (shared by MW3 & WaW).
+inline bool is_femboy_name(std::string_view bot_name) noexcept {
+    // Exact parity with MW3 _bot_personality.gsc::bot_is_femboy_name()
+    if (bot_name.empty()) return false;
+    char low[64]{};
+    const std::size_t n = (bot_name.size() < 63u) ? bot_name.size() : 63u;
+    for (std::size_t i = 0u; i < n; ++i) {
+        low[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(bot_name[i])));
+    }
+    const std::string_view s(low, n);
+    return s.find("uwu") != std::string_view::npos ||
+           s.find("owo") != std::string_view::npos ||
+           s.find("nya") != std::string_view::npos ||
+           s.find("fox") != std::string_view::npos ||
+           s.find("cat") != std::string_view::npos ||
+           s.find("_boy") != std::string_view::npos ||
+           s.find("nasenbluten") != std::string_view::npos;
+}
+
+inline constexpr bool is_tdm_hard_camper(std::size_t arch_id) noexcept {
+    // camper (1), sniper (2), coward (9), rat (18)
+    return arch_id == 1u || arch_id == 2u || arch_id == 9u || arch_id == 18u;
+}
+
+inline constexpr bool is_cameo_archetype(std::size_t arch_id) noexcept {
+    // bot (7), streamer (11), femboy (19): strictly <= 1 at ALL lobby sizes & chemistries.
+    return arch_id == 7u || arch_id == 11u || arch_id == 19u;
+}
+
+// Non-cameo wildcards eligible for +1 Heavy Theme cap lift (d-1221-205737-db2d):
+// quickscoper(3), rambo(5), coward(9), loudmouth(10), gremlin(12), rat(18).
+// Cameos (bot=7, streamer=11, femboy=19) are STRICTLY NEVER lifted!
+inline constexpr std::uint32_t kThemeLiftableWildcardMask =
+    (1u << 3u) | (1u << 5u) | (1u << 9u) | (1u << 10u) | (1u << 12u) | (1u << 18u);
+
+inline constexpr bool persona_is_unc_battledad(std::size_t arch_id) noexcept {
+    // Exact parity with _bot_personality.gsc::bot_is_unc_battledad()
+    switch (arch_id) {
+        case 1u:   // camper
+        case 2u:   // sniper
+        case 4u:   // demolitionist
+        case 8u:   // teamplayer
+        case 13u:  // rifleman
+        case 14u:  // lurker
+        case 15u:  // pointman
+        case 16u:  // heavy
+        case 17u:  // marksman
+        case 18u:  // rat
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline constexpr bool persona_is_unc_excluded(std::size_t arch_id) noexcept {
+    // Exact parity with _bot_personality.gsc::bot_is_unc_excluded()
+    switch (arch_id) {
+        case 3u:   // quickscoper
+        case 5u:   // rambo
+        case 6u:   // sweat
+        case 7u:   // bot
+        case 11u:  // streamer
+        case 12u:  // gremlin
+        case 19u:  // femboy
+            return true;
+        default:
+            return false;
+    }
+}
+
+inline constexpr int persona_unc_roster_weight(std::size_t arch_id, bool unc_roster) noexcept {
+    if (arch_id >= kArchetypeCount) return 0;
+    if (!unc_roster) return 1;
+    if (persona_is_unc_excluded(arch_id)) return 0;
+    return persona_is_unc_battledad(arch_id) ? 4 : 1;
+}
+
+inline constexpr bool in_persona_pool(int persona_pool_mode, std::size_t arch_id) noexcept {
+    if (arch_id >= kArchetypeCount) return false;
+    switch (persona_pool_mode) {
+        case 1:  // Balanced
+            return arch_id == 13u || arch_id == 8u || arch_id == 15u || arch_id == 16u;
+        case 2:  // Aggressive
+            return arch_id == 0u || arch_id == 15u || arch_id == 6u || arch_id == 4u || arch_id == 5u;
+        case 3:  // Tactical
+            return arch_id == 14u || arch_id == 17u || arch_id == 2u || arch_id == 8u || arch_id == 1u;
+        case 4:  // Off (uniform Rifleman)
+            return arch_id == 13u;
+        default: // 0=Full Mix, 5=All Same (uses force_arch)
+            return true;
+    }
+}
+
+inline constexpr std::uint32_t effective_unique_cap(std::size_t arch_id, int team_size, int chemistry_id,
+                                                    std::uint32_t theme_lifted_mask = 0u) noexcept {
+    if (arch_id >= kArchetypeCount) return 0u;
+    const std::uint32_t base = kPersonMeta[arch_id].unique_cap;
+    if (base == 0u) return 0u;
+    if (is_cameo_archetype(arch_id)) return 1u;  // NEVER lift streamer(11), bot(7), or femboy(19)!
+    std::uint32_t cap = (team_size > 9) ? 2u : 1u;
+    if (chemistry_id == 3) {  // CHEM_POWDER_KEG_RIVALRY
+        cap *= 2u;            // 1 -> 2 on <=9v9, 2 -> 4 on >9v9
+    }
+    if ((theme_lifted_mask & kThemeLiftableWildcardMask & (1u << static_cast<unsigned>(arch_id))) != 0u) {
+        cap += 1u;            // +1 Heavy Theme cap lift on non-cameo wildcards only
+    }
+    return cap;
+}
+
+inline constexpr std::uint32_t tdm_hard_camper_cap(int team_size, int override_cap = 0) noexcept {
+    if (override_cap > 0) {
+        if (override_cap < 1) return 1u;
+        if (override_cap > 3) return 3u;
+        return static_cast<std::uint32_t>(override_cap);
+    }
+    if (team_size > 9) {
+        const std::uint32_t scaled = static_cast<std::uint32_t>(team_size / 4);
+        return (scaled > 2u) ? scaled : 2u;
+    }
+    return 2u;
+}
 
 enum class MoodId : std::int32_t {
     kNeutral = 0,
@@ -407,8 +531,25 @@ inline std::array<float, kArchetypeCount> eval_name_leans(std::string_view bot_n
     return mult;
 }
 
+struct PersonaAssignIn {
+    int slot = -1;
+    std::string_view bot_name{};
+    int diff_preset = static_cast<int>(PresetId::kRegular);
+    std::string_view force_arch{};
+    std::uint32_t flags = 0u;
+    int team_id = 0;                       // 0 = none/FFA, 1 = axis, 2 = allies
+    int team_size = 0;                     // 0 = default 6v6/9v9; >9 scales caps proportionally (20-32p WaW)
+    bool is_tdm_mode = false;              // war / tdm hard-camper cap
+    int chemistry_id = 0;                  // 0..4 (3 = CHEM_POWDER_KEG_RIVALRY)
+    const float* chem_mults_20 = nullptr;  // optional 20-float array from BrainEngine::chemistry_weight_mult
+    int persona_pool_mode = 0;             // 0=Full Mix, 1=Balanced, 2=Aggressive, 3=Tactical, 4=Off, 5=All Same
+    int tdm_camper_cap = 0;                // 0 = proportional default; 1/2/3 = explicit team TDM hard-camper cap override
+    std::uint32_t theme_lifted_mask = 0u;  // +1 unique_cap lift on non-cameo wildcards ONLY (NEVER streamer/bot/femboy)
+};
+
 struct PersonaSlotState {
     bool assigned = false;
+    bool forced = false;
     std::uint8_t archetype_id = 13u;         // Rifleman default
     std::uint8_t effective_arch_id = 13u;    // Gremlin rolls a real non-Gremlin archetype per life
     PresetId preset = PresetId::kRegular;
@@ -416,6 +557,15 @@ struct PersonaSlotState {
     std::int32_t kill_streak = 0;
     std::int32_t death_streak = 0;
     std::uint32_t life_rolls = 0u;
+    int team_id = 0;                         // 0=none/FFA, 1=axis, 2=allies
+    int persona_pool_mode = 0;
+    std::uint32_t last_flags = 0u;
+    int last_chemistry_id = 0;
+    int last_tdm_camper_cap = 0;
+    std::uint32_t last_theme_lifted_mask = 0u;
+    bool has_chem_mults = false;
+    std::array<float, kArchetypeCount> last_chem_mults{};
+    char bot_name[64] = {};
     BotSkillProfile skill_profile{};
     ScriptV32Block evaluated{};
 };
@@ -432,26 +582,44 @@ struct PersonaAssignOut {
 
 class PersonaManager {
 public:
+    // Legacy 4-arg MW3 overload: delegates with 0 extra next_u32() draws (femboy_pct = 100 or 0 short-circuits),
+    // preserving exact MW3 PRNG stream bit-identity and is_femboy_name() gating.
     void reset_match(std::uint32_t seed = 0x5A17C0DEu, int streamer_pct = 50, int actualbot_pct = 50,
                      bool allow_femboy = true) noexcept {
-        rng_ = (seed != 0u) ? seed : 0x5A17C0DEu;
-        slots_.fill(PersonaSlotState{});
-        arch_counts_.fill(0u);
-        allow_streamer_ = (streamer_pct > 0) && (static_cast<int>(next_u32() % 100u) < streamer_pct);
-        allow_actualbot_ = (actualbot_pct > 0) && (static_cast<int>(next_u32() % 100u) < actualbot_pct);
-        allow_femboy_ = allow_femboy;
+        reset_match_impl(seed, streamer_pct, actualbot_pct, allow_femboy ? 100 : 0,
+                         /*require_femboy_name=*/true, /*allow_femboy_hard=*/allow_femboy);
     }
 
+    // 5-arg overload (WaW & percentage-rolled Femboy cameos): separates random cameo coin (coin_femboy_) from
+    // hard ban (allow_femboy_hard_ / kPersonaFlagDisableFemboy) so explicit force_arch="femboy" stays deterministic
+    // even when femboy_pct == 0 or the random coin missed. Short-circuits <=0 / >=100 with 0 extra PRNG draws.
+    void reset_match(std::uint32_t seed, int streamer_pct, int actualbot_pct, int femboy_pct,
+                     bool require_femboy_name = true) noexcept {
+        reset_match_impl(seed, streamer_pct, actualbot_pct, femboy_pct,
+                         require_femboy_name, /*allow_femboy_hard=*/true);
+    }
+
+    // Backward-compatible thin wrapper for existing callers (untouched botnav_t4_plugin.cpp / tests).
     PersonaAssignOut assign(int slot, std::string_view bot_name, int diff_preset,
                             std::string_view force_arch, std::uint32_t flags) noexcept {
+        PersonaAssignIn in{};
+        in.slot = slot;
+        in.bot_name = bot_name;
+        in.diff_preset = diff_preset;
+        in.force_arch = force_arch;
+        in.flags = flags;
+        return assign(in);
+    }
+
+    PersonaAssignOut assign(const PersonaAssignIn& in) noexcept {
         PersonaAssignOut out{};
-        out.preset = sanitize_preset_id(diff_preset);
+        out.preset = sanitize_preset_id(in.diff_preset);
         out.skill_profile = profile_for_preset(out.preset);
-        if ((flags & kPersonaFlagUncRoster) != 0u) {
+        if ((in.flags & kPersonaFlagUncRoster) != 0u) {
             out.skill_profile.unc_roster = true;
         }
 
-        if (slot < 0 || slot >= kPersonaMaxClients) {
+        if (in.slot < 0 || in.slot >= kPersonaMaxClients) {
             // Known-bad slot: return safe Rifleman default with ok=false and zero UB.
             out.ok = false;
             out.archetype_id = 13u;
@@ -461,36 +629,106 @@ public:
             return out;
         }
 
-        auto& st = slots_[static_cast<std::size_t>(slot)];
+        auto& st = slots_[static_cast<std::size_t>(in.slot)];
+        const bool hard_ban_femboy = !allow_femboy_hard_ || ((in.flags & kPersonaFlagDisableFemboy) != 0u);
+        const int sanitized_team = (in.team_id == 1 || in.team_id == 2) ? in.team_id : 0;
+
+        int forced_picked = -1;
+        if (!in.force_arch.empty()) {
+            forced_picked = find_archetype_by_name(in.force_arch);
+            if (hard_ban_femboy && forced_picked == 19) forced_picked = 13;  // Remap femboy -> rifleman only on hard ban
+        }
+
+        // Round-2+ hydrate-without-reroll (kPersonaFlagPreserveIfAssigned):
+        // Preserve existing assignment verbatim when same bot_name (or generic bot<digits> hydrating
+        // to/from its real WW2 name) and no diff/pool/force/unc change; if team changed on TDM,
+        // still enforce_team_cap() cleanly.
+        const std::string_view prev_name(st.bot_name);
+        const bool prev_generic = is_generic_bot_name(prev_name);
+        const bool in_generic = is_generic_bot_name(in.bot_name);
+        const bool name_compatible =
+            slot_name_matches(st.bot_name, in.bot_name) ||
+            (prev_generic && !in.bot_name.empty()) ||
+            (in_generic && !prev_generic);
+        if ((in.flags & kPersonaFlagPreserveIfAssigned) != 0u && st.assigned &&
+            name_compatible &&
+            st.preset == out.preset &&
+            st.persona_pool_mode == in.persona_pool_mode &&
+            st.skill_profile.unc_roster == out.skill_profile.unc_roster &&
+            !(hard_ban_femboy && st.archetype_id == 19u)) {
+            const bool force_matches =
+                in.force_arch.empty()
+                    ? true
+                    : (forced_picked >= 0 && st.forced && st.archetype_id == static_cast<std::uint8_t>(forced_picked));
+            if (force_matches) {
+                if (prev_generic && !in_generic) {
+                    store_slot_name(st.bot_name, in.bot_name);
+                }
+                st.last_chemistry_id = in.chemistry_id;
+                st.last_tdm_camper_cap = in.tdm_camper_cap;
+                st.last_theme_lifted_mask = in.theme_lifted_mask;
+                st.last_flags = in.flags & ~kPersonaFlagPreserveIfAssigned;
+                if (in.chem_mults_20 != nullptr) {
+                    st.has_chem_mults = true;
+                    for (std::size_t i = 0u; i < kArchetypeCount; ++i) st.last_chem_mults[i] = in.chem_mults_20[i];
+                }
+                if (sanitized_team != st.team_id) {
+                    (void)enforce_team_cap(in.slot, sanitized_team, in.team_size, in.is_tdm_mode, in.tdm_camper_cap);
+                }
+                out.ok = true;
+                out.archetype_id = st.archetype_id;
+                out.effective_arch_id = st.effective_arch_id;
+                out.preset = st.preset;
+                out.voice_pool = kPersonMeta[st.archetype_id].voice_pool;
+                out.skill_profile = st.skill_profile;
+                out.evaluated = st.evaluated;
+                return out;
+            }
+        }
+
         if (st.assigned && st.archetype_id < kArchetypeCount && arch_counts_[st.archetype_id] > 0u) {
             --arch_counts_[st.archetype_id];
         }
 
-        const bool no_femboy = !allow_femboy_ || ((flags & kPersonaFlagDisableFemboy) != 0u);
-
-        int picked = -1;
-        if (!force_arch.empty()) {
-            picked = find_archetype_by_name(force_arch);
-            if (no_femboy && picked == 19) picked = 13;  // Remap femboy -> rifleman when disabled
-        }
+        const bool is_forced = (forced_picked >= 0);
+        int picked = forced_picked;
         if (picked < 0) {
-            const bool use_leans = ((flags & kPersonaFlagDisableNameLeans) == 0u) && !bot_name.empty();
-            const auto mults = eval_name_leans(bot_name, use_leans);
+            const bool use_leans = ((in.flags & kPersonaFlagDisableNameLeans) == 0u) && !in.bot_name.empty();
+            const auto mults = eval_name_leans(in.bot_name, use_leans);
+            const std::uint32_t tdm_cap = tdm_hard_camper_cap(in.team_size, in.tdm_camper_cap);
+            const bool tdm_cap_hit = in.is_tdm_mode && (sanitized_team == 1 || sanitized_team == 2) &&
+                                     (team_hard_camper_count(sanitized_team, in.slot) >= tdm_cap);
+
             std::array<float, kArchetypeCount> weights{};
             float total = 0.0f;
+            const bool femboy_name_ok = is_femboy_name(in.bot_name);
             for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
-                if (no_femboy && i == 19u) continue;  // Zero femboy weight regardless of name leans
-                float w = kPersonMeta[i].weight * mults[i];
-                if (w <= 0.0f) continue;
-                // Unique archetype caps (Streamer / ActualBot max 1 per match + match roll gate)
-                if (kPersonMeta[i].unique_cap > 0u) {
-                    if (arch_counts_[i] >= kPersonMeta[i].unique_cap) continue;
-                    if (std::strcmp(kPersonMeta[i].name, "streamer") == 0 && !allow_streamer_) continue;
-                    if (std::strcmp(kPersonMeta[i].name, "bot") == 0 && !allow_actualbot_) continue;
+                if (i == 19u && (hard_ban_femboy || !coin_femboy_ || (require_femboy_name_ && !femboy_name_ok))) {
+                    continue;
                 }
-                const int unc_w = unc_roster_weight(i, out.skill_profile.unc_roster);
+                if (!in_persona_pool(in.persona_pool_mode, i)) continue;
+                // Actual Bot skill cap: block auto-roll when preset > Regular (> 2); explicit force_arch bypasses.
+                if (i == 7u && static_cast<int>(out.preset) > static_cast<int>(PresetId::kRegular)) continue;
+                // Match-level cameo coin gates
+                if (i == 11u && !allow_streamer_) continue;
+                if (i == 7u && !allow_actualbot_) continue;
+                // Wildcard & cameo unique caps (proportional >9v9 + Powder-Keg 2x + Heavy Theme +1 lift for non-cameos)
+                const std::uint32_t ucap = effective_unique_cap(i, in.team_size, in.chemistry_id, in.theme_lifted_mask);
+                if (ucap > 0u && arch_counts_[i] >= ucap) continue;
+                // TDM per-team hard-camper cap
+                if (tdm_cap_hit && is_tdm_hard_camper(i)) continue;
+                // Per-bot Unc roster filter (4x battledad, 0x zoomer/bot/sweat)
+                const int unc_w = persona_unc_roster_weight(i, out.skill_profile.unc_roster);
                 if (unc_w <= 0) continue;
-                w *= static_cast<float>(unc_w);
+
+                float w = kPersonMeta[i].weight * mults[i] * static_cast<float>(unc_w);
+                if (i == 19u && !require_femboy_name_ && coin_femboy_ && arch_counts_[19] == 0u) {
+                    w *= 6.0f;
+                }
+                if (in.chem_mults_20 != nullptr && in.chem_mults_20[i] > 0.0f) {
+                    w *= in.chem_mults_20[i];
+                }
+                if (w <= 0.0f) continue;
                 weights[i] = w;
                 total += w;
             }
@@ -506,35 +744,56 @@ public:
                     }
                 }
             }
-            if (picked < 0) picked = 13;  // Rifleman safe fallback
+            if (picked < 0) {
+                // Safe pool-aware fallback if every weighted candidate was denied
+                for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
+                    if (i == 19u && (hard_ban_femboy || !coin_femboy_ || (require_femboy_name_ && !femboy_name_ok))) {
+                        continue;
+                    }
+                    if (!in_persona_pool(in.persona_pool_mode, i)) continue;
+                    if (tdm_cap_hit && is_tdm_hard_camper(i)) continue;
+                    if (persona_unc_roster_weight(i, out.skill_profile.unc_roster) <= 0) continue;
+                    picked = static_cast<int>(i);
+                    break;
+                }
+                if (picked < 0) picked = 13;  // Rifleman safe fallback
+            }
         }
 
         const auto arch_u = static_cast<std::uint8_t>(picked);
         ++arch_counts_[arch_u];
 
-        // Native Gremlin (id 12) rolls a real non-Gremlin roster archetype for this life
-        // (and excludes id 19 femboy when disabled).
-        std::uint8_t eff_u = arch_u;
-        if (arch_u == 12u) {
-            if (no_femboy && kArchetypeCount > 2u) {
-                const std::uint32_t pick = next_u32() % static_cast<std::uint32_t>(kArchetypeCount - 2u);
-                eff_u = static_cast<std::uint8_t>((pick >= 12u) ? (pick + 1u) : pick);
-                if (eff_u >= 19u) eff_u = 13u;
-            } else {
-                const std::uint32_t pick = next_u32() % static_cast<std::uint32_t>(kArchetypeCount - 1u);
-                eff_u = static_cast<std::uint8_t>((pick >= 12u) ? (pick + 1u) : pick);
-            }
-        }
-
         st.assigned = true;
+        st.forced = is_forced;
         st.archetype_id = arch_u;
-        st.effective_arch_id = eff_u;
         st.preset = out.preset;
         st.mood = MoodId::kNeutral;
         st.kill_streak = 0;
         st.death_streak = 0;
-        ++st.life_rolls;
+        st.team_id = sanitized_team;
+        st.persona_pool_mode = in.persona_pool_mode;
+        st.last_flags = in.flags & ~kPersonaFlagPreserveIfAssigned;
+        st.last_chemistry_id = in.chemistry_id;
+        st.last_tdm_camper_cap = in.tdm_camper_cap;
+        st.last_theme_lifted_mask = in.theme_lifted_mask;
+        st.has_chem_mults = (in.chem_mults_20 != nullptr);
+        if (in.chem_mults_20 != nullptr) {
+            for (std::size_t i = 0u; i < kArchetypeCount; ++i) st.last_chem_mults[i] = in.chem_mults_20[i];
+        } else {
+            st.last_chem_mults.fill(0.0f);
+        }
+        store_slot_name(st.bot_name, in.bot_name);
         st.skill_profile = out.skill_profile;
+
+        // Native Gremlin (id 12) rolls a real non-Gremlin, non-ActualBot roster archetype for this life.
+        const bool no_femboy_gremlin = hard_ban_femboy || !coin_femboy_;
+        const std::uint8_t eff_u = (arch_u == 12u)
+                                       ? roll_gremlin_effective_arch(in.slot, sanitized_team, in.team_size,
+                                                                     in.is_tdm_mode, no_femboy_gremlin,
+                                                                     st.skill_profile.unc_roster, in.tdm_camper_cap)
+                                       : arch_u;
+        st.effective_arch_id = eff_u;
+        ++st.life_rolls;
         st.evaluated = script_values_v32(st.skill_profile, eff_u);
 
         out.ok = true;
@@ -543,6 +802,96 @@ public:
         out.voice_pool = kPersonMeta[arch_u].voice_pool;
         out.evaluated = st.evaluated;
         return out;
+    }
+
+    // Re-roll Gremlin's effective archetype on respawn (excludes gremlin=12, bot=7, disabled femboy=19,
+    // Unc-excluded ids when Unc, and TDM hard-campers when team is already at cap).
+    std::uint8_t reroll_gremlin_life(int slot, int team_id, int team_size, bool is_tdm_mode,
+                                     int tdm_camper_cap_override = -1) noexcept {
+        if (slot < 0 || slot >= kPersonaMaxClients) return 13u;
+        auto& st = slots_[static_cast<std::size_t>(slot)];
+        if (!st.assigned) return 13u;
+        if (team_id == 1 || team_id == 2) {
+            st.team_id = team_id;
+        }
+        if (st.archetype_id != 12u) return st.effective_arch_id;
+
+        const bool no_femboy_gremlin = !allow_femboy_hard_ || !coin_femboy_ || ((st.last_flags & kPersonaFlagDisableFemboy) != 0u);
+        const int eff_tdm_cap = (tdm_camper_cap_override >= 0) ? tdm_camper_cap_override : st.last_tdm_camper_cap;
+        const std::uint8_t eff_u = roll_gremlin_effective_arch(
+            slot, st.team_id, team_size, is_tdm_mode, no_femboy_gremlin, st.skill_profile.unc_roster, eff_tdm_cap);
+        st.effective_arch_id = eff_u;
+        ++st.life_rolls;
+        st.evaluated = script_values_v32(st.skill_profile, eff_u);
+        return eff_u;
+    }
+
+    // Enforce TDM per-team hard-camper cap on mid-match team swaps. Returns true if archetype changed.
+    bool enforce_team_cap(int slot, int new_team_id, int team_size, bool is_tdm_mode,
+                          int tdm_camper_cap_override = -1) noexcept {
+        if (slot < 0 || slot >= kPersonaMaxClients) return false;
+        auto& st = slots_[static_cast<std::size_t>(slot)];
+        if (!st.assigned) return false;
+        const int sanitized_team = (new_team_id == 1 || new_team_id == 2) ? new_team_id : 0;
+        st.team_id = sanitized_team;
+
+        if (!is_tdm_mode || (sanitized_team != 1 && sanitized_team != 2) || st.forced) {
+            return false;
+        }
+        const int eff_tdm_cap = (tdm_camper_cap_override >= 0) ? tdm_camper_cap_override : st.last_tdm_camper_cap;
+        const std::uint32_t tdm_cap = tdm_hard_camper_cap(team_size, eff_tdm_cap);
+        if (st.archetype_id == 12u) {
+            if (is_tdm_hard_camper(st.effective_arch_id) &&
+                team_hard_camper_count(sanitized_team, slot) >= tdm_cap) {
+                (void)reroll_gremlin_life(slot, sanitized_team, team_size, true, eff_tdm_cap);
+                return true;
+            }
+            return false;
+        }
+        if (!is_tdm_hard_camper(st.archetype_id)) return false;
+        if (team_hard_camper_count(sanitized_team, slot) < tdm_cap) return false;
+
+        PersonaAssignIn re{};
+        re.slot = slot;
+        re.bot_name = std::string_view(st.bot_name);
+        re.diff_preset = static_cast<int>(st.preset);
+        re.flags = st.last_flags & ~kPersonaFlagPreserveIfAssigned;
+        re.team_id = sanitized_team;
+        re.team_size = team_size;
+        re.is_tdm_mode = true;
+        re.chemistry_id = st.last_chemistry_id;
+        re.chem_mults_20 = st.has_chem_mults ? st.last_chem_mults.data() : nullptr;
+        re.persona_pool_mode = st.persona_pool_mode;
+        re.tdm_camper_cap = eff_tdm_cap;
+        re.theme_lifted_mask = st.last_theme_lifted_mask;
+        const std::uint8_t prev = st.archetype_id;
+        const auto res = assign(re);
+        return res.ok && res.archetype_id != prev;
+    }
+
+    // Release a disconnected slot so wildcard caps and TDM camper counts never leak.
+    void release_slot(int slot) noexcept {
+        if (slot < 0 || slot >= kPersonaMaxClients) return;
+        auto& st = slots_[static_cast<std::size_t>(slot)];
+        if (st.assigned && st.archetype_id < kArchetypeCount && arch_counts_[st.archetype_id] > 0u) {
+            --arch_counts_[st.archetype_id];
+        }
+        st = PersonaSlotState{};
+    }
+
+    std::uint32_t team_hard_camper_count(int team_id, int skip_slot = -1) const noexcept {
+        if (team_id != 1 && team_id != 2) return 0u;
+        std::uint32_t n = 0u;
+        for (int s = 0; s < kPersonaMaxClients; ++s) {
+            if (s == skip_slot) continue;
+            const auto& st = slots_[static_cast<std::size_t>(s)];
+            if (!st.assigned || st.team_id != team_id) continue;
+            const std::size_t check_id = (st.archetype_id == 12u)
+                                             ? static_cast<std::size_t>(st.effective_arch_id)
+                                             : static_cast<std::size_t>(st.archetype_id);
+            if (is_tdm_hard_camper(check_id)) ++n;
+        }
+        return n;
     }
 
     // Read-only mood transition (for banter/HUD telemetry; NEVER modifies skill/aim values!).
@@ -597,6 +946,51 @@ public:
     }
 
 private:
+    static void store_slot_name(char (&dst)[64], std::string_view src) noexcept {
+        const std::size_t n = (src.size() < 63u) ? src.size() : 63u;
+        if (n > 0u) std::memcpy(dst, src.data(), n);
+        dst[n] = '\0';
+    }
+
+    static bool slot_name_matches(const char (&dst)[64], std::string_view src) noexcept {
+        const std::size_t n = (src.size() < 63u) ? src.size() : 63u;
+        return std::string_view(dst) == src.substr(0u, n);
+    }
+
+    static bool is_generic_bot_name(std::string_view name) noexcept {
+        // Matches _bot_names.gsc::is_generic_bot_name(): empty or "bot<digits>" (case-insensitive)
+        if (name.empty()) return true;
+        if (name.size() < 4u) return false;
+        if (std::tolower(static_cast<unsigned char>(name[0])) != 'b' ||
+            std::tolower(static_cast<unsigned char>(name[1])) != 'o' ||
+            std::tolower(static_cast<unsigned char>(name[2])) != 't') {
+            return false;
+        }
+        for (std::size_t i = 3u; i < name.size(); ++i) {
+            const unsigned char ch = static_cast<unsigned char>(name[i]);
+            if (ch < '0' || ch > '9') return false;
+        }
+        return true;
+    }
+
+    std::uint8_t roll_gremlin_effective_arch(int slot, int team_id, int team_size, bool is_tdm_mode,
+                                             bool no_femboy, bool unc_roster,
+                                             int tdm_camper_cap_override = 0) noexcept {
+        const bool tdm_cap_hit = is_tdm_mode && (team_id == 1 || team_id == 2) &&
+                                 (team_hard_camper_count(team_id, slot) >= tdm_hard_camper_cap(team_size, tdm_camper_cap_override));
+        std::uint8_t pool[kArchetypeCount]{};
+        std::size_t n = 0u;
+        for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
+            if (i == 12u || i == 7u) continue;  // Never Gremlin (12) or Actual Bot (7) per MW3 _bot_personality.gsc
+            if (no_femboy && i == 19u) continue;
+            if (unc_roster && persona_is_unc_excluded(i)) continue;
+            if (tdm_cap_hit && is_tdm_hard_camper(i)) continue;
+            pool[n++] = static_cast<std::uint8_t>(i);
+        }
+        if (n == 0u) return 0u;  // Rusher fallback (matches MW3 _bot_personality.gsc:1809)
+        return pool[next_u32() % static_cast<std::uint32_t>(n)];
+    }
+
     std::uint32_t next_u32() noexcept {
         std::uint32_t x = rng_;
         x ^= x << 13u;
@@ -610,10 +1004,30 @@ private:
         return static_cast<float>(next_u32() & 0x00FFFFFFu) * (1.0f / 16777216.0f);
     }
 
+    void reset_match_impl(std::uint32_t seed, int streamer_pct, int actualbot_pct, int femboy_pct,
+                          bool require_femboy_name, bool allow_femboy_hard) noexcept {
+        rng_ = (seed != 0u) ? seed : 0x5A17C0DEu;
+        slots_.fill(PersonaSlotState{});
+        arch_counts_.fill(0u);
+        allow_streamer_ = (streamer_pct > 0) && (static_cast<int>(next_u32() % 100u) < streamer_pct);
+        allow_actualbot_ = (actualbot_pct > 0) && (static_cast<int>(next_u32() % 100u) < actualbot_pct);
+        allow_femboy_hard_ = allow_femboy_hard;
+        require_femboy_name_ = require_femboy_name;
+        if (femboy_pct <= 0) {
+            coin_femboy_ = false;
+        } else if (femboy_pct >= 100) {
+            coin_femboy_ = true;
+        } else {
+            coin_femboy_ = (static_cast<int>(next_u32() % 100u) < femboy_pct);
+        }
+    }
+
     std::uint32_t rng_ = 0x5A17C0DEu;
     bool allow_streamer_ = true;
     bool allow_actualbot_ = true;
-    bool allow_femboy_ = true;
+    bool allow_femboy_hard_ = true;
+    bool coin_femboy_ = true;
+    bool require_femboy_name_ = true;
     std::array<PersonaSlotState, static_cast<std::size_t>(kPersonaMaxClients)> slots_{};
     std::array<std::uint32_t, kArchetypeCount> arch_counts_{};
 };

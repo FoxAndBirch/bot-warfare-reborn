@@ -783,6 +783,11 @@ public:
         return {exits_.data() + zd.exit_start, static_cast<std::size_t>(zd.exit_count)};
     }
 
+    const BtzExitDisk* exit_by_index(std::uint32_t idx) const noexcept {
+        if (!loaded_ || idx >= exits_.size()) return nullptr;
+        return &exits_[idx];
+    }
+
     std::uint16_t walk_time_ds(std::uint8_t a, std::uint8_t b) const noexcept {
         if (!loaded_ || a >= header_.zone_count || b >= header_.zone_count) return kWalkUnreachable;
         return walk_time_[static_cast<std::size_t>(a) * header_.zone_count + b];

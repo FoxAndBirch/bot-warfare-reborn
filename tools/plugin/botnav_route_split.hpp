@@ -93,6 +93,46 @@ inline float flank_bias(Lobby lobby) noexcept {
     return 1.0f;
 }
 
+// Lobby Chemistry v2 coordination multiplier (d-1221-205737-db2d §4.3).
+// Keeps legacy coord_mult(Lobby) bit-exact for v1/.bnir replays.
+inline float coord_mult_v2(Lobby lobby) noexcept {
+#ifdef ROUTESPLIT_MUTANT_IGNORES_CHEMISTRY
+    (void)lobby;
+    return 1.65f;
+#else
+    switch (lobby) {
+        case Lobby::kBlitz: return 0.85f;
+        case Lobby::kCrossfire: return 1.65f;
+        case Lobby::kPowderKeg: return 0.35f;
+        case Lobby::kSiegeBlitz: return 1.20f;
+        case Lobby::kSiegeFortress: return 1.65f;
+        case Lobby::kBalanced: break;
+    }
+    return 1.0f;
+#endif
+}
+
+// Lobby Chemistry v2 flank bias (d-1221-205737-db2d §4.3).
+inline float flank_bias_v2(Lobby lobby) noexcept {
+    switch (lobby) {
+        case Lobby::kBlitz: return 1.15f;
+        case Lobby::kCrossfire: return 1.35f;
+        case Lobby::kPowderKeg: return 0.70f;
+        case Lobby::kSiegeBlitz: return 1.25f;
+        case Lobby::kSiegeFortress: return 0.80f;
+        case Lobby::kBalanced: break;
+    }
+    return 1.0f;
+}
+
+inline float coord_mult_for(Lobby lobby, bool chemistry_v2) noexcept {
+    return chemistry_v2 ? coord_mult_v2(lobby) : coord_mult(lobby);
+}
+
+inline float flank_bias_for(Lobby lobby, bool chemistry_v2) noexcept {
+    return chemistry_v2 ? flank_bias_v2(lobby) : flank_bias(lobby);
+}
+
 enum class Role : std::uint8_t { kNone, kPress, kFlank, kSlice, kAnticipate };
 
 // In order of rank
@@ -236,6 +276,8 @@ struct Request {
     bool         penalize_unneeded_climbs = false;// penalize upward ladder/catch detours above target floor
     bool         avoid_fall_dmg = false;          // penalize >=128 u non-walk drops (wounded or recent climb)
     bool         anti_dhl = false;                // Proposal D+: dynamic lane-adaptive free travel window + 3D spatial tube
+    bool         no_calm_backtrack = false;       // d-1222-101324-1cab: forbid calm backward route-split steps & via_zones
+    bool         direct_calm_sprint = false;      // d-1222-101324-1cab: uncontested opening home cappers sprint direct when calm
     int          spread_pct = 50;                 // bots_route_spread (0..100, default 50 = exact MW3 parity)
     std::uint64_t seed = 1u;
     std::int32_t now_ms = 0;
@@ -350,6 +392,7 @@ public:
         // Inspect shortest path for active Entry-Doorway Killbox, exposure, or corridor load
         // zone killbox, 25 s corridor attrition, live watch exposure, or extra zone cost.
         bool path_hits_danger = false;
+        bool path_hits_mid_danger = false;
         bool path_hits_hot_exit = false;
         bool path_hits_hot_zone = false;
         bool path_hits_extra_zone = false;
@@ -373,6 +416,7 @@ public:
             if (fzd && eid >= fzd->exit_start && static_cast<std::size_t>(eid - fzd->exit_start) < fsl.second) {
                 if (exit_hazard_ds(g, r, fsl.first[eid - fzd->exit_start]) > 0.0f) {
                     path_hits_danger = true;
+                    path_hits_mid_danger = true;
                     path_hits_hazard = true;
                 }
             }
@@ -386,9 +430,14 @@ public:
                 (is_mid && we >= 0.25f)) {
                 path_hits_danger = true;
             }
+            if ((eh > 0.15f && r.exit_death_weight > 0.0f) ||
+                (is_mid && (zh > 0.15f || we >= 0.25f || ez > 0.15f))) {
+                path_hits_mid_danger = true;
+            }
 #ifndef ROUTESPLIT_MUTANT_IGNORES_ATTRITION
             if (is_mid && raw_att >= 0.40f && r.attrition_weight > 0.0f) {
                 path_hits_danger = true;
+                path_hits_mid_danger = true;
             }
             if (is_mid && raw_att >= 1.5f && r.attrition_weight > 0.0f) {
                 path_hits_hot_zone = true;
@@ -407,6 +456,11 @@ public:
             if (ez > 0.15f) {
                 path_hits_extra_zone = true;
             }
+        }
+        if (r.direct_calm_sprint && !path_hits_mid_danger) {
+            best.max_ds = best.short_ds;
+            best.steer = false;
+            return best;
         }
         auto scale_detour = [&](float base) noexcept -> float {
             return (sc.detour_excess_mult == 1.0f) ? base : (1.0f + (base - 1.0f) * sc.detour_excess_mult);
@@ -686,6 +740,13 @@ public:
                 }
             }
         }
+        const bool enforce_calm_fwd =
+#ifdef ROUTESPLIT_MUTANT_CALM_ALLOWS_BACKTRACK
+            false;
+#else
+            (r.no_calm_backtrack && !path_hits_mid_danger);
+#endif
+        const float calm_max_rem_ds = enforce_calm_fwd ? (best.short_ds + 5.0f) : kFar;
         for (std::uint32_t pass = 0u; pass < k_passes; ++pass) {
             if (anti_dhl_on && nz > 128u && n_cands >= 3u) break;
             Plan cand{};
@@ -696,7 +757,8 @@ public:
 #else
                 (pass > 0u) && (!anti_dhl_on || nz <= 128u);
 #endif
-            if (!search(g, r.start, r.target, best.max_ds, cost_with_div, work, cand_lbl, use_pareto, h_scale) ||
+            if (!search(g, r.start, r.target, best.max_ds, cost_with_div, work, cand_lbl, use_pareto, h_scale,
+                        enforce_calm_fwd, calm_max_rem_ds) ||
                 !take(g, r, work, cand_lbl, cand) || cand.lane_ds > best.max_ds) {
                 break;
             }
@@ -860,6 +922,12 @@ public:
                     float best_perp = 180.0f;
                     std::uint32_t best_i = 0u;
                     for (std::uint32_t i = 1u; i + 1u < other.n; ++i) {
+                        if (enforce_calm_fwd) {
+                            const std::uint16_t rem_i = g.walk_time_ds(other.zones[i], r.target);
+                            if (rem_i == botnav::btz::kWalkUnreachable || static_cast<float>(rem_i) > best.short_ds) {
+                                continue;
+                            }
+                        }
                         const auto* izd = g.zone(other.zones[i]);
                         if (!izd) continue;
                         const float perp = std::fabs((izd->center[0] - sx) * cy - (izd->center[1] - sy) * cx) / clen;
@@ -1104,7 +1172,8 @@ private:
     // pop in ascending g-cost order and the first label popped at target is strictly optimal within max_ds!
     template <class CostFn>
     static bool search(const BtzGraph& g, std::uint8_t start, std::uint8_t target, float max_ds, CostFn&& cost,
-                       SearchWork& w, int& out_target_lbl, bool allow_pareto, float h_scale = 1.0f) noexcept {
+                       SearchWork& w, int& out_target_lbl, bool allow_pareto, float h_scale = 1.0f,
+                       bool calm_no_backtrack = false, float max_rem_ds = kFar) noexcept {
         out_target_lbl = -1;
         const std::uint32_t nz = g.zone_count();
         const std::uint32_t cap = allow_pareto ? kParetoMaxLabels : 1u;
@@ -1177,6 +1246,10 @@ private:
                 if (v >= nz) continue;
                 const std::uint16_t rest = g.walk_time_ds(v, target);
                 if (rest == botnav::btz::kWalkUnreachable) continue;
+                if (calm_no_backtrack && v != target) {
+                    if (static_cast<float>(rest) > max_rem_ds) continue;
+                    if (uh_ds < 65000u && rest > static_cast<std::uint32_t>(uh_ds) + 6u) continue;
+                }
                 const float t = static_cast<float>(ex.first[k].travel_ds);
                 const float ds = ulbl.ds + t;
                 if (ds + static_cast<float>(rest) > max_ds) continue;

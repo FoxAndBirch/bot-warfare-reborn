@@ -2,6 +2,7 @@
 // and Native Tactical Brain / Kit / Smoke / Offangle routers.
 
 #include "botnav_plugin_api.hpp"
+#include "hal/brain_parity.hpp"
 
 namespace botplug {
 

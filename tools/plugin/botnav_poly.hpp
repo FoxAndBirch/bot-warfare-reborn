@@ -47,6 +47,7 @@ constexpr std::uint32_t kRepNone = 0xFFFFFFFFu;   // a CELL-LESS area's represen
 constexpr int kBuiltins = 10;      // the GSC builtins botnav_poly_glue.inl registers
 constexpr double kRun = 190.0;     // walk speed, u/s (planner.RUN)
 constexpr double kCrouch = 115.0;  // opt-in crouch edge pricing speed, u/s (favors standing detours)
+constexpr double kCrouchEnterPenaltyS = 0.65;  // standing->crouch transition cost (s) when crouch_cost_enabled_
 constexpr double kSprint = 285.0;  // heuristic speed, u/s (planner.SPRINT): never overestimates
 constexpr double kStepZ = 18.0;    // Q1: a cell answers within one step of height
 constexpr double kEps = 1e-9;
@@ -1215,6 +1216,19 @@ public:
 #else
         return (crouch_cost_enabled_ && area < f.areas.size() && stance_of(f.areas[area].stance) >= 2)
             ? kCrouch : kRun;
+#endif
+    }
+    double crouch_enter_penalty(std::int64_t from_area, std::int64_t to_area) const {
+#ifdef POLY_MUTANT_NO_CROUCH_ENTER_PENALTY
+        (void)from_area; (void)to_area;
+        return 0.0;
+#else
+        if (!crouch_cost_enabled_ || from_area < 0 || to_area < 0) return 0.0;
+        const std::size_t fa = static_cast<std::size_t>(from_area);
+        const std::size_t ta = static_cast<std::size_t>(to_area);
+        if (fa >= f.areas.size() || ta >= f.areas.size()) return 0.0;
+        return (stance_of(f.areas[fa].stance) < 2 && stance_of(f.areas[ta].stance) >= 2)
+            ? kCrouchEnterPenaltyS : 0.0;
 #endif
     }
     void set_line_specs(std::unordered_map<std::uint32_t, LineSpec> specs) {
@@ -2610,12 +2624,15 @@ private:
                 }
                 bool blocked = false;
                 double g2 = g + LE.t_line;
+                std::int64_t prev_a = static_cast<std::int64_t>(LE.line_area);
                 for (std::uint32_t ci = 1; ci < LE.cor_count; ++ci) {
                     const std::uint32_t mid = line_corridor[LE.cor_first + ci];
                     if ((opts & 0x30u) && barred(mid, opts)) { blocked = true; break; }
 #ifndef POLY_MUTANT_NO_SLIVER_PENALTY
                     if (sliver_penalty_enabled_ && mid < sliver_area_.size() && sliver_area_[mid] != 0u) g2 += kSliverPenaltyS;
 #endif
+                    g2 += crouch_enter_penalty(prev_a, static_cast<std::int64_t>(mid));
+                    prev_a = static_cast<std::int64_t>(mid);
                     if (opts & kLayerMask) g2 += enter_cost(mid, opts);
                     if (extra_on_) {
                         const double xa = area_extra_cost(mid);
@@ -2638,6 +2655,7 @@ private:
                 const std::int64_t la = nodes[landing].entry_area;
                 if ((opts & 0x30u) && barred(la, opts)) continue;
                 double g2 = g + N.link_time;
+                g2 += crouch_enter_penalty(static_cast<std::int64_t>(pairs[N.idx].from_area), la);
 #ifndef POLY_MUTANT_NO_SLIVER_PENALTY
                 if (sliver_penalty_enabled_ && la >= 0 && static_cast<std::size_t>(la) < sliver_area_.size() &&
                     sliver_area_[static_cast<std::size_t>(la)] != 0u) {
@@ -2679,6 +2697,7 @@ private:
                     if (bad_area || bad_port) g2 += kSliverPenaltyS;
                 }
 #endif
+                if (ea >= 0) g2 += crouch_enter_penalty(area, ea);
                 if ((opts & kLayerMask) && ea >= 0) g2 += enter_cost(ea, opts);
                 if (extra_on_ && ea >= 0) {
                     const double xa = area_extra_cost(static_cast<std::uint32_t>(ea));
@@ -3719,6 +3738,150 @@ inline MapDataDir resolve_map_data_dir(const std::string& mapname,
         res.dir = cands.back().dir;
     }
     return res;
+}
+
+// Shared corner-slicing look-ahead resolver (MW3 + T4 parity):
+// Peeks route.targets[cursor + 1]. Only skips a short (<64 u flat) stair-landing kink to targets[cursor + 2]
+// when n.stance < 2; any n.stance >= 2 step ALWAYS preserves true immediate targets[cursor + 1] so late_crouch
+// boundary probes (+4/+12 u) aim into the crouch segment instead of cutting diagonally across a <64 u bend.
+inline bool resolve_walk_look_ahead(const Route& route, const Next& n, V3& out_la) noexcept {
+    auto resolve_target_pt = [&](std::size_t idx, V3& out_pt) -> bool {
+        if (idx >= route.targets.size()) return false;
+        const Target& t = route.targets[idx];
+        if (t.stretch >= route.steer.size()) return false;
+        const Stretch& st = route.steer[t.stretch];
+        if (t.link) {
+            const double dx = st.take.x - n.point.x;
+            const double dy = st.take.y - n.point.y;
+            out_pt = ((dx * dx + dy * dy) < 64.0) ? st.land : st.take;
+            return true;
+        }
+        if (t.point < st.pts.size()) {
+            out_pt = st.pts[t.point];
+            return true;
+        }
+        return false;
+    };
+    if (route.cursor + 1u >= route.targets.size()) return false;
+    V3 la{};
+    if (!resolve_target_pt(route.cursor + 1u, la)) return false;
+    const bool kink_not_link = !route.targets[route.cursor + 1u].link;
+    const double kdx = la.x - n.point.x;
+    const double kdy = la.y - n.point.y;
+    const double kdz = std::fabs(la.z - n.point.z);
+    if (n.stance < 2 && kink_not_link && (kdx * kdx + kdy * kdy) < (64.0 * 64.0) && kdz <= 24.0 &&
+        route.cursor + 2u < route.targets.size()) {
+        V3 la2{};
+        if (resolve_target_pt(route.cursor + 2u, la2)) {
+            la = la2;
+        }
+    }
+    out_la = la;
+    return true;
+}
+
+// Route-gated check: returns true ONLY if the bot's active route enters any stance >= 2 area
+// within max_dist_u of forward corridor travel from route.cursor (zero raycasts).
+inline bool route_enters_crouch_within(const Planner& p, const Route& route,
+                                       const V3& origin, double max_dist_u,
+                                       double* out_crouch_dist_u = nullptr) noexcept {
+    if (out_crouch_dist_u) *out_crouch_dist_u = 1e9;
+    if (!route.found || route.targets.empty() || route.cursor >= route.targets.size()) return false;
+
+    const Projection cur_pr = p.project(origin, 16.0);
+    if (cur_pr.ok && cur_pr.area < p.f.areas.size() &&
+        Planner::stance_of(p.f.areas[cur_pr.area].stance) >= 2) {
+        if (out_crouch_dist_u) *out_crouch_dist_u = 0.0;
+        return true;
+    }
+
+    double acc_d = 0.0;
+    V3 prev = origin;
+    for (std::size_t ti = route.cursor; ti < route.targets.size() && acc_d <= max_dist_u; ++ti) {
+        const Target& t = route.targets[ti];
+        if (t.stretch >= route.steer.size()) break;
+        const Stretch& st = route.steer[t.stretch];
+        V3 pt{};
+        if (t.link) {
+            pt = st.take;
+        } else if (t.point < st.pts.size()) {
+            pt = st.pts[t.point];
+        } else {
+            continue;
+        }
+        const double seg_d = std::hypot(pt.x - prev.x, pt.y - prev.y);
+        const double rem_d = max_dist_u - acc_d;
+        const double step_limit = (seg_d < rem_d) ? seg_d : rem_d;
+        if (seg_d > 1.0 && step_limit > 0.0) {
+            const int n_samp = (std::max)(1, static_cast<int>(std::ceil(step_limit / 8.0)));
+            for (int k = 1; k <= n_samp; ++k) {
+                const double frac = (step_limit * static_cast<double>(k) / static_cast<double>(n_samp)) / seg_d;
+                const V3 sp{
+                    prev.x + (pt.x - prev.x) * frac,
+                    prev.y + (pt.y - prev.y) * frac,
+                    prev.z + (pt.z - prev.z) * frac};
+                const Projection pr = p.project(sp, 16.0);
+                if (pr.ok && pr.area < p.f.areas.size() &&
+                    Planner::stance_of(p.f.areas[pr.area].stance) >= 2) {
+                    if (out_crouch_dist_u) *out_crouch_dist_u = acc_d + seg_d * frac;
+                    return true;
+                }
+            }
+        } else {
+            const Projection pr = p.project(pt, 16.0);
+            if (pr.ok && pr.area < p.f.areas.size() &&
+                Planner::stance_of(p.f.areas[pr.area].stance) >= 2) {
+                if (out_crouch_dist_u) *out_crouch_dist_u = acc_d;
+                return true;
+            }
+        }
+        acc_d += seg_d;
+        prev = pt;
+        if (t.link) break;
+    }
+    return false;
+}
+
+// Route-gated 56 u + +/-14 u shoulder pre-duck (shared MW3 + T4 parity, zero raycasts):
+// ONLY returns true when the bot's own active route actually enters a stance >= 2 area within
+// max_route_dist_u (default 64 u) AND either crouch entry is <= 52 u away or any of the 5 body/shoulder
+// probes (origin, +32 u, +56 u, +28 u +/-14 u left/right) lands on a stance >= 2 area.
+inline bool route_needs_shoulder_pre_duck(const Planner& p, const Route& route,
+                                          const V3& origin, double view_yaw_deg,
+                                          bool has_next_corner, const V3& next_corner,
+                                          double max_route_dist_u = 64.0) noexcept {
+    double crouch_dist_u = 1e9;
+    if (!route_enters_crouch_within(p, route, origin, max_route_dist_u, &crouch_dist_u)) {
+        return false;
+    }
+    if (crouch_dist_u <= 52.0) return true;
+    double hx = 0.0, hy = 0.0;
+    if (has_next_corner) {
+        const double dx = next_corner.x - origin.x;
+        const double dy = next_corner.y - origin.y;
+        const double hd = std::hypot(dx, dy);
+        if (hd > 1.0) { hx = dx / hd; hy = dy / hd; }
+    }
+    if (hx == 0.0 && hy == 0.0) {
+        const double yr = view_yaw_deg * (3.14159265358979323846 / 180.0);
+        hx = std::cos(yr); hy = std::sin(yr);
+    }
+    const double rx = -hy, ry = hx;
+    const V3 probes[5] = {
+        origin,
+        V3{origin.x + hx * 32.0, origin.y + hy * 32.0, origin.z},
+        V3{origin.x + hx * 56.0, origin.y + hy * 56.0, origin.z},
+        V3{origin.x + hx * 28.0 + rx * 14.0, origin.y + hy * 28.0 + ry * 14.0, origin.z},
+        V3{origin.x + hx * 28.0 - rx * 14.0, origin.y + hy * 28.0 - ry * 14.0, origin.z},
+    };
+    for (int pi = 0; pi < 5; ++pi) {
+        const Projection pr = p.project(probes[pi]);
+        if (pr.ok && pr.area < p.f.areas.size() &&
+            Planner::stance_of(p.f.areas[pr.area].stance) >= 2) {
+            return true;
+        }
+    }
+    return false;
 }
 
 }  // namespace poly

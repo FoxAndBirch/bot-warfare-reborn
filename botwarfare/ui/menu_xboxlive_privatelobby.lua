@@ -305,11 +305,11 @@ local function refresh_lobby_bot_btn()
     if BW_LobbyUpdateBtn ~= nil then
         local upd_txt = ""
         if armed and Game.GetDvarString("bw_map_data_missing") == "1" then
-            upd_txt = "^1MISSING MAP DATA - CLICK TO DOWNLOAD"
+            upd_txt = "^1MISSING MAP DATA"
         elseif armed and Game.GetDvarString("bw_update_available") == "1" then
-            local lbl = Game.GetDvarString("bw_update_label")
-            if lbl ~= nil and lbl ~= "" then
-                upd_txt = "^3UPDATE AVAILABLE (" .. lbl .. ")"
+            local btn_lbl = Game.GetDvarString("bw_update_lobby_btn")
+            if btn_lbl ~= nil and btn_lbl ~= "" then
+                upd_txt = btn_lbl
             else
                 upd_txt = "^3UPDATE AVAILABLE"
             end

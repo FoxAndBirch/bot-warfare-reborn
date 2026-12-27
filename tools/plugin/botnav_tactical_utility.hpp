@@ -312,6 +312,7 @@ struct HitmarkerInput {
     uint32_t     hit_age_ms       = 0u;     // must be <= 3000 ms
     uint16_t     walk_time_ds     = 15u;    // walkable time to hit point X (20 ds = 2.0 s)
     Vec3f        hit_point{};               // where OUR grenade detonated (honest!)
+    int8_t       lobby_hitmarker_lean = 0;  // 0=by arch, +1=favor HM_SWING_SLICE_PUSH, -1=favor HM_LETHAL_FOLLOWUP/cautious
 };
 
 struct HitmarkerOut {
@@ -360,20 +361,24 @@ inline HitmarkerOut on_ordnance_hitmarker(const HitmarkerInput& in) noexcept {
         return out;
     }
 
-    // Aggressive archetypes within <= 2.0 s walk reach -> gun-up corner slice push!
+    // Aggressive archetypes (or Blitz/PK +1 lean on non-sniper/camper/coward) within <= 2.0 s walk reach -> gun-up corner slice push!
     const bool close_reach = (in.walk_time_ds <= kHitmarkerPushMaxWalkDs);
-    if (is_aggressive_hm_arch(in.archetype_id) && close_reach && !in.skill.calm_feet) {
+    const bool lean_push_ok = (in.lobby_hitmarker_lean > 0) &&
+                              (in.archetype_id != ARCH_SNIPER && in.archetype_id != ARCH_CAMPER &&
+                               in.archetype_id != ARCH_COWARD && in.archetype_id != ARCH_ACTUAL_BOT);
+    const bool lean_cautious = (in.lobby_hitmarker_lean < 0);
+    if (!lean_cautious && (is_aggressive_hm_arch(in.archetype_id) || lean_push_ok) && close_reach && !in.skill.calm_feet) {
         out.action = HM_SWING_SLICE_PUSH;
         out.gun_up_slice = true;
         return out;
     }
 
-    // Methodical / explosive archetypes / Unc (or out-of-push-reach aggressive bots) -> Lethal Follow-Up!
+    // Methodical / explosive archetypes / Unc (or Tactical/Fortress -1 lean or out-of-push-reach) -> Lethal Follow-Up!
     const uint32_t lethal_bit = ((in.equip_mask & kEquipFrag) != 0u)   ? kEquipFrag
                               : ((in.equip_mask & kEquipSemtex) != 0u) ? kEquipSemtex
                               : ((in.equip_mask & kEquipC4) != 0u)     ? kEquipC4
                                                                         : 0u;
-    if (lethal_bit != 0u && (is_methodical_hm_arch(in.archetype_id) || in.skill.is_unc || !close_reach)) {
+    if (lethal_bit != 0u && (lean_cautious || is_methodical_hm_arch(in.archetype_id) || in.skill.is_unc || !close_reach)) {
         out.action = HM_LETHAL_FOLLOWUP;
         out.followup_item_bit = lethal_bit;
         out.cook_frag = (lethal_bit == kEquipFrag) && (curve3(in.skill.aim, 0.10f, 0.65f, 0.95f) >= 0.50f);
@@ -418,6 +423,12 @@ struct ObjectiveUtilInput {
     bool         human_stealth_near           = false;  // Human Wingman Stealth Rule!
     bool         is_post_plant_or_defend      = false;
     bool         target_is_enemy_jugg         = false;
+    // Lobby Chemistry v2 holdout/trophy priority mult (neutral 1.0f; Blitz 0.50-0.60, Tac/Fortress 1.45-1.60)
+    float        lobby_holdout_gear_priority_mult = 1.0f;
+    float        gear_priority_roll_01            = 0.0f;  // 0.0f = legacy always-accept; >0 applies probabilistic gating
+    // Lobby Chemistry v2 overlook-smoke eagerness mult (neutral 1.0f; Blitz 0.65, PK 0.60, Tac 1.50, Fortress 1.45)
+    float        lobby_overlook_smoke_mult        = 1.0f;
+    float        overlook_smoke_roll_01           = 0.0f;  // 0.0f = legacy always-accept; >0 applies probabilistic gating
 };
 
 struct ObjectiveUtilOut {
@@ -425,6 +436,7 @@ struct ObjectiveUtilOut {
     uint32_t      item_bit         = 0u;
     Vec3f         smoke_target_pos{};
     float         overlook_shift_t = 0.0f;
+    float         priority_mult    = 1.0f;
 };
 
 inline ObjectiveUtilOut pick_objective_utility(const ObjectiveUtilInput& in) noexcept {
@@ -457,16 +469,23 @@ inline ObjectiveUtilOut pick_objective_utility(const ObjectiveUtilInput& in) noe
     }
 
     // 2. Hard-Cover Trophy System (Competence Floor: NEVER drop standing exposed in open flag ring!)
+    const float gear_mult = std::isfinite(in.lobby_holdout_gear_priority_mult)
+        ? clampf(in.lobby_holdout_gear_priority_mult, 0.25f, 2.0f)
+        : 1.0f;
+    const bool gear_roll_ok = !(in.gear_priority_roll_01 > 0.0f &&
+                                in.gear_priority_roll_01 >= clampf(0.70f * gear_mult, 0.15f, 1.0f));
     const bool wants_trophy_mode = is_loud_objective_mode(in.mode) || in.mode == MODE_TJUGG || in.mode == MODE_INFECT;
-    if (wants_trophy_mode && (in.equip_mask & kEquipTrophy) != 0u && in.dist_to_obj_u <= kTrophyDomeRangeU) {
+    if (wants_trophy_mode && (in.equip_mask & kEquipTrophy) != 0u && in.dist_to_obj_u <= kTrophyDomeRangeU && gear_roll_ok) {
 #ifdef UTIL_MUTANT_OPEN_RING_TROPHY
         out.action = OBJ_UTIL_COVER_TROPHY;
         out.item_bit = kEquipTrophy;
+        out.priority_mult = gear_mult;
         return out;
 #else
         if (in.in_hard_cover) {
             out.action = OBJ_UTIL_COVER_TROPHY;
             out.item_bit = kEquipTrophy;
+            out.priority_mult = gear_mult;
             return out;
         }
 #endif
@@ -479,12 +498,18 @@ inline ObjectiveUtilOut pick_objective_utility(const ObjectiveUtilInput& in) noe
 #else
         !in.human_aiming_across_lane && !in.human_stealth_near;
 #endif
+    const float smoke_mult = std::isfinite(in.lobby_overlook_smoke_mult)
+        ? clampf(in.lobby_overlook_smoke_mult, 0.25f, 2.0f)
+        : 1.0f;
+    const bool smoke_roll_ok = !(in.overlook_smoke_roll_01 > 0.0f &&
+                                 in.overlook_smoke_roll_01 >= clampf(0.65f * smoke_mult, 0.15f, 1.0f));
     if (in.smoke_tactics_enabled && (in.equip_mask & kEquipSmoke) != 0u &&
-        smoke_allowed_human && !in.friendly_sniper_watching && in.has_enemy_overlook) {
+        smoke_allowed_human && !in.friendly_sniper_watching && in.has_enemy_overlook && smoke_roll_ok) {
         const float shift_t = curve3(in.skill.game_sense, 0.0f, 0.55f, 0.72f);
         out.overlook_shift_t = shift_t;
         out.smoke_target_pos = lerp3(in.obj_pos, in.enemy_overlook_pos, shift_t);
         out.item_bit = kEquipSmoke;
+        out.priority_mult = smoke_mult;
         if ((in.equip_mask & kOpticThermal) != 0u && iq >= 0.45f) {
             out.action = OBJ_UTIL_SMOKE_THERMAL_AMBUSH;
         } else {
@@ -543,11 +568,15 @@ struct HoldoutGearInput {
     bool         is_stealth_camper_spot  = false;
     bool         is_adjacent_decoy_room  = false;
     bool         in_loud_multiroom_obj   = false;
+    // Lobby Chemistry v2 holdout mine/trophy priority mult (neutral 1.0f; Blitz 0.50-0.60, Tac/Fortress 1.45-1.60)
+    float        lobby_holdout_gear_priority_mult = 1.0f;
+    float        gear_priority_roll_01            = 0.0f;  // 0.0f = legacy always-accept; >0 applies probabilistic gating
 };
 
 struct HoldoutGearOut {
-    HoldoutGearAction action   = HOLD_NONE;
-    uint32_t          item_bit = 0u;
+    HoldoutGearAction action        = HOLD_NONE;
+    uint32_t          item_bit      = 0u;
+    float             priority_mult = 1.0f;
 };
 
 inline HoldoutGearOut pick_holdout_gear(const HoldoutGearInput& in) noexcept {
@@ -573,12 +602,19 @@ inline HoldoutGearOut pick_holdout_gear(const HoldoutGearInput& in) noexcept {
     if (in.enemy_visible) return out;
 
     // 2. Backdoor Claymore / Bouncing Betty (unlocked for Snipers, Campers, Marksmen, Heavies, Unc!)
+    const float gear_mult = std::isfinite(in.lobby_holdout_gear_priority_mult)
+        ? clampf(in.lobby_holdout_gear_priority_mult, 0.25f, 2.0f)
+        : 1.0f;
+    const bool gear_roll_ok = !(in.gear_priority_roll_01 > 0.0f &&
+                                in.gear_priority_roll_01 >= clampf(0.70f * gear_mult, 0.15f, 1.0f));
     const uint32_t mine_bit = ((in.equip_mask & kEquipClaymore) != 0u) ? kEquipClaymore
                             : ((in.equip_mask & kEquipBetty) != 0u)    ? kEquipBetty
                                                                        : 0u;
-    if (mine_bit != 0u && in.at_backdoor_choke && is_holdout_mine_arch(in.archetype_id, in.skill.is_unc)) {
+    if (mine_bit != 0u && in.at_backdoor_choke && gear_roll_ok &&
+        is_holdout_mine_arch(in.archetype_id, in.skill.is_unc)) {
         out.action = HOLD_BACKDOOR_MINE;
         out.item_bit = mine_bit;
+        out.priority_mult = gear_mult;
         return out;
     }
 
@@ -670,6 +706,9 @@ struct CombatUtilInput {
     bool         out_of_ammo              = false;
     bool         target_stunned_or_unaware= false;
     bool         visible_enemy_turret     = false;
+    // Lobby Chemistry v2 opening pre-nade cap delta (strictly 0 when nade_tempo == 0 || !play_nade!)
+    bool         play_nade                       = true;
+    int32_t      lobby_opening_prenade_cap_delta = 0;      // 0=neutral, +1=Blitz/PK/Siege Blitz
 };
 
 struct CombatUtilOut {
@@ -689,7 +728,7 @@ inline CombatUtilOut pick_combat_utility(const CombatUtilInput& in, FlashLockout
     if (!in.enabled) return out;
 #endif
     if (!utility_mode_allowed(in.mode)) return out;
-    if (in.nade_tempo <= 0) return out;
+    if (in.nade_tempo <= 0 || !in.play_nade) return out;
 
     // Human Wingman Stealth Rule: NEVER throw loud flashes/nades beside a sneaking human!
 #ifndef UTIL_MUTANT_BREAKS_HUMAN_STEALTH
@@ -708,9 +747,11 @@ inline CombatUtilOut pick_combat_utility(const CombatUtilInput& in, FlashLockout
         return out;
     }
 
-    // 2. Staggered Opening Pre-Nades (fixed-spawn modes, capped 1 Moderate / 3 Chaotic, 100-450 ms stagger)
+    // 2. Staggered Opening Pre-Nades (fixed-spawn modes, capped 1 Moderate / 3 Chaotic + lobby delta, 100-450 ms stagger)
     if (in.is_opening_round && is_fixed_spawn_opening_mode(in.mode) && !in.opening_lockout_active) {
-        const int32_t cap = (in.nade_tempo >= 2) ? kOpenPreNadeCapChaotic : kOpenPreNadeCapModerate;
+        const int32_t base_cap = (in.nade_tempo >= 2) ? kOpenPreNadeCapChaotic : kOpenPreNadeCapModerate;
+        const int32_t delta = std::clamp<int32_t>(in.lobby_opening_prenade_cap_delta, -1, 2);
+        const int32_t cap = std::max<int32_t>(0, base_cap + delta);
         const uint32_t pre_bit = ((in.equip_mask & kEquipFrag) != 0u)   ? kEquipFrag
                                : ((in.equip_mask & kEquipSemtex) != 0u) ? kEquipSemtex : 0u;
         if (pre_bit != 0u && in.team_opening_throws_used < cap && iq >= 0.45f) {

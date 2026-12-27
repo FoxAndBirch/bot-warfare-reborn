@@ -303,7 +303,7 @@ jobs:
           Copy-Item "tools/plugin/bottickfix.dll" "$dedStage/plugins/bottickfix.dll"
           New-Item -ItemType File -Force -Path "$dedStage/plugins/botnav.dedicated" | Out-Null
           New-Item -ItemType File -Force -Path "$dedStage/plugins/bottickfix.dedicated" | Out-Null
-          foreach ($doc in @("server.cfg.example", "DEDICATED-SERVER.md", "botwarfare/LICENSE")) {
+          foreach ($doc in @("server.cfg.example", "DEDICATED-SERVER.md", "CHANGELOG.md", "botwarfare/LICENSE")) {
             if (Test-Path $doc) { Copy-Item $doc "$dedStage/" }
           }
           $dedZip = Join-Path $outDir "BotWarfareReborn-$ver-DedicatedServer.zip"
@@ -336,6 +336,10 @@ jobs:
             }
             if (Test-Path "tools/plugin/botchat.default.txt") {
               Copy-Item "tools/plugin/botchat.default.txt" "$bdir/botchat.default.txt"
+            }
+            if (Test-Path "CHANGELOG.md") {
+              Copy-Item "CHANGELOG.md" "$bdir/CHANGELOG.md"
+              Copy-Item "CHANGELOG.md" "$rootDir/CHANGELOG.md"
             }
             if (-not (Test-Path "READ_ME_FIRST.txt")) { throw "Missing required READ_ME_FIRST.txt." }
             Copy-Item "READ_ME_FIRST.txt" "$rootDir/READ ME FIRST.txt"
@@ -439,6 +443,7 @@ jobs:
           import hashlib
           import json
           import os
+          import re
           from pathlib import Path
 
           out_dir = Path(os.environ["BWR_OUT_DIR"])
@@ -448,7 +453,78 @@ jobs:
           mdv = int(os.environ.get("BWR_MAP_DATA_VERSION", "1"))
           md_url = os.environ.get("BWR_MAP_DATA_URL", "").strip()
           md_sha = os.environ.get("BWR_MAP_DATA_SHA256", "").strip().lower()
-          summary = os.environ.get("BWR_SUMMARY", "").strip() or f"Bot Warfare Reborn {tag}"
+          explicit_summary = os.environ.get("BWR_SUMMARY", "").strip()
+
+          def clean_md(text: str, max_len: int = 200) -> str:
+              s = (text.replace("\u2014", "-").replace("\u2013", "-")
+                       .replace("\u2192", "->").replace("\u00b1", "+/-")
+                       .replace("\u2018", "'").replace("\u2019", "'")
+                       .replace("\u201c", "").replace("\u201d", ""))
+              s = re.sub(r"\[([^\]]+)\]\([^)]+\)", r"\1", s)
+              s = s.replace("**", "").replace("__", "").replace("`", "")
+              s = re.sub(r"(^|[\s(])\*|\*([\s,.)]|$)", r"\1\2", s)
+              s = s.replace('"', "").replace(";", "")
+              s = re.sub(r"\s+", " ", s).strip()
+              if len(s) > max_len:
+                  cut = s[:max_len].rsplit(" ", 1)[0].rstrip(" ,;:-")
+                  s = (cut if cut else s[:max_len - 3]) + "..."
+              return s
+
+          def extract_changelog_section(cl_path: Path, want_tag: str, max_items: int = 32, max_highlights: int = 8) -> tuple[str, list[str], list[str]]:
+              if not cl_path.is_file():
+                  return "", [], []
+              want_l = want_tag.lstrip("vV").lower()
+              lines = cl_path.read_text(encoding="utf-8", errors="replace").splitlines()
+              in_sec = False
+              in_highlights = False
+              sec_summary = ""
+              highlights: list[str] = []
+              detail_items: list[str] = []
+              all_items: list[str] = []
+              for raw in lines:
+                  stripped = raw.strip()
+                  if stripped.startswith("## "):
+                      if in_sec:
+                          break
+                      hdr = stripped[3:].strip()
+                      m = re.match(r"^[vV]?([0-9][^\s:]*)(?:\s*[:\-]\s*(.*))?$", hdr)
+                      if m and m.group(1).lower() == want_l:
+                          in_sec = True
+                          in_highlights = False
+                          if m.group(2):
+                              sec_summary = clean_md(m.group(2), max_len=120)
+                      continue
+                  if not in_sec or not stripped or stripped in ("---", "***"):
+                      continue
+                  if stripped.startswith("### "):
+                      sub = stripped[4:].strip().lower()
+                      in_highlights = (sub == "highlights" or sub.startswith("highlights ") or sub.startswith("highlights:"))
+                      continue
+                  m_b = re.match(r"^[-*]\s+(.*)$", stripped)
+                  if m_b:
+                      body = clean_md(m_b.group(1), max_len=200)
+                      if body.endswith(":"):
+                          body = body[:-1].strip()
+                      if not body:
+                          continue
+                      if len(all_items) < max_items:
+                          all_items.append(body)
+                      if in_highlights:
+                          hl = clean_md(m_b.group(1), max_len=160)
+                          if hl.endswith(":"):
+                              hl = hl[:-1].strip()
+                          if hl and len(highlights) < max_highlights:
+                              highlights.append(hl)
+                      else:
+                          if len(detail_items) < max_items:
+                              detail_items.append(body)
+              changelog_items = detail_items if detail_items else all_items
+              if not highlights and changelog_items:
+                  highlights = changelog_items[:max_highlights]
+              return sec_summary, highlights, changelog_items
+
+          auto_summary, highlight_items, changelog_items = extract_changelog_section(Path("CHANGELOG.md"), tag, max_items=32, max_highlights=8)
+          summary = explicit_summary or auto_summary or f"Bot Warfare Reborn {tag}"
 
           def file_info(name: str) -> dict:
               fp = out_dir / name
@@ -475,18 +551,27 @@ jobs:
               "portable": file_info(core_port_name),
               "min_map_data_version": 1,
           }
+          if highlight_items:
+              latest["highlights"] = highlight_items
+          if changelog_items:
+              latest["changelog"] = changelog_items
           if md_url and md_sha:
               md_name = md_url.rsplit("/", 1)[-1]
               dl_zip = Path(os.environ.get("RUNNER_TEMP", ".")) / "bwr-map-data.zip"
               md_size = dl_zip.stat().st_size if dl_zip.is_file() else 1
+              md_cl = [c for c in changelog_items if f"map data v{mdv}" in c.lower() or "re-baked" in c.lower()]
+              if not md_cl:
+                  md_cl = [c for c in highlight_items if f"map data v{mdv}" in c.lower() or "re-baked" in c.lower()]
               latest["map_data"] = {
                   "version": mdv,
-                  "summary": f"Map Data Pack v{mdv}",
+                  "summary": md_cl[0] if md_cl else f"Map Data Pack v{mdv}",
                   "filename": md_name,
                   "url": md_url,
                   "sha256": md_sha,
                   "size_bytes": md_size,
               }
+              if md_cl:
+                  latest["map_data"]["changelog"] = md_cl
           (out_dir / "latest.json").write_text(json.dumps(latest, indent=2) + "\n", encoding="utf-8", newline="\n")
           '@ | python -
           if ($LASTEXITCODE -ne 0) { throw "Failed to generate latest.json." }

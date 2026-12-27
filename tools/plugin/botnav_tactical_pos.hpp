@@ -65,8 +65,35 @@ constexpr float kMaxRearSideExpectedEnemies = 0.15f;
 constexpr float kOffAngleMinWatchBelief = 0.12f;
 constexpr std::int32_t kOffAngleHoldMinMs = 2500;
 constexpr std::int32_t kOffAngleHoldMaxMs = 5000;
+constexpr std::int32_t kOffAngleHoldStyleMinMs = 1200;
+constexpr std::int32_t kOffAngleHoldStyleMaxMs = 10000;
+constexpr float kOffAngleDynamicHotBelief = 0.22f;
+constexpr float kOffAngleDynamicHotDrainRate = 0.55f;
 constexpr std::int32_t kAngleBurnCooldownMs = 20000;
 constexpr float kAngleBurnRadiusU = 72.0f;
+constexpr std::int32_t kOffAngleMaxWalkMs = 6000;
+constexpr float kOffAngleArrivalRadiusU = 36.0f;
+
+// Shared dynamic off-angle & FFA rear-smear helpers (legacy !dynamic_drain is 100% untouched).
+inline float offangle_min_watch_belief(bool dynamic_drain) noexcept {
+    return dynamic_drain ? 0.08f : kOffAngleMinWatchBelief;
+}
+inline std::int32_t offangle_max_walk_ms(bool dynamic_drain) noexcept {
+    return dynamic_drain ? 9000 : kOffAngleMaxWalkMs;
+}
+inline bool offangle_rear_threat_blocks(
+    bool dynamic_drain, bool is_ffa, float rear_e, float watch_e, bool active_hold) noexcept {
+    if (!dynamic_drain) {
+        return rear_e >= kMaxRearSideExpectedEnemies;
+    }
+    const float ffa_scale = is_ffa ? 1.40f : 1.0f;
+    const float base_thr = 0.24f * ffa_scale;
+    if (!active_hold) {
+        return rear_e >= base_thr;
+    }
+    const float hard_thr = 0.35f * ffa_scale;
+    return (rear_e >= hard_thr) || (rear_e >= base_thr && rear_e >= watch_e * 0.85f);
+}
 
 // Elevated Window & Ledge Vantages (.btc1 v2 sill standoff clearance)
 constexpr float kVantageArrivalMinU = 12.0f;
@@ -726,6 +753,10 @@ struct OffAngleSelectIn {
     bool style_enabled = false;
     botstyle::TacticalPosStyleSlice style{};
     float watch_dist_u = 0.0f;           // optional sightline distance for CQC-only Corner Rat rejection (>620 u)
+    // Dynamic Hold Patience Rev 4 Section 3.5 #4 (default 1.0f / false = exact legacy parity).
+    float patience_scale = 1.0f;
+    bool dynamic_drain = false;
+    bool is_ffa = false;
 };
 
 struct OffAnglePick {
@@ -750,6 +781,75 @@ inline std::int32_t compute_offangle_hold_cap_ms(
     return std::clamp(base + jitter, kOffAngleHoldMinMs, kOffAngleHoldMaxMs);
 }
 
+// Prone Hotfix Rev 2: Pure 2-zone incoming/cross-zone BTZ exit resolver (reusable for WaW Deep Parity).
+// Handles direct incoming (nz -> my_zone), self-zone-inverted tall-grass/wide spots (my_zone -> nz),
+// and 2-hop cross-zone doorways (A -> B watched from C).
+inline bool resolve_incoming_exit(
+    const botnav::btz::BtzGraph& g,
+    std::uint8_t my_zone,
+    std::uint16_t watch_exit_idx,
+    std::uint8_t* out_primary_z,
+    std::uint8_t* out_bridge_z,
+    botbtc1::Vec3f* out_ec) noexcept {
+    if (!g.loaded() || watch_exit_idx == botbtc1::kAnyWatchExit) return false;
+    const std::uint32_t Z = g.zone_count();
+    if (my_zone >= Z) return false;
+    const botnav::btz::BtzExitDisk* ex = g.exit_by_index(static_cast<std::uint32_t>(watch_exit_idx));
+    if (!ex || ex->from_zone >= Z || ex->to_zone >= Z) return false;
+    std::uint8_t primary_z = botnav::btz::kNoZone;
+    std::uint8_t bridge_z = botnav::btz::kNoZone;
+    if (ex->from_zone == my_zone) {
+        if (ex->to_zone == my_zone) return false;
+        primary_z = ex->to_zone;
+        bridge_z = botnav::btz::kNoZone;
+    } else if (ex->to_zone == my_zone) {
+        primary_z = ex->from_zone;
+        bridge_z = botnav::btz::kNoZone;
+    } else {
+        primary_z = ex->from_zone;
+        bridge_z = ex->to_zone;
+    }
+    if (out_primary_z) *out_primary_z = primary_z;
+    if (out_bridge_z) *out_bridge_z = bridge_z;
+    if (out_ec) *out_ec = botbtc1::Vec3f{ex->center[0], ex->center[1], ex->center[2]};
+    return true;
+}
+
+// Prone Hotfix Rev 2: 3D + walk-time proximity gate before arming a NEW off-angle hold.
+// Prevents cross-map walkers (800-4500 u) and multi-story bots (|dz| > 72 u / walk_time_ds > 25)
+// from arming OffAngleHoldState early, burning kOffAngleMaxWalkMs on stairs, and poisoning expired locks.
+inline bool is_near_offangle_hold_zone(
+    const botnav::btz::BtzGraph& g,
+    std::uint8_t my_zone,
+    const botbtc1::Vec3f& origin,
+    std::uint8_t hold_z,
+    const botbtc1::Vec3f& goal_pos) noexcept {
+    if (!g.loaded()) return false;
+    const std::uint32_t Z = g.zone_count();
+    if (my_zone >= Z || hold_z >= Z) return false;
+    if (my_zone == hold_z) return true;
+    const float dx = origin.x - goal_pos.x;
+    const float dy = origin.y - goal_pos.y;
+    return (std::fabs(origin.z - goal_pos.z) <= 72.0f) &&
+           ((dx * dx + dy * dy) <= (450.0f * 450.0f)) &&
+           (g.walk_time_ds(my_zone, hold_z) <= 25u);
+}
+
+inline std::int32_t compute_scaled_offangle_hold_cap_ms(
+    int eff_offangle,
+    const OffAngleSelectIn& in) noexcept {
+    std::int32_t cap = compute_offangle_hold_cap_ms(eff_offangle, in.bot_idx, in.zone_id, in.now_ms);
+    const float pscale = (std::isfinite(in.patience_scale) && in.patience_scale > 0.0f) ? in.patience_scale : 1.0f;
+    const bool has_style_scale = in.style_enabled && in.style.offangle_hold_scale > 0.0f;
+    if (has_style_scale || std::fabs(pscale - 1.0f) > 1e-4f) {
+        const float mult = (has_style_scale ? in.style.offangle_hold_scale : 1.0f) * pscale;
+        cap = std::clamp(
+            static_cast<std::int32_t>(std::lround(static_cast<float>(cap) * mult)),
+            kOffAngleHoldStyleMinMs, kOffAngleHoldStyleMaxMs);
+    }
+    return cap;
+}
+
 // Select the best unburned off-angle spot in zone_id, respecting rear/side threat safety (< 0.15)
 // and 20 s killcam/damage angle-burn cooldown.
 inline OffAnglePick select_offangle_spot(
@@ -761,7 +861,7 @@ inline OffAnglePick select_offangle_spot(
     if (!offangle_enabled || !btc1.loaded()) return out;
     const int eff_offangle = in.style_enabled ? in.style.offangle_0_100 : in.tact_offangle_0_100;
     if (eff_offangle <= 0) return out;
-    if (!(in.watched_exit_expected >= kOffAngleMinWatchBelief)) return out;
+    if (!(in.watched_exit_expected >= offangle_min_watch_belief(in.dynamic_drain))) return out;
 #ifndef TACT_MUTANT_RAT_ACCEPTS_LONG_OFFANGLE
     if (in.style_enabled && in.style.cqc_interior_vantage_only &&
         in.watch_dist_u > botstyle::kCornerRatLongSwapU) {
@@ -770,7 +870,10 @@ inline OffAnglePick select_offangle_spot(
 #endif
 
 #ifndef TACT_MUTANT_IGNORES_REAR_THREAT
-    if (in.rear_side_max_expected >= kMaxRearSideExpectedEnemies) return out;
+    if (offangle_rear_threat_blocks(
+            in.dynamic_drain, in.is_ffa, in.rear_side_max_expected, in.watched_exit_expected, false)) {
+        return out;
+    }
 #endif
 
     // Ask Btc1Store for top-3 proactive off-angles (reusing exact sweet-spot + concealment ranking),
@@ -785,13 +888,7 @@ inline OffAnglePick select_offangle_spot(
         if (respect_burns && burns.is_burned(in.bot_idx, top[i].spot->pos, in.now_ms)) continue;
         out.spot = top[i].spot;
         out.score = top[i].score;
-        std::int32_t cap = compute_offangle_hold_cap_ms(eff_offangle, in.bot_idx, in.zone_id, in.now_ms);
-        if (in.style_enabled && in.style.offangle_hold_scale > 0.0f) {
-            cap = std::clamp(
-                static_cast<std::int32_t>(std::lround(static_cast<float>(cap) * in.style.offangle_hold_scale)),
-                1200, 7500);
-        }
-        out.hold_cap_ms = cap;
+        out.hold_cap_ms = compute_scaled_offangle_hold_cap_ms(eff_offangle, in);
         return out;
     }
     return out;
@@ -804,14 +901,14 @@ struct OffAngleHoldState {
     std::uint16_t spot_flags = 0u;
     botbtc1::Vec3f pos{};
     std::int32_t start_ms = 0;
-    std::int32_t arrived_ms = -1;     // hold_cap_ms starts on arrival (+20 s transit timeout while walking)
+    std::int32_t arrived_ms = -1;     // hold_cap_ms starts on arrival (+6 s transit timeout while walking)
     std::int32_t hold_cap_ms = 0;
+    // Dynamic Hold Patience Rev 4: integrated boredom clock for 0.55x hot-exit dynamic_drain.
+    std::int32_t last_tick_ms = -1;
+    float drained_ms = 0.0f;
 
     void reset() noexcept { *this = OffAngleHoldState{}; }
 };
-
-constexpr std::int32_t kOffAngleMaxWalkMs = 6000;
-constexpr float kOffAngleArrivalRadiusU = 36.0f;
 
 struct OffAngleHoldStepIn {
     int bot_idx = 0;
@@ -828,6 +925,10 @@ struct OffAngleHoldStepIn {
     // Archetype expression overrides (default OFF = base values)
     bool style_enabled = false;
     botstyle::TacticalPosStyleSlice style{};
+    // Dynamic Hold Patience Rev 4 Section 3.5 #4 (default false / 0 = 100% legacy parity).
+    bool dynamic_drain = false;
+    bool is_ffa = false;
+    std::int32_t external_sync_cap_ms = 0;  // >0 (INTENT_HOLDOUT_PRIMARY): sync hold_cap_ms to Brain remaining safety ms
 };
 
 struct OffAngleHoldOut {
@@ -852,7 +953,11 @@ inline void begin_offangle_hold(
     st.spot_flags = pick.spot->flags;
     st.pos = pick.spot->pos;
     st.start_ms = now_ms;
+#ifdef TACT_MUTANT_OFFANGLE_RECLAMPS_2500_5000
     st.hold_cap_ms = std::clamp(pick.hold_cap_ms, kOffAngleHoldMinMs, kOffAngleHoldMaxMs);
+#else
+    st.hold_cap_ms = std::clamp(pick.hold_cap_ms, kOffAngleHoldStyleMinMs, kOffAngleHoldStyleMaxMs);
+#endif
 }
 
 inline OffAngleHoldOut step_offangle_hold(
@@ -871,6 +976,7 @@ inline OffAngleHoldOut step_offangle_hold(
     if (st.arrived_ms < 0) {
         if (!in.has_bot_pos) {
             st.arrived_ms = st.start_ms;
+            st.last_tick_ms = st.arrived_ms;
         } else {
             const float dx = in.bot_pos.x - st.pos.x;
             const float dy = in.bot_pos.y - st.pos.y;
@@ -881,6 +987,7 @@ inline OffAngleHoldOut step_offangle_hold(
 #endif
             if ((dx * dx + dy * dy) <= (kOffAngleArrivalRadiusU * kOffAngleArrivalRadiusU) && z_ok) {
                 st.arrived_ms = in.now_ms;
+                st.last_tick_ms = in.now_ms;
             }
         }
     }
@@ -896,24 +1003,58 @@ inline OffAngleHoldOut step_offangle_hold(
         return out;
     }
 
-    // Hard hold cap (2.5-5.0 s from arrival), max transit walk (6.0 s), early belief drain, or rear/side threat emergence.
+    // One hold = one clock (Rev 4 Section 3.5 #4): when INTENT_HOLDOUT_PRIMARY supplies external_sync_cap_ms > 0,
+    // keep st.hold_cap_ms anchored to Brain's remaining holdout safety cap so it never snaps back to raw cover at 10 s!
+    if (arrived_now && in.external_sync_cap_ms > 0) {
+#ifndef TACT_MUTANT_OFFANGLE_IGNORES_SYNC_CAP
+        const std::int32_t elapsed_now = (in.now_ms > st.arrived_ms) ? (in.now_ms - st.arrived_ms) : 0;
+        const std::int32_t rem_cap = (in.external_sync_cap_ms > 1000) ? in.external_sync_cap_ms : 1000;
+        st.hold_cap_ms = (std::max)(static_cast<std::int32_t>(1000), elapsed_now + rem_cap);
+#endif
+    }
+
+    // Hold cap (legacy real elapsed or Rev 4 dynamic_drain 0.55x hot-exit integration), max transit walk (6/9 s),
+    // early belief drain, or rear/side threat emergence.
 #ifndef TACT_MUTANT_NO_HOLD_CAP
     if (!arrived_now) {
-        if ((in.now_ms - st.start_ms) >= kOffAngleMaxWalkMs) {
+        if ((in.now_ms - st.start_ms) >= offangle_max_walk_ms(in.dynamic_drain)) {
             st.reset();
             return out;
         }
-    } else if ((in.now_ms - st.arrived_ms) >= st.hold_cap_ms) {
-        st.reset();
-        return out;
+    } else if (!in.dynamic_drain) {
+        if ((in.now_ms - st.arrived_ms) >= st.hold_cap_ms) {
+            st.reset();
+            return out;
+        }
+    } else {
+        if (st.last_tick_ms < 0) st.last_tick_ms = st.arrived_ms;
+        const std::int32_t dt = std::clamp(in.now_ms - st.last_tick_ms, 0, 2500);
+        st.last_tick_ms = in.now_ms;
+#ifdef TACT_MUTANT_OFFANGLE_IGNORES_DYNAMIC_DRAIN
+        const float rate = 1.0f;
+#else
+        const float rate = (in.watched_exit_expected >= kOffAngleDynamicHotBelief) ? kOffAngleDynamicHotDrainRate : 1.0f;
+#endif
+        st.drained_ms += static_cast<float>(dt) * rate;
+        const std::int32_t real_elapsed = in.now_ms - st.arrived_ms;
+        const std::int32_t hard_cap = (in.external_sync_cap_ms > 0)
+            ? st.hold_cap_ms
+            : std::clamp(static_cast<std::int32_t>(std::lround(static_cast<float>(st.hold_cap_ms) * 1.85f)),
+                         st.hold_cap_ms, 18000);
+        if (st.drained_ms >= static_cast<float>(st.hold_cap_ms) || real_elapsed >= hard_cap) {
+            st.reset();
+            return out;
+        }
     }
 #endif
-    if (in.watched_exit_expected < kOffAngleMinWatchBelief) {
+    const float min_watch_belief = offangle_min_watch_belief(in.dynamic_drain);
+    if (in.watched_exit_expected < min_watch_belief) {
         st.reset();
         return out;
     }
 #ifndef TACT_MUTANT_IGNORES_REAR_THREAT
-    if (in.rear_side_max_expected >= kMaxRearSideExpectedEnemies) {
+    if (offangle_rear_threat_blocks(
+            in.dynamic_drain, in.is_ffa, in.rear_side_max_expected, in.watched_exit_expected, arrived_now)) {
         st.reset();
         return out;
     }
@@ -947,7 +1088,7 @@ inline OffAngleHoldOut step_offangle_hold(
     // Gun up (pre_ads_want) + honest belief on watched exit + target actually entering watched cone -> Ready;
     // unexpected flank outside watched cone -> Surprised (e.g. Unc 0.35 s Ready vs 0.70 s Surprised).
     out.earns_honest_ready = out.active && out.pre_ads_want &&
-                             (in.watched_exit_expected >= kOffAngleMinWatchBelief) &&
+                             (in.watched_exit_expected >= min_watch_belief) &&
                              in.target_in_watched_cone;
     return out;
 }

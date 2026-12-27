@@ -249,8 +249,13 @@ config_schema( phase, context )
         config_entry( "bots_nade_tempo", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_rides", 1, "int", "boot", "_bot_streaks", "none", context );
         config_entry( "bots_gun_swap_back", 1, "int", "boot", "_bot_episode", "none", context );
+        config_entry( "bots_low_clip_reload", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_arrival_crouch", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_ambush_prone", 1, "int", "boot", "_bot_episode", "none", context );
+        config_entry( "bots_prone_use", 2, "int", "boot", "_menu", "none", context );
+        config_entry( "bots_jumpshot_use", 2, "int", "boot", "_menu", "none", context );
+        config_entry( "bots_crouch_weave", 2, "int", "boot", "_menu", "none", context );
+        config_entry( "bots_hold_patience", 2, "int", "boot", "_menu", "none", context );
         config_entry( "bots_foresight", 1, "int", "boot", "_bot_episode", "none", context );
         // Mode strategies, tactical utility, corner clearing, and team-size-aware hunt spread enabled by default.
         config_entry( "bots_mode_strategy", 1, "int", "boot", "_bot_modes", "none", context );
@@ -292,12 +297,6 @@ config_schema( phase, context )
         config_entry( "bots_reflex_cone", 100, "int", "boot", "_menu", "none", context );
         config_entry( "bots_reflex_knife", true, "bool", "boot", "_menu", "none", context );
         config_entry( "bots_reflex_knife_pct", 25, "int", "boot", "_menu", "none", context );
-        config_entry( "bots_reflex_reload", true, "bool", "boot", "_menu", "none", context );
-        config_entry( "bots_reflex_reload_band", true, "bool", "boot", "_menu", "none", context );
-        config_entry( "bots_reflex_reload_bank", 1, "int", "boot", "_menu", "none", context );
-        config_entry( "bots_reflex_reload_cover", true, "bool", "boot", "_menu", "none", context );
-        config_entry( "bots_reflex_reload_hold_ms", 5000, "int", "boot", "_menu", "none", context );
-        config_entry( "bots_reflex_reload_persona", 1, "int", "boot", "_menu", "none", context );
         config_entry( "bots_reflex_swap", true, "bool", "boot", "_menu", "none", context );
         config_entry( "bots_reflex_swap_gain", 250, "int", "boot", "_menu", "none", context );
         config_entry( "bots_senses", true, "bool", "boot", "_menu", "none", context );

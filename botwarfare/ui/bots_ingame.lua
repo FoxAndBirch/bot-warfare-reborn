@@ -117,7 +117,7 @@ BW_IGTabs = {
     { id = 3, name = "Streaks & Sky", title = "KILLSTREAKS & SKY", desc1 = "Control bot killstreaks, piloted streaks, care packages, equipment targeting,", desc2 = "sky-shadow indoor cover, and dedicated anti-air responses." },
     { id = 4, name = "Personalities", title = "PERSONALITIES & CHAT", desc1 = "Tune bot archetypes, lobby chemistry, rare cameos, trash talk frequency,", desc2 = "chat replies, crossfire, or print/reroll everyone's personality live." },
     { id = 5, name = "Living & Squads", title = "LIVING BOTS & SQUADS", desc1 = "Control Living Bots moods, antics, teabagging, grudges, weapon envy,", desc2 = "buddy pairs, human wingmen, streak hunts, and flank route spread." },
-    { id = 6, name = "Senses & Audio", title = "SENSES & HEARING", desc1 = "Tune 3D directional hearing, quiet corner approaches, footstep thresholds,", desc2 = "gunfire masking, gunshot hearing radii, near-miss snaps, and smoke sight." },
+    { id = 6, name = "Senses & Movement", title = "SENSES & MOVEMENT", desc1 = "Tune 3D hearing, quiet approaches, footsteps, smoke sight,", desc2 = "prone holds & dropshots, jumpshots, and combat duck & weave." },
     { id = 9, name = "Presets", title = "ONE-CLICK PRESETS", desc1 = "Instantly switch the match to Classic Casual, Sweaty Lobby, Pure Chaos,", desc2 = "or Tactical settings in a single click." },
     { id = 7, name = "Next Map", title = "NEXT MAP & MODE", desc1 = "Pick or randomize the next map and game mode right from the match:", desc2 = "switch immediately, queue it for match end, or return to Private Lobby." },
 }
@@ -211,7 +211,7 @@ BW_IGTabRows = {
         { gsc_row = 12, kind = "step", label = "Bots That Join the Hunt", d1 = "Maximum number of enemy bots that break off to hunt a streaking player.", d2 = "Higher values send a heavier squad after you." },
         { gsc_row = 13, kind = "step", label = "Route & Flank Spread %", d1 = "How wide teams fan out across outer lanes and flank routes (0% direct, 100% wide).", d2 = "Raise to 70%-100% in big lobbies; bomb defuses still rush directly." },
     },
-    -- Tab 6 (index 7): Senses & Audio (man_senses)
+    -- Tab 6 (index 7): Senses & Movement (man_senses)
     {
         { gsc_row = 0, kind = "toggle", label = "Hearing & Suppression", d1 = "Master switch for bot hearing (footsteps, gunfire) and near-miss awareness.", d2 = "Turn OFF if you want bots relying strictly on line of sight." },
         { gsc_row = 1, kind = "toggle", label = "Directional 3D Hearing", d1 = "Use directional 3D audio propagation through doorways, corners, and landings.", d2 = "Gives bots realistic sound awareness without wallhacking." },
@@ -224,6 +224,10 @@ BW_IGTabRows = {
         { gsc_row = 8, kind = "step", label = "Silenced Gunshot Radius", d1 = "Maximum distance in map units at which bots hear suppressed weapons.", d2 = "Default 800 keeps silencers effective at medium and long range." },
         { gsc_row = 9, kind = "step", label = "Near-Miss Snap Radius", d1 = "Distance in units within which whizzing bullets snap a bot's attention.", d2 = "Higher values make bots react faster to missed shots." },
         { gsc_row = 10, kind = "step", label = "Smoke Point-Blank Sight", d1 = "Point-blank distance in units within which bots can spot enemies in smoke.", d2 = "Default 100 u allows close-range awareness; set 0 for total smoke blindness." },
+        { gsc_row = 11, kind = "step", label = "Bot Prone Use", d1 = "How often bots go prone holding angles, rooftops, and objectives plus dropshots.", d2 = "Off disables angle/objective prone and dropshots; High raises prone holds." },
+        { gsc_row = 12, kind = "step", label = "Jump-Shots & Jump-Clearing", d1 = "How often aggressive bots jumpshot in gunfights and jump-peek hot corners.", d2 = "Off disables bot jumpshots & corner jump-peeks; High boosts agile roles." },
+        { gsc_row = 13, kind = "step", label = "Combat Duck & Weave", d1 = "How often skilled bots duck and crouch-strafe during open gunfights.", d2 = "Off keeps strafes upright; scales by difficulty (absent on Rookie)." },
+        { gsc_row = 14, kind = "step", label = "Angle Holding & Patience", d1 = "How long bots hold sightlines and cutoffs before rotating when lanes go quiet.", d2 = "Off stops proactive camping (keeps obj defense); Patient holds hot lanes longer." },
     },
     -- Tab 7 (index 8): Next Map (nextmatch) - rendered by the full clickable map & mode grid
     {},

@@ -4,6 +4,41 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 
 ---
 
+## v1.2.0: Tactical Holds & Prone Overhaul, Proactive Reloads, Lobby Chemistry v2 & Map Data v3
+
+### Highlights
+- **Smarter Prone & Tactical Holds:** cleaner window vantages, off-angle holds & slope-safe ambushes.
+- **Proactive Reloads Fixed (#2):** bots top up spent mags between fights & in S&D cover cleanly.
+- **Domination & Lobby Chemistry v2:** smoother opening cap splits & richer lobby personalities.
+- **Stair Overhang & Jump-Link Fixes:** no more stair-edge ducking or grounded jump-link loops.
+- **Map Data v3 (Delta Update):** all 66 maps rebaked with cleaner stairs, doorways & drop-offs.
+- **In-Game Changelog & Menu Polish:** full patch notes in-game, Play Now, EMP & Weapon Lab fixes.
+
+### Detailed Changes
+- **Full-Funnel Holds, Overlooks, Route-Angles & Improved Prone Mechanics:**
+  - Upgraded bot positional holding across the entire decision funnel: bots now commit cleanly to window vantages, off-angle route holds, and arrival/ambush prone spots without oscillating between spots or letting passive roam candidates hijack active holds.
+  - Added terrain-sloped and balcony-sloped corner sightline pre-checks, `±15 u` prone leg-room width checks matching MW3's prone box, body yaw-lock during the prone drop transition (fixing premature crouch downgrades), and external-suppression alignment guards (tall grass, water, Bouncing Betties).
+  - Improved Free-for-All hold responsiveness with tighter transit bounds while keeping team-mode holds patient and natural, and fixed a mine-walk boundary loop where bots could oscillate around doorway corners before planting.
+- **Proactive Low-Clip Reload Fix (GitHub Issue #2):**
+  - Enabled `bots_low_clip_reload` by default (`1`) on MW3 so bots proactively top up partially spent magazines between gunfights instead of fighting on a few rounds until empty.
+  - Fixed the sprint Catch-22, hurt-in-cover S&D lockout, 500 ms fast-path cache/sampling bugs, and reload sprint cancellation (while keeping full survival sprint during open-ground retreats, air-support shelter, and urgent bomb defuses), plus critically-low `<= 1.5 s` quiet-time capping and a `50%` S&D quiet reload floor after 5 s.
+  - Retired 6 obsolete legacy `bots_reflex_reload*` config rows and documented `set bots_low_clip_reload "1"` in `server.cfg.example`.
+- **Domination & Lobby Chemistry v2 Upgrades:**
+  - Improved Domination opening capper locks, calm no-backtrack route splits, stable 2-cap defense splits, and contested-flag rescue coordination.
+  - Upgraded Lobby Chemistry v2 with deeper match personality profiles, calm post-kill transitions, and tighter mode/round-restart consistency.
+- **Stair Overhang Crouch Fix & Jump-Link Anti-Freeze:**
+  - Fixed bots prematurely ducking or snagging on stair overhang crouch-slivers via runtime crouch-entry weighting and late-crouch boundary handling.
+  - Fixed a shared short upward jump-link edge case (`LINK_JUMP` / `LINK_RUNJUMP`) where a bot grounded at takeoff could loop jump attempts in place.
+- **In-Game Changelog Viewer, Menu, Killstreak & Weapon Lab Polish:**
+  - Fixed Private Match Lobby update button clipping, upgraded the in-game update dialog to a full-width bulleted What's New billboard with a clickable **View Full Changelog** link, and added a paged **Full Changelog** viewer in the Bot Menu's **Updates & Info** tab.
+  - Fixed clicking **Play Now** in the in-game Bot Menu mid-match so map reloads apply cleanly instead of stalling.
+  - Fixed an EMP killstreak script error when a bot held EMP while an enemy Recon Drone was active.
+  - Added LAN-only Weapon Lab core-patch auto-reapply and live player-name persistence in `bwded.dll` so Plutonium launcher updates never silently wipe active Weapon Lab patches.
+- **Map Data v3 Pack (Delta-Updateable via Auto-Updater):**
+  - Re-baked all shipping MW3 maps with stair-overhang crouch-fringe cleanup, snapped spawn anchor protection, the 2-part deep drop-lip clearance guard, reactive rooftop ladder descents, low-lintel doorways, cliff-rim safety, and full dead-end pruning. Existing `Map Data v2` players receive an automatic **`v2 -> v3` update** via `bwr-updater.exe`.
+
+---
+
 ## v1.1.1: Objective Polish, Indoor Grenades, Foliage Vision & Menu Cleanup
 
 - **Redesigned & Decluttered Bot Menus:**

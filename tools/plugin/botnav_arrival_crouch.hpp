@@ -36,6 +36,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <type_traits>
 
 namespace botarrive {
 
@@ -55,17 +56,45 @@ constexpr float kObjAmbushCrouchMinDistU = 150.0f;
 
 // standstill prone ambush thresholds (active only when bots_ambush_prone == 1).
 constexpr float kProneLegBackU = 48.0f;
+constexpr float kProneLegBackRelaxedU = 36.0f;        // Prone Leg-Room Hotfix Rev 2: level >= 2 (-36..0 u -> 47.2 u > 46 u wall)
+constexpr float kProneLegStepRelaxedU = 9.0f;         // 4 samples: 9, 18, 27, 36 u
+constexpr float kProneLegLateralDistBackU = 18.0f;    // WS3.3 anti-planking lateral lookup distance behind origin
+constexpr float kProneLegLateralHalfWidthU = 15.0f;   // +/-15 u sideways floor check (matches IW5 PM_CheckProne 30 u width)
 constexpr float kProneLegFrontU = 24.0f;
 constexpr float kProneLegMaxDzU = 6.0f;
+constexpr float kProneLegMaxDzRelaxedU = 9.0f;        // Combat Movement Rev 4: relaxed_box == false callers
+constexpr float kProneLegMaxDzBoxRelaxedU = 12.0f;    // Prone Leg-Room Hotfix Rev 2: relaxed_box == true / level >= 2
 constexpr float kProneEyeHeightU = 11.0f;
 constexpr float kProneRayLowHeightU = 28.0f;
 constexpr float kProneRayHighHeightU = 48.0f;
+constexpr float kProneRayMidHeightU = 36.0f;          // level >= 2 crouched chest / standing stomach
+constexpr float kProneRayUpperHeightU = 50.0f;        // level >= 2 crouched head / standing upper chest
 constexpr float kProneMinWatchDistU = 220.0f;
+constexpr float kProneMinWatchDistRelaxedU = 140.0f;  // Prone Hotfix Rev 2: level >= 2 (absorbs 180 u ring - 36 u arrival radius)
+constexpr float kProneDiagOffsetDeg = 25.0f;          // +/-25 deg diagonal leg-room fallback
+constexpr float kProneDiagWideOffsetDeg = 45.0f;      // +/-45 deg wide diagonal leg-room fallback (relaxed_box / level >= 2)
+constexpr float kProneAlignYawTolDeg = 15.0f;         // align_before_prone yaw threshold (0 deg & +/-25 deg)
+constexpr float kProneAlignWideYawTolDeg = 8.0f;      // tighter align_before_prone yaw threshold (+/-45 deg)
+constexpr std::int32_t kProneAlignTimeoutMs = 600;    // max yaw-alignment wait before attempting prone
+constexpr std::int32_t kProneLatchWatchdogMs = 450;   // opt-in PMF_PRONE physical latch timeout after aligned
+constexpr std::int32_t kProneCalmReproneNormalMs = 4000;
+constexpr std::int32_t kProneCalmReproneHighMs = 2500;
+constexpr float kProneCalmReproneMaxShiftU = 16.0f;
 constexpr float kProneWakeCloseDistU = 180.0f;
+constexpr float kProneWakeCloseInArcDistU = 135.0f;   // Prone Hotfix Rev 2 (Catch #4a): level >= 2 in-arc doorway stay-prone
 constexpr float kProneWakeOffArcDeg = 55.0f;
+constexpr float kProneWakeBodyClampDeg = 70.0f;       // 15 deg inside IW5/T4 hardcoded +/-85 deg prone yaw clamp
 constexpr std::int32_t kProneWakeNoTraceMs = 350;
 constexpr std::int32_t kProneRecentHitWindowMs = 250;
 constexpr int kProneRayBudgetPerFrame = 4;  // 2 rays/bot -> at most 2 prone arrivals checked per 50 ms frame
+
+constexpr float prone_leg_max_dz(std::uint8_t prone_use_level) noexcept {
+    return (prone_use_level >= 2u) ? kProneLegMaxDzBoxRelaxedU : kProneLegMaxDzU;
+}
+
+constexpr float prone_min_watch_dist(std::uint8_t prone_use_level) noexcept {
+    return (prone_use_level >= 2u) ? kProneMinWatchDistRelaxedU : kProneMinWatchDistU;
+}
 
 // The stance to give the mover.
 // When ambush_prone_on == false (default), kProne passes through unchanged (100% as before).
@@ -315,27 +344,135 @@ struct FloorSample {
     std::uint32_t area = 0u;
 };
 
-// Gate 1: .bna flat leg-room (-48 u back to +24 u front along watch_yaw_deg within |dz| <= 6 u, joined areas).
+// Gate 1: .bna flat leg-room (-48 u back to +24 u front along watch_yaw_deg within |dz| <= dz_cap, joined areas).
+// Rev 4 WaW-safe extension (keeps bool return & 6-arg legacy default = 6 u, no diag, no forward drop):
+//   - allow_diag: tries 0 deg, then +25 deg, then -25 deg (writes winning offset to out_diag_offset_deg).
+//   - allow_forward_drop: on open rooftops/ridges, requires solid flat roof along 0..-48 u behind while
+//     permitting forward drop-off (!fn.ok or fn.z < f0.z - dz_cap) along +12..+24 u ahead (still rejects
+//     upward obstacles fn.z > f0.z + dz_cap).
+//   - max_dz_u <= 0 selects 12 u when relaxed_box == true, 9 u when (allow_diag || allow_forward_drop), else legacy 6 u.
+//   - relaxed_box == true (level >= 2): walks rear 9, 18, 27, 36 u within dz_cap (12 u default), skips forward
+//     floor loop (IW5 0x41a6c0 has zero forward floor requirement), and probes 0 -> +25 -> -25 -> +45 -> -45 deg.
+//   - require_lateral_width == true (narrow-ledge vantages): after centerline passes, checks 2 cheap .bna samples
+//     at d = -18 u offset +/-12 u sideways to reject 16-22 u crane beams/rails while keeping 28-40 u balconies.
 template <class FloorFn, class JoinedFn>
 inline bool check_prone_leg_room(float ox, float oy, float oz, float watch_yaw_deg,
-                                 FloorFn&& floor_at, JoinedFn&& joined) noexcept {
+                                 FloorFn&& floor_at, JoinedFn&& joined,
+                                 bool allow_diag = false, bool allow_forward_drop = false,
+                                 float* out_diag_offset_deg = nullptr,
+                                 float max_dz_u = -1.0f,
+                                 bool relaxed_box = false,
+                                 bool require_lateral_width = false) noexcept {
+    if (out_diag_offset_deg != nullptr) *out_diag_offset_deg = 0.0f;
     const FloorSample f0 = floor_at(ox, oy, oz);
     if (!f0.ok) return false;
-    const float rad = watch_yaw_deg * 0.01745329252f;
-    const float fx = std::cos(rad);
-    const float fy = std::sin(rad);
-    auto trace_dir = [&](float dx, float dy, float step_u, float max_u) -> bool {
-        FloorSample prev = f0;
-        for (float d = step_u; d <= max_u + 0.01f; d += step_u) {
-            const FloorSample fn = floor_at(ox + dx * d, oy + dy * d, prev.z);
-            if (!fn.ok) return false;
-            if (std::fabs(fn.z - f0.z) > kProneLegMaxDzU) return false;
-            if (fn.area != prev.area && !joined(prev.area, fn.area)) return false;
-            prev = fn;
+    const float dz_cap =
+        (max_dz_u > 0.0f)
+            ? max_dz_u
+            : (relaxed_box
+                   ? kProneLegMaxDzBoxRelaxedU
+                   : ((allow_diag || allow_forward_drop) ? kProneLegMaxDzRelaxedU : kProneLegMaxDzU));
+
+    auto check_one_yaw = [&](float yaw_deg) -> bool {
+        const float rad = yaw_deg * 0.01745329252f;
+        const float fx = std::cos(rad);
+        const float fy = std::sin(rad);
+        FloorSample mid_sample = f0;
+        // Rear leg clearance: relaxed_box walks 9, 18, 27, 36 u; legacy walks 16, 32, 48 u.
+        {
+            FloorSample prev = f0;
+            const float rear_step = relaxed_box ? kProneLegStepRelaxedU : 16.0f;
+            const float rear_max = relaxed_box ? kProneLegBackRelaxedU : kProneLegBackU;
+            for (float d = rear_step; d <= rear_max + 0.01f; d += rear_step) {
+                const FloorSample fn = floor_at(ox - fx * d, oy - fy * d, prev.z);
+                if (!fn.ok) return false;
+                if (std::fabs(fn.z - f0.z) > dz_cap) return false;
+                if (fn.area != prev.area && !joined(prev.area, fn.area)) return false;
+                if (std::fabs(d - kProneLegLateralDistBackU) <= (rear_step * 0.5f + 0.01f)) {
+                    mid_sample = fn;
+                }
+                prev = fn;
+            }
         }
+        // Forward muzzle/chest clearance (+12..+24 u): skipped when relaxed_box == true
+        // (walls ahead are caught by sightline rays and forward drop-offs are permitted).
+        if (!relaxed_box) {
+            FloorSample prev = f0;
+            bool dropped = false;
+            for (float d = 12.0f; d <= kProneLegFrontU + 0.01f; d += 12.0f) {
+                const FloorSample fn = floor_at(ox + fx * d, oy + fy * d, dropped ? f0.z : prev.z);
+                if (!allow_forward_drop) {
+                    if (!fn.ok) return false;
+                    if (std::fabs(fn.z - f0.z) > dz_cap) return false;
+                    if (fn.area != prev.area && !joined(prev.area, fn.area)) return false;
+                    prev = fn;
+                } else {
+                    if (!fn.ok) {
+                        dropped = true;
+                        continue;
+                    }
+                    if (fn.z > f0.z + dz_cap) return false;  // reject upward parapet / obstacle ahead
+                    if (fn.z < f0.z - dz_cap) {
+                        dropped = true;                      // forward rooftop drop-off permitted
+                        continue;
+                    }
+                    if (!dropped && fn.area != prev.area && !joined(prev.area, fn.area)) return false;
+                    prev = fn;
+                }
+            }
+        }
+#ifndef ARRIVAL_MUTANT_PRONE_SKIPS_LATERAL_WIDTH
+        if (require_lateral_width) {
+            const float mx = ox - fx * kProneLegLateralDistBackU;
+            const float my = oy - fy * kProneLegLateralDistBackU;
+            const float sx = -fy;
+            const float sy = fx;
+            const float signs[2] = {1.0f, -1.0f};
+            for (int si = 0; si < 2; ++si) {
+                const FloorSample fl = floor_at(
+                    mx + sx * (signs[si] * kProneLegLateralHalfWidthU),
+                    my + sy * (signs[si] * kProneLegLateralHalfWidthU),
+                    mid_sample.z);
+                if (!fl.ok) return false;
+                if (std::fabs(fl.z - f0.z) > dz_cap) return false;
+                const bool joined_ok =
+                    (fl.area == f0.area) || joined(f0.area, fl.area) ||
+                    (mid_sample.area != f0.area && (fl.area == mid_sample.area || joined(mid_sample.area, fl.area)));
+                if (!joined_ok) return false;
+            }
+        }
+#else
+        (void)require_lateral_width;
+        (void)mid_sample;
+#endif
         return true;
     };
-    return trace_dir(-fx, -fy, 16.0f, kProneLegBackU) && trace_dir(fx, fy, 12.0f, kProneLegFrontU);
+
+    if (check_one_yaw(watch_yaw_deg)) {
+        if (out_diag_offset_deg != nullptr) *out_diag_offset_deg = 0.0f;
+        return true;
+    }
+    if (allow_diag) {
+        if (check_one_yaw(wrap_angle_deg_180(watch_yaw_deg + kProneDiagOffsetDeg))) {
+            if (out_diag_offset_deg != nullptr) *out_diag_offset_deg = kProneDiagOffsetDeg;
+            return true;
+        }
+        if (check_one_yaw(wrap_angle_deg_180(watch_yaw_deg - kProneDiagOffsetDeg))) {
+            if (out_diag_offset_deg != nullptr) *out_diag_offset_deg = -kProneDiagOffsetDeg;
+            return true;
+        }
+        if (relaxed_box) {
+            if (check_one_yaw(wrap_angle_deg_180(watch_yaw_deg + kProneDiagWideOffsetDeg))) {
+                if (out_diag_offset_deg != nullptr) *out_diag_offset_deg = kProneDiagWideOffsetDeg;
+                return true;
+            }
+            if (check_one_yaw(wrap_angle_deg_180(watch_yaw_deg - kProneDiagWideOffsetDeg))) {
+                if (out_diag_offset_deg != nullptr) *out_diag_offset_deg = -kProneDiagWideOffsetDeg;
+                return true;
+            }
+        }
+    }
+    return false;
 }
 
 struct AmbushProneIn {
@@ -368,30 +505,91 @@ struct AmbushProneIn {
     float live_aim_yaw_deg = 0.0f;
     // Stay kPending for 1 tick on arrived && !arrived_prev while objective sector-scan populates focus_pt.
     bool defer_missing_watch = false;
+    // Combat Movement Tuning Rev 4 (all default-safe = exact legacy / WaW T4 behavior).
+    std::uint8_t prone_use_level = 1u;        // 1=legacy (6u/220u, no calm re-prone), 2=normal (12u/140u, 4s), 3=high (2.5s)
+    bool allow_diag = false;                  // probe +/-25 deg yaw offsets if 0 deg leg-room fails
+    bool allow_wide_diag = false;             // also probe +/-45 deg yaw offsets (1-arg fallback parity with relaxed_box)
+    bool allow_forward_drop = false;          // rooftop/ridge forward overhang flag
+    bool require_lateral_width = false;       // WS3.3: +/-12 u lateral .bna check on narrow-ledge vantages
+    bool pitch_clamped = false;               // WS4: +/-37 deg prone pitch clamp veto on indirect-corner fallback
+    bool check_prone_latch = false;           // opt-in 450 ms PMF_PRONE physical latch watchdog (MW3 true, WaW T4 false!)
+    bool is_prone_actual = false;             // live (pm_flags & kPmFlagProne) != 0
+    bool prone_suppressed_externally = false; // e.g. eff_foliage_floor tall-grass rise pauses 450 ms latch timer
+    float current_body_yaw_deg = 0.0f;        // live body/view yaw for align_before_prone (>15 deg check)
+    float origin_x = 0.0f;                    // bot origin XY for <=16 u 0-ray cached calm re-prone
+    float origin_y = 0.0f;
+};
+
+// Classification returned by Step 1 of WS4 indirect-corner sightline fallback (2 rays max: +40 u crouch, +60 u stand).
+enum class SightFallbackClass : std::uint8_t {
+    kCrouchOpen  = 0u,  // +40 u crouch ray clear -> real low cover (15-35 u curb/crate) -> kDowngraded (++down_sight)
+    kStandOnly   = 1u,  // !crouch_open && stand_open -> real waist-high cover (40-55 u) -> kDowngradedStand (++down_stand)
+    kBothBlocked = 2u,  // !crouch_open && !stand_open -> indirect/corner watch point -> Step 2 foreground check
 };
 
 struct AmbushProneOut {
     bool hold_prone = false;
     bool downgraded_to_crouch = false;
+    bool downgraded_to_stand = false;
     bool woke_up = false;
+    bool align_before_prone = false;
+    bool hold_align_yaw = false;              // keeps body yaw locked on align_yaw_deg during PM_CheckProne drop until is_prone_actual latches
+    float align_yaw_deg = 0.0f;
+};
+
+// Round-safe, edge-counted telemetry for AmbushProneTable (Prone Hotfix Rev 2, Fix 5 / Catch #6).
+// clear_all() preserves these across rounds; reset_counters() resets them only on map reset (bodyg::reset_all()).
+struct ProneCounters {
+    std::uint64_t arrivals = 0;
+    std::uint64_t eligible = 0;
+    std::uint64_t eligible_corner = 0;
+    std::uint64_t held = 0;
+    std::uint64_t down_watch = 0;
+    std::uint64_t down_leg = 0;
+    std::uint64_t down_sight = 0;
+    std::uint64_t down_latch = 0;
+    std::uint64_t down_stand = 0;
+    std::uint64_t woke = 0;
+    std::uint64_t reproned = 0;
 };
 
 class AmbushProneTable {
 public:
+    const ProneCounters& counters() const noexcept { return counters_; }
+    void reset_counters() noexcept { counters_ = ProneCounters{}; }
+
     bool is_holding(int bot) const noexcept {
         if (bot < 0 || bot >= kMaxBots) return false;
         return slots_[static_cast<std::size_t>(bot)].holding;
     }
 
+    bool is_aligning(int bot, std::uint32_t goal_seq) const noexcept {
+        if (bot < 0 || bot >= kMaxBots) return false;
+        const Slot& s = slots_[static_cast<std::size_t>(bot)];
+        return s.goal_seq == goal_seq && s.eval == Eval::kEligible && s.aligning;
+    }
+
     bool is_downgraded(int bot, std::uint32_t goal_seq) const noexcept {
         if (bot < 0 || bot >= kMaxBots) return false;
         const Slot& s = slots_[static_cast<std::size_t>(bot)];
-        return s.goal_seq == goal_seq && s.eval == Eval::kDowngraded;
+        return s.goal_seq == goal_seq &&
+               (s.eval == Eval::kDowngraded || s.eval == Eval::kDowngradeCheckPending);
+    }
+
+    bool is_downgraded_stand(int bot, std::uint32_t goal_seq) const noexcept {
+        if (bot < 0 || bot >= kMaxBots) return false;
+        const Slot& s = slots_[static_cast<std::size_t>(bot)];
+        return s.goal_seq == goal_seq && s.eval == Eval::kDowngradedStand;
     }
 
     float watch_yaw_deg(int bot) const noexcept {
         if (bot < 0 || bot >= kMaxBots) return 0.0f;
         return slots_[static_cast<std::size_t>(bot)].watch_yaw_deg;
+    }
+
+    float align_yaw_deg(int bot) const noexcept {
+        if (bot < 0 || bot >= kMaxBots) return 0.0f;
+        return slots_[static_cast<std::size_t>(bot)].align_yaw_deg;
     }
 
     // Pre-FightLegs check: if currently holding prone, verifies all 5 instant 1-frame wake-ups.
@@ -409,38 +607,131 @@ public:
             s = Slot{};
             s.goal_seq = in.goal_seq;
             s.wake_ms = in.now_ms;
+            ++counters_.woke;
             return false;
         }
 #endif
         const float wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : s.watch_yaw_deg;
         if (!in.alive || in.remote || !in.on_ground || in.busy || in.vantage_active ||
             !in.arrived || in.goal_stance != kProne ||
-            wake_up_triggered(in, wake_yaw, s.entered_ms)) {
+            wake_up_triggered(in, wake_yaw, s.entered_ms, s.latched_body_yaw_deg)) {
             s.holding = false;
+            s.aligning = false;
             s.eval = Eval::kWokeUp;
             s.wake_ms = in.now_ms;
+            s.calm_since_ms = -1;
+            ++counters_.woke;
             return false;
         }
 #ifdef ARRIVAL_MUTANT_PRONE_1800MS_TIMER
         if (in.has_target && (in.now_ms - s.entered_ms) >= 1800) {
             s.holding = false;
+            s.aligning = false;
             s.eval = Eval::kWokeUp;
             s.wake_ms = in.now_ms;
+            s.calm_since_ms = -1;
+            ++counters_.woke;
             return false;
         }
 #endif
         return true;
     }
 
-    // Post-Corridor step: evaluates dual-gate once per arrived goal_seq, maintains hold_prone, or wakes up in 1 frame.
+    // Post-Corridor step (6-arg legacy overload; existing tests & legacy callers call this unchanged).
     template <class LegRoomFn, class SightRayFn, class CanSpendFn>
     AmbushProneOut step(bool on, int bot, const AmbushProneIn& in,
                         LegRoomFn&& leg_room_ok, SightRayFn&& sight_ray_ok, CanSpendFn&& can_spend_rays) noexcept {
+        return step_impl<false, false>(on, bot, in, leg_room_ok, sight_ray_ok, can_spend_rays,
+                                       []() noexcept { return SightFallbackClass::kCrouchOpen; },
+                                       []() noexcept { return false; });
+    }
+
+    // Post-Corridor step (7-arg Rev 4 overload with waist-cover crouch_clear_ok callback for kDowngradedStand
+    // and kDowngradeCheckPending when the 4-ray per-frame budget is full on arrival sight/leg or watchdog downgrade).
+    template <class LegRoomFn, class SightRayFn, class CanSpendFn, class CrouchClearFn>
+    AmbushProneOut step(bool on, int bot, const AmbushProneIn& in,
+                        LegRoomFn&& leg_room_ok, SightRayFn&& sight_ray_ok, CanSpendFn&& can_spend_rays,
+                        CrouchClearFn&& crouch_clear_ok) noexcept {
+        auto classify = [&]() noexcept -> SightFallbackClass {
+            return crouch_clear_ok() ? SightFallbackClass::kCrouchOpen : SightFallbackClass::kStandOnly;
+        };
+        return step_impl<true, false>(on, bot, in, leg_room_ok, sight_ray_ok, can_spend_rays,
+                                      classify, []() noexcept { return false; });
+    }
+
+    // Post-Corridor step (8-arg WS4 overload with budgeted 2-ray-per-tick indirect-corner fallback:
+    // crouch_stand_class classifies +40/+60 u cover vs indirect corner; corner_fg_ok traces terrain/balcony-sloped
+    // 180 u foreground rays when !pitch_clamped && kBothBlocked && watch_dist_2d >= 140 u).
+    template <class LegRoomFn, class SightRayFn, class CanSpendFn, class CrouchStandFn, class CornerFgFn>
+    AmbushProneOut step(bool on, int bot, const AmbushProneIn& in,
+                        LegRoomFn&& leg_room_ok, SightRayFn&& sight_ray_ok, CanSpendFn&& can_spend_rays,
+                        CrouchStandFn&& crouch_stand_class, CornerFgFn&& corner_fg_ok) noexcept {
+        return step_impl<true, true>(on, bot, in, leg_room_ok, sight_ray_ok, can_spend_rays,
+                                     crouch_stand_class, corner_fg_ok);
+    }
+
+    void clear(int bot) noexcept {
+        if (bot < 0 || bot >= kMaxBots) return;
+        slots_[static_cast<std::size_t>(bot)] = Slot{};
+    }
+
+    void clear_all() noexcept {
+        for (int b = 0; b < kMaxBots; ++b) clear(b);
+    }
+
+private:
+    enum class Eval : std::uint8_t {
+        kPending = 0u,
+        kEligible = 1u,
+        kDowngraded = 2u,
+        kWokeUp = 3u,
+        kDowngradedStand = 4u,
+        kDowngradeCheckPending = 5u,
+        kCornerCheckPending = 6u,
+        kCornerFgPending = 7u,
+    };
+
+    enum class DownReason : std::uint8_t {
+        kLatch = 0u,
+        kSight = 1u,
+        kLeg   = 2u,
+    };
+
+    struct Slot {
+        std::uint32_t goal_seq = 0u;
+        Eval eval = Eval::kPending;
+        DownReason pending_down_reason = DownReason::kLatch;
+        bool holding = false;
+        bool aligning = false;
+        bool aligned_once = false;
+        bool deferred_once = false;
+        bool verified_once = false;
+        bool arrival_counted = false;
+        bool from_calm_reprone = false;
+        float verified_origin_x = 0.0f;
+        float verified_origin_y = 0.0f;
+        float watch_yaw_deg = 0.0f;
+        float diag_offset_deg = 0.0f;
+        float align_yaw_deg = 0.0f;
+        float latched_body_yaw_deg = 0.0f;
+        std::int32_t entered_ms = 0;
+        std::int32_t align_start_ms = 0;
+        std::int32_t latch_start_ms = -1;
+        std::int32_t calm_since_ms = -1;
+        std::int32_t wake_ms = -100000;
+    };
+
+    template <bool HasCrouchClearCb, bool HasCornerFallback,
+              class LegRoomFn, class SightRayFn, class CanSpendFn,
+              class CrouchStandFn, class CornerFgFn>
+    AmbushProneOut step_impl(bool on, int bot, const AmbushProneIn& in,
+                             LegRoomFn&& leg_room_ok, SightRayFn&& sight_ray_ok, CanSpendFn&& can_spend_rays,
+                             CrouchStandFn&& crouch_stand_class, CornerFgFn&& corner_fg_ok) noexcept {
         AmbushProneOut out{};
         if (bot < 0 || bot >= kMaxBots) return out;
         Slot& s = slots_[static_cast<std::size_t>(bot)];
         if (!on) {
-            if (s.holding || s.eval != Eval::kPending) s = Slot{};
+            if (s.holding || s.aligning || s.eval != Eval::kPending) s = Slot{};
             return out;
         }
         if (s.wake_ms == in.now_ms) {
@@ -454,6 +745,7 @@ public:
             s.goal_seq = in.goal_seq;
             if (was_holding) {
                 s.wake_ms = in.now_ms;
+                ++counters_.woke;
                 out.woke_up = true;
                 return out;
             }
@@ -462,119 +754,459 @@ public:
         const bool basic_ok = in.alive && !in.remote && in.on_ground && !in.busy &&
                               !in.vantage_active && in.goal_stance == kProne;
         if (!basic_ok || !in.arrived || in.walking) {
-            if (s.holding) {
+            if (s.holding || s.aligning) {
                 s.holding = false;
+                s.aligning = false;
                 s.eval = Eval::kWokeUp;
+                s.calm_since_ms = -1;
+                ++counters_.woke;
                 out.woke_up = true;
+            } else if (s.eval == Eval::kCornerCheckPending || s.eval == Eval::kCornerFgPending) {
+                s.eval = Eval::kPending;
+                s.from_calm_reprone = false;
             }
             return out;
         }
-        if (s.eval == Eval::kWokeUp) {
+
+        auto bump_crouch_down_counter = [&](DownReason r) noexcept {
+            if (r == DownReason::kSight) {
+                ++counters_.down_sight;
+            } else if (r == DownReason::kLeg) {
+                ++counters_.down_leg;
+            } else {
+                ++counters_.down_latch;
+            }
+        };
+
+        auto finish_downgrade_with_crouch_check = [&](DownReason r) noexcept {
+            s.holding = false;
+            s.aligning = false;
+            s.from_calm_reprone = false;
+            if constexpr (HasCrouchClearCb) {
+                if (!can_spend_rays(2)) {
+                    s.eval = Eval::kDowngradeCheckPending;
+                    s.pending_down_reason = r;
+                    out.downgraded_to_crouch = true;
+                    return;
+                }
+                const SightFallbackClass cls = crouch_stand_class();
+                if (cls == SightFallbackClass::kStandOnly) {
+                    s.eval = Eval::kDowngradedStand;
+                    ++counters_.down_stand;
+                    out.downgraded_to_stand = true;
+                } else {
+                    s.eval = Eval::kDowngraded;
+                    bump_crouch_down_counter(r);
+                    out.downgraded_to_crouch = true;
+                }
+            } else {
+                s.eval = Eval::kDowngraded;
+                bump_crouch_down_counter(r);
+                out.downgraded_to_crouch = true;
+            }
+        };
+
+        auto enter_eligible = [&](float watch_yaw, float diag_offset, bool from_corner) noexcept {
+            s.eval = Eval::kEligible;
+            ++counters_.eligible;
+            if (from_corner) ++counters_.eligible_corner;
+            if (s.from_calm_reprone) {
+                ++counters_.reproned;
+                s.from_calm_reprone = false;
+            }
+            s.holding = false;
+            s.aligning = false;
+            s.aligned_once = false;
+            s.goal_seq = in.goal_seq;
+            s.watch_yaw_deg = watch_yaw;
+            s.diag_offset_deg = diag_offset;
+            s.align_yaw_deg = wrap_angle_deg_180(watch_yaw + diag_offset);
+            s.latched_body_yaw_deg = s.align_yaw_deg;
+            s.verified_once = true;
+            s.verified_origin_x = in.origin_x;
+            s.verified_origin_y = in.origin_y;
+            s.entered_ms = in.now_ms;
+            s.align_start_ms = in.now_ms;
+            s.latch_start_ms = -1;
+            s.calm_since_ms = -1;
+        };
+
+        if (s.eval == Eval::kDowngradedStand) {
+            out.downgraded_to_stand = true;
+            return out;
+        }
+        if (s.eval == Eval::kDowngradeCheckPending) {
+            finish_downgrade_with_crouch_check(s.pending_down_reason);
             return out;
         }
         if (s.eval == Eval::kDowngraded) {
             out.downgraded_to_crouch = true;
             return out;
         }
-        if (s.eval == Eval::kEligible && s.holding) {
-            const float wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : s.watch_yaw_deg;
-            if (wake_up_triggered(in, wake_yaw, s.entered_ms)) {
+
+        // 0-ray cached calm re-prone (level >= 2 only; level 1 / legacy stays kWokeUp permanently).
+        if (s.eval == Eval::kWokeUp) {
+            if (in.prone_use_level < 2u) {
+                return out;
+            }
+            const bool recent_hit = in.has_incoming_hit && in.now_ms >= in.incoming_hit_ms &&
+                                    (in.now_ms - in.incoming_hit_ms) <= kProneRecentHitWindowMs;
+            const bool is_calm = !in.has_target && !in.evading_hazard && !recent_hit;
+            if (!is_calm) {
+                s.calm_since_ms = -1;
+                return out;
+            }
+            if (s.calm_since_ms < 0) {
+                s.calm_since_ms = in.now_ms;
+                return out;
+            }
+            const std::int32_t settle_ms =
+                (in.prone_use_level >= 3u) ? kProneCalmReproneHighMs : kProneCalmReproneNormalMs;
+            if ((in.now_ms - s.calm_since_ms) < settle_ms) {
+                return out;
+            }
+            const float sdx = in.origin_x - s.verified_origin_x;
+            const float sdy = in.origin_y - s.verified_origin_y;
+            const float shift_u = std::sqrt(sdx * sdx + sdy * sdy);
+            const bool fresh_watch_ok =
+                !in.has_watch ||
+                (std::fabs(wrap_angle_deg_180(in.watch_yaw_deg - s.watch_yaw_deg)) <= 25.0f);
+            s.calm_since_ms = -1;
+#ifndef ARRIVAL_MUTANT_PRONE_REPRONE_SPENDS_RAYS
+            if (s.verified_once && shift_u <= kProneCalmReproneMaxShiftU && fresh_watch_ok) {
+                s.eval = Eval::kEligible;
                 s.holding = false;
+                s.aligning = false;
+                s.aligned_once = false;
+                s.latched_body_yaw_deg = s.align_yaw_deg;
+                s.entered_ms = in.now_ms;
+                s.align_start_ms = in.now_ms;
+                s.latch_start_ms = -1;
+                ++counters_.reproned;
+            } else {
+                s.eval = Eval::kPending;
+                s.deferred_once = false;
+                s.arrival_counted = false;
+                s.from_calm_reprone = true;
+            }
+#else
+            (void)shift_u;
+            (void)fresh_watch_ok;
+            s.eval = Eval::kPending;
+            s.deferred_once = false;
+            s.arrival_counted = false;
+            s.from_calm_reprone = true;
+#endif
+        }
+
+        // Eval::kPending: first arrival tick for this goal_seq (or re-verify after >16 u shift / >25 deg yaw turn).
+        if (s.eval == Eval::kPending) {
+            if (!s.arrival_counted) {
+                s.arrival_counted = true;
+                ++counters_.arrivals;
+            }
+            const std::int32_t pre_hit_floor = in.now_ms - kProneRecentHitWindowMs;
+            const float init_wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : in.watch_yaw_deg;
+            if (wake_up_triggered(in, init_wake_yaw, pre_hit_floor, init_wake_yaw)) {
                 s.eval = Eval::kWokeUp;
+                s.calm_since_ms = -1;
+                s.from_calm_reprone = false;
+                ++counters_.woke;
+                out.woke_up = true;
+                return out;
+            }
+            const float min_watch_u = prone_min_watch_dist(in.prone_use_level);
+            if (!in.has_watch || in.watch_dist_2d < min_watch_u) {
+                if (in.defer_missing_watch && !s.deferred_once) {
+                    s.deferred_once = true;
+                    out.downgraded_to_crouch = true;
+                    return out;
+                }
+                s.eval = Eval::kDowngraded;
+                s.from_calm_reprone = false;
+                ++counters_.down_watch;
+                out.downgraded_to_crouch = true;
+                return out;
+            }
+            float chosen_diag_deg = 0.0f;
+#ifndef ARRIVAL_MUTANT_PRONE_SKIPS_LEGROOM
+            bool leg_ok = false;
+            if constexpr (std::is_invocable_r_v<bool, LegRoomFn&, float, float*>) {
+                // Single-call 2-arg callback: delegates diagonal retry to check_prone_leg_room(..., out_diag)
+                // so diagonal probing happens in one place (never hides offsets or double-probes).
+                leg_ok = leg_room_ok(in.watch_yaw_deg, &chosen_diag_deg);
+            } else {
+                // 1-arg callback tests a single yaw (pass allow_diag=false to check_prone_leg_room);
+                // step_impl performs 0/+25/-25 (and +/-45 ONLY when allow_wide_diag is true).
+                leg_ok = leg_room_ok(in.watch_yaw_deg);
+                if (!leg_ok && in.allow_diag) {
+                    if (leg_room_ok(wrap_angle_deg_180(in.watch_yaw_deg + kProneDiagOffsetDeg))) {
+                        leg_ok = true;
+                        chosen_diag_deg = kProneDiagOffsetDeg;
+                    } else if (leg_room_ok(wrap_angle_deg_180(in.watch_yaw_deg - kProneDiagOffsetDeg))) {
+                        leg_ok = true;
+                        chosen_diag_deg = -kProneDiagOffsetDeg;
+                    } else if (in.allow_wide_diag) {
+                        if (leg_room_ok(wrap_angle_deg_180(in.watch_yaw_deg + kProneDiagWideOffsetDeg))) {
+                            leg_ok = true;
+                            chosen_diag_deg = kProneDiagWideOffsetDeg;
+                        } else if (leg_room_ok(wrap_angle_deg_180(in.watch_yaw_deg - kProneDiagWideOffsetDeg))) {
+                            leg_ok = true;
+                            chosen_diag_deg = -kProneDiagWideOffsetDeg;
+                        }
+                    }
+                }
+            }
+            if (!leg_ok) {
+                finish_downgrade_with_crouch_check(DownReason::kLeg);
+                return out;
+            }
+#else
+            (void)leg_room_ok;
+#endif
+            if (!can_spend_rays(2)) {
+                // Defer evaluation by 1 tick when per-frame sight budget is full; crouch cleanly meanwhile.
+                out.downgraded_to_crouch = true;
+                return out;
+            }
+#ifndef ARRIVAL_MUTANT_PRONE_SKIPS_SIGHT_RAYS
+            const float ray_low_h = (in.prone_use_level >= 2u) ? kProneRayMidHeightU : kProneRayLowHeightU;
+            const float ray_high_h = (in.prone_use_level >= 2u) ? kProneRayUpperHeightU : kProneRayHighHeightU;
+            bool ray_pitch_clamped = in.pitch_clamped;
+            auto run_sight_ray = [&](float h) noexcept -> bool {
+                if constexpr (std::is_invocable_r_v<bool, SightRayFn&, float, bool*>) {
+                    return sight_ray_ok(h, &ray_pitch_clamped);
+                } else {
+                    return sight_ray_ok(h);
+                }
+            };
+            const bool low_ok = run_sight_ray(ray_low_h);
+            const bool high_ok = low_ok && run_sight_ray(ray_high_h);
+            if (!high_ok) {
+                if constexpr (HasCornerFallback) {
+#ifdef ARRIVAL_MUTANT_PRONE_CORNER_IGNORES_PITCH_CLAMP
+                    const bool allow_corner = (in.prone_use_level >= 2u);
+                    (void)ray_pitch_clamped;
+#else
+                    const bool allow_corner = (in.prone_use_level >= 2u) && !ray_pitch_clamped;
+#endif
+                    if (allow_corner) {
+                        s.watch_yaw_deg = in.watch_yaw_deg;
+                        s.diag_offset_deg = chosen_diag_deg;
+                        s.align_yaw_deg = wrap_angle_deg_180(in.watch_yaw_deg + chosen_diag_deg);
+                        s.eval = Eval::kCornerCheckPending;
+                        // Fall through to kCornerCheckPending below: runs Step 1 immediately if can_spend_rays(2)
+                        // still has headroom (MW3 / <=40p 4-ray cap), or defers cleanly to next tick (WaW >40p 2-ray cap).
+                    } else {
+                        finish_downgrade_with_crouch_check(DownReason::kSight);
+                        return out;
+                    }
+                } else {
+                    finish_downgrade_with_crouch_check(DownReason::kSight);
+                    return out;
+                }
+            } else {
+                enter_eligible(in.watch_yaw_deg, chosen_diag_deg, false);
+            }
+#else
+            (void)sight_ray_ok;
+            enter_eligible(in.watch_yaw_deg, chosen_diag_deg, false);
+#endif
+        }
+
+        // WS4 Step 1 (Eval::kCornerCheckPending): classify +40 u crouch / +60 u stand cover vs indirect corner (<= 2 rays).
+        if constexpr (HasCornerFallback) {
+            if (s.eval == Eval::kCornerCheckPending) {
+                const std::int32_t pre_hit_floor = in.now_ms - kProneRecentHitWindowMs;
+                const float init_wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : s.watch_yaw_deg;
+                if (wake_up_triggered(in, init_wake_yaw, pre_hit_floor, init_wake_yaw)) {
+                    s.eval = Eval::kWokeUp;
+                    s.calm_since_ms = -1;
+                    s.from_calm_reprone = false;
+                    ++counters_.woke;
+                    out.woke_up = true;
+                    return out;
+                }
+                if (!can_spend_rays(2)) {
+                    out.downgraded_to_crouch = true;
+                    return out;
+                }
+                const SightFallbackClass cls = crouch_stand_class();
+#ifndef ARRIVAL_MUTANT_PRONE_CORNER_IGNORES_CROUCH_OPEN
+                if (cls == SightFallbackClass::kCrouchOpen) {
+                    s.eval = Eval::kDowngraded;
+                    s.from_calm_reprone = false;
+                    ++counters_.down_sight;
+                    out.downgraded_to_crouch = true;
+                    return out;
+                }
+#endif
+                if (cls == SightFallbackClass::kStandOnly) {
+                    s.eval = Eval::kDowngradedStand;
+                    s.from_calm_reprone = false;
+                    ++counters_.down_stand;
+                    out.downgraded_to_stand = true;
+                    return out;
+                }
+                if (!in.has_watch || in.watch_dist_2d < kProneMinWatchDistRelaxedU) {
+                    s.eval = Eval::kDowngraded;
+                    s.from_calm_reprone = false;
+                    ++counters_.down_sight;
+                    out.downgraded_to_crouch = true;
+                    return out;
+                }
+                s.eval = Eval::kCornerFgPending;
+            }
+
+            // WS4 Step 2 (Eval::kCornerFgPending): terrain/balcony-sloped 180 u dual foreground ray check (<= 2 rays).
+            if (s.eval == Eval::kCornerFgPending) {
+                const std::int32_t pre_hit_floor = in.now_ms - kProneRecentHitWindowMs;
+                const float init_wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : s.watch_yaw_deg;
+                if (wake_up_triggered(in, init_wake_yaw, pre_hit_floor, init_wake_yaw)) {
+                    s.eval = Eval::kWokeUp;
+                    s.calm_since_ms = -1;
+                    s.from_calm_reprone = false;
+                    ++counters_.woke;
+                    out.woke_up = true;
+                    return out;
+                }
+#ifndef ARRIVAL_MUTANT_PRONE_CORNER_SPENDS_OVER_BUDGET
+                if (!can_spend_rays(2)) {
+                    out.downgraded_to_crouch = true;
+                    return out;
+                }
+#endif
+                if (corner_fg_ok()) {
+                    enter_eligible(s.watch_yaw_deg, s.diag_offset_deg, true);
+                } else {
+                    s.eval = Eval::kDowngraded;
+                    s.from_calm_reprone = false;
+                    ++counters_.down_sight;
+                    out.downgraded_to_crouch = true;
+                    return out;
+                }
+            }
+        } else {
+            (void)corner_fg_ok;
+        }
+
+        // Eval::kEligible: check wake-ups, run align_before_prone (15 deg for 0/+/-25, 8 deg for +/-45), then hold + watchdog.
+        if (s.eval == Eval::kEligible) {
+            const float wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : s.watch_yaw_deg;
+            if (wake_up_triggered(in, wake_yaw, s.entered_ms, s.latched_body_yaw_deg)) {
+                s.holding = false;
+                s.aligning = false;
+                s.eval = Eval::kWokeUp;
+                s.calm_since_ms = -1;
+                ++counters_.woke;
                 out.woke_up = true;
                 return out;
             }
 #ifdef ARRIVAL_MUTANT_PRONE_1800MS_TIMER
             if (in.has_target && (in.now_ms - s.entered_ms) >= 1800) {
                 s.holding = false;
+                s.aligning = false;
                 s.eval = Eval::kWokeUp;
+                s.calm_since_ms = -1;
+                ++counters_.woke;
                 out.woke_up = true;
                 return out;
             }
 #endif
-            out.hold_prone = true;
-            return out;
-        }
-        // Eval::kPending: first arrival tick for this goal_seq.
-        const std::int32_t pre_hit_floor = in.now_ms - kProneRecentHitWindowMs;
-        const float init_wake_yaw = in.has_live_aim_yaw ? in.live_aim_yaw_deg : in.watch_yaw_deg;
-        if (wake_up_triggered(in, init_wake_yaw, pre_hit_floor)) {
-            s.eval = Eval::kWokeUp;
-            out.woke_up = true;
-            return out;
-        }
-        if (!in.has_watch || in.watch_dist_2d < kProneMinWatchDistU) {
-            if (in.defer_missing_watch && !s.deferred_once) {
-                s.deferred_once = true;
-                out.downgraded_to_crouch = true;
+            const bool align_check_on =
+#ifdef ARRIVAL_MUTANT_PRONE_ALIGN_SKIPS_ZERO_DEG
+                (s.diag_offset_deg != 0.0f) && (in.check_prone_latch || in.allow_diag || in.prone_use_level >= 2u);
+#else
+                (in.check_prone_latch || in.allow_diag || in.prone_use_level >= 2u);
+#endif
+            const float align_tol = (std::fabs(s.diag_offset_deg) > kProneDiagOffsetDeg + 0.1f)
+                                        ? kProneAlignWideYawTolDeg
+                                        : kProneAlignYawTolDeg;
+            const float yaw_err = std::fabs(wrap_angle_deg_180(in.current_body_yaw_deg - s.align_yaw_deg));
+            if (in.prone_suppressed_externally && !s.aligned_once && !in.is_prone_actual) {
+                // Prone is temporarily suppressed externally before the initial standing turn completes
+                // (tall grass/water/betty/flamethrower): pause alignment without stamping aligned_once
+                // or latching an unaligned yaw, keep hold_align_yaw=false, and refresh align_start_ms
+                // so the bot still gets a clean turn window once suppression clears.
+                s.aligning = false;
+                s.holding = false;
+                s.latch_start_ms = -1;
+                s.align_start_ms = in.now_ms;
+                out.hold_prone = true;
                 return out;
             }
-            s.eval = Eval::kDowngraded;
-            out.downgraded_to_crouch = true;
-            return out;
-        }
-#ifndef ARRIVAL_MUTANT_PRONE_SKIPS_LEGROOM
-        if (!leg_room_ok(in.watch_yaw_deg)) {
-            s.eval = Eval::kDowngraded;
-            out.downgraded_to_crouch = true;
-            return out;
-        }
+            if (!s.aligned_once && align_check_on && !in.is_prone_actual && yaw_err > align_tol) {
+                if (!in.has_target && (in.now_ms - s.align_start_ms) < kProneAlignTimeoutMs) {
+                    s.aligning = true;
+                    s.holding = false;
+                    s.latch_start_ms = -1;
+                    out.align_before_prone = true;
+                    out.hold_align_yaw = true;
+                    out.align_yaw_deg = s.align_yaw_deg;
+                    return out;
+                }
+                if (in.prone_use_level >= 2u && s.diag_offset_deg != 0.0f) {
+                    s.holding = false;
+                    s.aligning = false;
+                    s.eval = Eval::kDowngraded;
+                    ++counters_.down_leg;
+                    out.downgraded_to_crouch = true;
+                    return out;
+                }
+            }
+            if (!s.aligned_once) {
+                s.latched_body_yaw_deg = in.current_body_yaw_deg;
+            }
+            s.aligned_once = true;
+            s.aligning = false;
+            s.holding = true;
+
+            // Opt-in 450 ms PMF_PRONE physical latch watchdog (MW3 sets check_prone_latch=true; WaW T4 leaves false).
+#ifdef ARRIVAL_MUTANT_PRONE_WATCHDOG_IGNORES_OPT_IN
+            const bool run_watchdog = true;
 #else
-        (void)leg_room_ok;
+            const bool run_watchdog = in.check_prone_latch;
 #endif
-        if (!can_spend_rays(2)) {
-            // Defer evaluation by 1 tick when per-frame sight budget is full; crouch cleanly meanwhile.
-            out.downgraded_to_crouch = true;
-            return out;
-        }
-#ifndef ARRIVAL_MUTANT_PRONE_SKIPS_SIGHT_RAYS
-        const bool low_ok = sight_ray_ok(kProneRayLowHeightU);
-        const bool high_ok = low_ok && sight_ray_ok(kProneRayHighHeightU);
-        if (!high_ok) {
-            s.eval = Eval::kDowngraded;
-            out.downgraded_to_crouch = true;
-            return out;
-        }
+#ifndef ARRIVAL_MUTANT_PRONE_WATCHDOG_IGNORED
+            if (run_watchdog) {
+                if (in.is_prone_actual || in.prone_suppressed_externally) {
+                    s.latch_start_ms = -1;
+                } else if (s.latch_start_ms < 0) {
+                    s.latch_start_ms = in.now_ms;
+                } else if ((in.now_ms - s.latch_start_ms) >= kProneLatchWatchdogMs) {
+                    finish_downgrade_with_crouch_check(DownReason::kLatch);
+                    return out;
+                }
+            }
 #else
-        (void)sight_ray_ok;
+            (void)run_watchdog;
 #endif
-        s.eval = Eval::kEligible;
-        s.holding = true;
-        s.goal_seq = in.goal_seq;
-        s.watch_yaw_deg = in.watch_yaw_deg;
-        s.entered_ms = in.now_ms;
-        out.hold_prone = true;
+            out.hold_prone = true;
+            if (align_check_on && !in.is_prone_actual && !in.has_target && !in.prone_suppressed_externally) {
+                // Keep body yaw locked on s.align_yaw_deg while pressing prone until PMF_PRONE physically latches
+                // so the bot does not swing back into a blocked wall yaw during the ~200 ms drop animation!
+                // Release immediately when prone is externally suppressed (tall grass/water/betty/flamethrower)
+                // so bots never stay staring off-angle while prevented from dropping prone!
+                out.hold_align_yaw = true;
+                out.align_yaw_deg = s.align_yaw_deg;
+            }
+            ++counters_.held;
+            return out;
+        }
         return out;
     }
 
-    void clear(int bot) noexcept {
-        if (bot < 0 || bot >= kMaxBots) return;
-        slots_[static_cast<std::size_t>(bot)] = Slot{};
-    }
-
-    void clear_all() noexcept {
-        for (int b = 0; b < kMaxBots; ++b) clear(b);
-    }
-
-private:
-    enum class Eval : std::uint8_t { kPending = 0u, kEligible = 1u, kDowngraded = 2u, kWokeUp = 3u };
-
-    struct Slot {
-        std::uint32_t goal_seq = 0u;
-        Eval eval = Eval::kPending;
-        bool holding = false;
-        bool deferred_once = false;
-        float watch_yaw_deg = 0.0f;
-        std::int32_t entered_ms = 0;
-        std::int32_t wake_ms = -100000;
-    };
-
-    static bool wake_up_triggered(const AmbushProneIn& in, float ref_watch_yaw, std::int32_t entered_ms) noexcept {
+    static bool wake_up_triggered(const AmbushProneIn& in, float ref_watch_yaw, std::int32_t entered_ms,
+                                  float latched_body_yaw) noexcept {
 #ifndef ARRIVAL_MUTANT_PRONE_IGNORES_HAZARD
         if (in.evading_hazard) return true;
 #endif
 #ifndef ARRIVAL_MUTANT_PRONE_IGNORES_CLOSE
-        if (in.nearest_enemy_dist_u < kProneWakeCloseDistU) return true;
+        const bool in_arc_lvl2 =
+            (in.prone_use_level >= 2u) && in.has_enemy_yaw &&
+            (std::fabs(wrap_angle_deg_180(in.enemy_yaw_deg - ref_watch_yaw)) <= kProneWakeOffArcDeg);
+        const float close_dist_u = in_arc_lvl2 ? kProneWakeCloseInArcDistU : kProneWakeCloseDistU;
+        if (in.nearest_enemy_dist_u < close_dist_u) return true;
 #endif
 #ifndef ARRIVAL_MUTANT_PRONE_IGNORES_OFF_ARC
         if (in.has_enemy_yaw) {
@@ -590,6 +1222,23 @@ private:
         (void)ref_watch_yaw;
         (void)entered_ms;
 #endif
+#ifndef ARRIVAL_MUTANT_PRONE_DIAG_CLAMP_NO_WAKE
+        // Level >= 2 body-clamp wake: IW5/T4 clamp prone aim at +/-85 deg around ps->proneDirection
+        // (latched_body_yaw), so wake in 1 frame past +/-70 deg for 0 deg, +/-25 deg, and +/-45 deg holds!
+        if (in.prone_use_level >= 2u) {
+            if (in.has_enemy_yaw) {
+                const float bdyaw = std::fabs(wrap_angle_deg_180(in.enemy_yaw_deg - latched_body_yaw));
+                if (bdyaw > kProneWakeBodyClampDeg) return true;
+            }
+            if (in.has_incoming_hit && in.incoming_hit_ms >= entered_ms &&
+                in.now_ms >= in.incoming_hit_ms && (in.now_ms - in.incoming_hit_ms) <= kProneRecentHitWindowMs) {
+                const float bhyaw = std::fabs(wrap_angle_deg_180(in.incoming_hit_yaw_deg - latched_body_yaw));
+                if (bhyaw > kProneWakeBodyClampDeg) return true;
+            }
+        }
+#else
+        (void)latched_body_yaw;
+#endif
 #ifndef ARRIVAL_MUTANT_PRONE_IGNORES_LOS_LOSS
         if (in.has_target && !in.target_visible && in.target_no_trace_ms > kProneWakeNoTraceMs) return true;
 #endif
@@ -597,6 +1246,7 @@ private:
     }
 
     std::array<Slot, static_cast<std::size_t>(kMaxBots)> slots_{};
+    ProneCounters counters_{};
 };
 
 }  // namespace botarrive

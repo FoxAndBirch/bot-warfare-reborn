@@ -968,6 +968,7 @@ struct SmokeThrowContext {
     float habits_0_100 = 50.0f;
     float game_sense_0_100 = 50.0f;
     float throw_roll_0_1 = 0.0f;
+    float lobby_smoke_mult = 1.0f;              // Lobby Chemistry v2 smoke mult (1.0f = neutral / OFF)
 };
 
 struct SmokeThrowResult {
@@ -1117,14 +1118,23 @@ inline SmokeThrowResult evaluate_smoke_throw(
             return out;
         }
 #endif
+    }
+
+    // Skill + Lobby Chemistry throw-rate coin flip — evaluated ONLY once a throw trigger is
+    // actually eligible (contested/hot, in range, non-duplicate, non-self-blind), so walking
+    // toward an uncontested or out-of-range objective never emits kSkillRateSkipped.
+    auto pass_throw_rate = [&]() -> bool {
+        if (!ctx.style_enabled) return true;
         const botskill::SmokeSkillParams sk =
             botskill::smoke_skill_params(ctx.habits_0_100, ctx.game_sense_0_100);
-        if (std::isfinite(ctx.throw_roll_0_1) && ctx.throw_roll_0_1 >= sk.throw_rate_01) {
-            out.action = ThrowAction::kNone;
-            out.reason = ThrowReason::kSkillRateSkipped;
-            return out;
-        }
-    }
+        const float chem_mult = std::isfinite(ctx.lobby_smoke_mult)
+            ? std::max(0.25f, std::min(2.0f, ctx.lobby_smoke_mult))
+            : 1.0f;
+        const float eff_throw_rate = (sk.throw_rate_01 <= 0.0f)
+            ? 0.0f
+            : std::max(0.0f, std::min(1.0f, sk.throw_rate_01 * chem_mult));
+        return !(std::isfinite(ctx.throw_roll_0_1) && ctx.throw_roll_0_1 >= eff_throw_rate);
+    };
 
     // Helper: Utility v2 Play 3 — shift smoke onto an active enemy overlook watcher so we blind them, not our push.
     auto maybe_shift_overlook = [&](const Vec3f& base_target, bool& shifted_out) -> Vec3f {
@@ -1150,6 +1160,11 @@ inline SmokeThrowResult evaluate_smoke_throw(
             if (is_target_already_smoked(ctx.thermal_ambush_pos, smokes, now_ms, world_clear, user)) {
                 out.action = ThrowAction::kSuppress;
                 out.reason = ThrowReason::kDuplicateSmoke;
+                return out;
+            }
+            if (!pass_throw_rate()) {
+                out.action = ThrowAction::kNone;
+                out.reason = ThrowReason::kSkillRateSkipped;
                 return out;
             }
             out.action = ThrowAction::kThrow;
@@ -1178,6 +1193,11 @@ inline SmokeThrowResult evaluate_smoke_throw(
                 out.reason = ThrowReason::kSniperSelfBlind;
                 return out;
             }
+            if (!pass_throw_rate()) {
+                out.action = ThrowAction::kNone;
+                out.reason = ThrowReason::kSkillRateSkipped;
+                return out;
+            }
             out.action = ThrowAction::kThrow;
             out.reason = ThrowReason::kObjectivePush;
             out.target_pos = chosen;
@@ -1201,6 +1221,11 @@ inline SmokeThrowResult evaluate_smoke_throw(
             if (would_sniper_self_blind(ctx, chosen, now_ms, world_clear, user)) {
                 out.action = ThrowAction::kSuppress;
                 out.reason = ThrowReason::kSniperSelfBlind;
+                return out;
+            }
+            if (!pass_throw_rate()) {
+                out.action = ThrowAction::kNone;
+                out.reason = ThrowReason::kSkillRateSkipped;
                 return out;
             }
             out.action = ThrowAction::kThrow;

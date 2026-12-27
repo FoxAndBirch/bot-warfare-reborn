@@ -741,10 +741,35 @@ banter_s3_pool( actor )
     return "generic";
 }
 
+banter_bot_team( actor )
+{
+    if ( !isdefined( actor ) ) return undefined;
+    if ( isdefined( actor.pers ) && isdefined( actor.pers[ "team" ] ) &&
+         ( actor.pers[ "team" ] == "axis" || actor.pers[ "team" ] == "allies" ) )
+        return actor.pers[ "team" ];
+    if ( isdefined( actor.team ) && ( actor.team == "axis" || actor.team == "allies" ) )
+        return actor.team;
+    return undefined;
+}
+
+banter_chem_scale( team )
+{
+    if ( !getdvarint( "bots_banter" ) || getdvarfloat( "bots_main_chat" ) <= 0 ) return 0.0;
+    if ( !isdefined( team ) && isdefined( self ) && isplayer( self ) )
+        team = banter_bot_team( self );
+    s = maps\mp\bots\_bot_personality::bot_chem_banter_scale( team );
+    if ( !isdefined( s ) ) return 1.0;
+    if ( s <= 0.0 ) return 0.0;
+    if ( s < 0.5 ) s = 0.5;
+    if ( s > 1.8 ) s = 1.8;
+    return s;
+}
+
 banter_s3_try_say( actor, event, fill, allow_ending )
 {
     if ( !isdefined( actor ) || !isplayer( actor ) || !actor is_bot() ) return 0;
-    if ( !getdvarint( "bots_banter" ) || getdvarfloat( "bots_main_chat" ) <= 0 ) return 0;
+    scale = banter_chem_scale( banter_bot_team( actor ) );
+    if ( scale <= 0.0 ) return 0;
     if ( !allow_ending && isdefined( level.gameended ) && level.gameended ) return 0;
     wire = banter_s3_wire();
     if ( !isdefined( wire ) ) return 0;
@@ -752,9 +777,16 @@ banter_s3_try_say( actor, event, fill, allow_ending )
     now = gettime();
     personal_ms = getdvarint( "bots_banter_cooldown" ) * 1000;
     if ( personal_ms < 0 ) personal_ms = 0;
+    if ( personal_ms > 0 )
+    {
+        personal_ms = int( personal_ms / scale );
+        if ( personal_ms < 1000 ) personal_ms = 1000;
+    }
     if ( isdefined( actor.bot_banter_last ) && now - actor.bot_banter_last < personal_ms ) return 0;
 
     global_ms = getdvarint( "bots_banter_global_cooldown" ) * 1000;
+    if ( global_ms < 2000 ) global_ms = 2000;
+    global_ms = int( global_ms / scale );
     if ( global_ms < 2000 ) global_ms = 2000;
     if ( isdefined( level.bot_s3_only_last ) && now - level.bot_s3_only_last < global_ms ) return 2;
 
@@ -882,17 +914,24 @@ banter_s3_queue( actor, event, chance, fill, delay, allow_crossfire, allow_endin
         banter_s3_clear_pending( actor, meta );
         return;
     }
-    if ( !getdvarint( "bots_banter" ) || getdvarfloat( "bots_main_chat" ) <= 0 ||
+    scale = banter_chem_scale( banter_bot_team( actor ) );
+    if ( scale <= 0.0 ||
          ( !allow_ending && isdefined( level.gameended ) && level.gameended ) ||
          !isdefined( banter_s3_wire() ) )
     {
         banter_s3_clear_pending( actor, meta );
         return;
     }
-    if ( chance < 100 && randomint( 100 ) >= chance )
+    if ( chance < 100 )
     {
-        banter_s3_clear_pending( actor, meta );
-        return;
+        eff_chance = int( chance * scale );
+        if ( eff_chance < 1 ) eff_chance = 1;
+        if ( eff_chance > 100 ) eff_chance = 100;
+        if ( eff_chance < 100 && randomint( 100 ) >= eff_chance )
+        {
+            banter_s3_clear_pending( actor, meta );
+            return;
+        }
     }
     level thread banter_s3_deliver( actor, event, fill, delay, allow_crossfire, allow_ending, reply_actor, reply_event, reply_chance, meta );
 }
@@ -940,7 +979,9 @@ banter_s3_crossfire( speaker, source_event )
     level endon( "game_ended" );
     if ( !isdefined( speaker ) || !isplayer( speaker ) || !isdefined( speaker.name ) || speaker.name == "" ) return;
     if ( !isdefined( level.bots ) || level.bots.size < 2 ) return;
-    if ( randomint( 100 ) >= getdvarint( "bots_banter_crossfire_chance" ) ) return;
+    if ( !getdvarint( "bots_banter" ) || getdvarfloat( "bots_main_chat" ) <= 0 ) return;
+    base_cf = getdvarint( "bots_banter_crossfire_chance" );
+    if ( base_cf <= 0 ) return;
 
     cands = [];
     for ( i = 0; i < level.bots.size; i++ )
@@ -953,6 +994,12 @@ banter_s3_crossfire( speaker, source_event )
     if ( !cands.size ) return;
 
     cand = cands[ randomint( cands.size ) ];
+    scale = banter_chem_scale( banter_bot_team( cand ) );
+    if ( scale <= 0.0 ) return;
+    cf_chance = int( base_cf * scale );
+    if ( cf_chance <= 0 ) return;
+    if ( cf_chance > 100 ) cf_chance = 100;
+    if ( randomint( 100 ) >= cf_chance ) return;
     mate = level.teambased && isdefined( cand.team ) && isdefined( speaker.team ) && cand.team == speaker.team;
     ev = "crossfire";
     if ( mate ) ev = "crossfire_mate";

@@ -865,24 +865,92 @@ inline const char* weapon_role_name(WeaponRole r) noexcept {
 // =============================================================================
 
 struct FightLegsStyleSlice {
-    CombatPosture effective_posture     = POSTURE_METHODICAL_SLICER;
-    float         step_min_u            = 45.0f;
-    float         step_max_u            = 65.0f;
-    float         fight_radius_u        = 85.0f;
-    int32_t       pause_min_ms          = 100;
-    int32_t       pause_max_ms          = 220;
-    float         plant_chance          = 0.28f;
-    float         reverse_chance        = 0.68f;
-    float         close_in_bias         = 0.0f;
-    float         ads_strafe_speed_mult = 1.0f;   // boosted by Stalker Pro
-    float         jumpshot_chance       = 0.0f;   // 0 on LMG / Shield / Sniper / Clumsy / Unc
-    float         dropshot_chance       = 0.0f;   // 0 on LMG / Shield / Sniper / Clumsy / Unc
-    float         crouch_plant_chance   = 0.20f;
-    bool          bolt_weave_enabled    = false;
-    bool          peek_pop_tuck_enabled = false;
-    bool          hipfire_stride_enabled= false;
-    float         hipfire_stride_max_u  = 0.0f;
+    CombatPosture effective_posture          = POSTURE_METHODICAL_SLICER;
+    float         step_min_u                 = 45.0f;
+    float         step_max_u                 = 65.0f;
+    float         fight_radius_u             = 85.0f;
+    int32_t       pause_min_ms               = 100;
+    int32_t       pause_max_ms               = 220;
+    float         plant_chance               = 0.28f;
+    float         reverse_chance             = 0.68f;
+    float         close_in_bias              = 0.0f;
+    float         ads_strafe_speed_mult      = 1.0f;   // boosted by Stalker Pro
+    float         jumpshot_chance            = 0.0f;   // 0 on LMG / Shield / Sniper / Clumsy / Unc
+    float         dropshot_chance            = 0.0f;   // 0 on LMG / Shield / Sniper / Clumsy / Unc
+    float         crouch_plant_chance        = 0.20f;
+    bool          bolt_weave_enabled         = false;
+    bool          peek_pop_tuck_enabled      = false;
+    bool          hipfire_stride_enabled     = false;
+    float         hipfire_stride_max_u       = 0.0f;
+    // Combat Movement Tuning Rev 4: in-fight duck & weave (0/off by default -> WaW T4 untouched).
+    float         crouch_weave_chance        = 0.0f;
+    int16_t       crouch_weave_hold_min_ms   = 320;
+    int16_t       crouch_weave_hold_max_ms   = 480;
+    int16_t       crouch_weave_delay_ms      = 0;
+    uint8_t       crouch_weave_max_dips      = 0u;
+    bool          crouch_weave_sync_reversal = false;
 };
+
+// Default-neutral combat movement menu tuning (leaves kArchetypeStyles & WaW T4 100% untouched).
+struct CombatMoveTuning {
+    bool    hungry_jumpshot_boost = false;  // mild base flavor bump for 6 jumpshot-hungry archetypes
+    float   jumpshot_scale        = 1.0f;   // 0.0 (off), 0.60 (low), 1.00 (normal), 1.30 (high)
+    float   dropshot_scale        = 1.0f;   // 0.0 (off), 0.75 (low), 1.00 (normal), 1.25 (high if jumpshot>=2)
+    uint8_t crouch_weave_level    = 0u;     // 0=off, 1=low, 2=normal, 3=high
+};
+
+// Sub-linear damped multiplier composition (Lobby Chemistry Rev 2 §3):
+// Prevents menu preset * lobby chemistry double-stacking (e.g. Tactical preset * Tactical chemistry).
+inline float damped_mult(float menu_mult, float lobby_mult, float lo, float hi) noexcept {
+    const float m = std::isfinite(menu_mult) ? menu_mult : 1.0f;
+    const float l = std::isfinite(lobby_mult) ? lobby_mult : 1.0f;
+    return clampf(1.0f + (m - 1.0f) + 0.60f * (l - 1.0f), lo, hi);
+}
+
+// Per-team Lobby Chemistry + Lobby Signature combat-style modifier (d-1221-205737-db2d).
+// Pure engine-free POD with strictly neutral defaults (no-op when nullptr or active == false).
+struct LobbyStyleMod {
+    bool    active                       = false;  // false => strict no-op fast path
+    float   crouch_plant_mult            = 1.0f;   // Blitz 0.65, Tac 1.45, PK 0.85, Siege Blz 0.60 / Fort 1.55
+    float   crouch_weave_mult            = 1.0f;   // Tac 1.25, PK 1.15, Siege Fort 1.20 (0 when weave off)
+    float   jumpshot_scale               = 1.0f;   // Blitz 1.25, Tac 0.55, PK 1.30, Siege Blz 1.20 / Fort 0.45 (total <= 1.35x)
+    float   dropshot_scale               = 1.0f;   // Blitz 1.00, Tac 0.75, PK 1.25, Siege Blz 1.00 / Fort 0.70 (total <= 1.35x)
+    float   close_in_bias_delta          = 0.0f;   // Blitz +0.20, Tac -0.12, PK +0.15, Siege Blz +0.22 / Fort -0.18
+    int32_t vantage_duck_hp_delta        = 0;      // Blitz -10, Tac +10, PK -8, Siege Blz -10 / Fort +12
+    float   smoke_push_delta             = 0.0f;   // Blitz +0.20, Tac -0.20, PK +0.15, Siege Blz +0.22 / Fort -0.25 (Sniper/LMG guard kept)
+    float   overlook_smoke_mult          = 1.0f;   // Blitz 0.65, Tac 1.50, PK 0.60, Siege Blz 1.10 / Fort 1.45
+    int8_t  hitmarker_lean               = 0;      // 0=by arch, +1=favor HM_SWING_PUSH, -1=favor HM_HOLD_CAUTIOUS/HM_LETHAL_FOLLOWUP
+    float   quiet_sprint_band_delta_u    = 0.0f;   // QuietApproach sprint-drop band shift (u)
+    float   quiet_ads_pie_band_delta_u   = 0.0f;   // QuietApproach doorway ADS-pie slice band shift (u)
+    bool    quiet_rifle_teamplayer_enter = false;  // Tactical/Siege Fortress: Rifleman & Teamplayer also quiet-enter
+    int8_t  open_field_lean              = 0;      // 0=balanced, +1=prefer Lateral Crouch-Weave, -1=prefer Cover Tuck & Open Prone
+    bool    arcade_exempt                = false;  // true => strictly suppress jumpshot/dropshot lobby boosts
+};
+
+constexpr CombatMoveTuning make_combat_move_tuning(uint8_t prone_use_level,
+                                                   uint8_t jumpshot_use_level,
+                                                   uint8_t crouch_weave_level) noexcept {
+    CombatMoveTuning t{};
+    t.hungry_jumpshot_boost = (jumpshot_use_level > 0u);
+    if (jumpshot_use_level == 0u)      t.jumpshot_scale = 0.0f;
+    else if (jumpshot_use_level == 1u) t.jumpshot_scale = 0.60f;
+    else if (jumpshot_use_level == 2u) t.jumpshot_scale = 1.00f;
+    else                               t.jumpshot_scale = 1.30f;
+
+    if (prone_use_level == 0u)      t.dropshot_scale = 0.0f;
+    else if (prone_use_level == 1u) t.dropshot_scale = 0.75f;
+    else if (prone_use_level == 2u) t.dropshot_scale = 1.00f;
+    else {
+#ifdef ARCHSTYLE_MUTANT_TACTICAL_INFLATES_DROPSHOT
+        t.dropshot_scale = 1.25f;
+#else
+        t.dropshot_scale = (jumpshot_use_level >= 2u) ? 1.25f : 1.00f;
+#endif
+    }
+
+    t.crouch_weave_level = (crouch_weave_level > 3u) ? 3u : crouch_weave_level;
+    return t;
+}
 
 struct TacticalPosStyleSlice {
     int32_t lowcover_0_100            = 50;
@@ -984,13 +1052,19 @@ struct BotCombatStyle {
 static_assert(std::is_trivially_copyable_v<BotCombatStyle>, "BotCombatStyle must be pure POD");
 static_assert(std::is_trivially_copyable_v<KitCombatProfile>, "KitCombatProfile must be pure POD");
 static_assert(std::is_trivially_copyable_v<SkillStyleInput>, "SkillStyleInput must be pure POD");
+static_assert(std::is_trivially_copyable_v<CombatMoveTuning>, "CombatMoveTuning must be pure POD");
+static_assert(std::is_trivially_copyable_v<LobbyStyleMod>, "LobbyStyleMod must be pure POD");
 
 // Compose the full 3-factor combat expression profile O(1) with zero heap allocations.
 // Pass is_gremlin_overlay=true when a Gremlin rolled an effective roster archetype via bot_effective_personality().
+// Pass default CombatMoveTuning{} and lobby_mod=nullptr for 100% bit-identical legacy / WaW T4 behavior.
 inline BotCombatStyle compose_combat_style(uint8_t arch_id,
                                            const KitCombatProfile& kit,
                                            const SkillStyleInput& skill,
-                                           bool is_gremlin_overlay = false) noexcept {
+                                           bool is_gremlin_overlay = false,
+                                           const CombatMoveTuning& tuning = CombatMoveTuning{},
+                                           const LobbyStyleMod* lobby_mod = nullptr) noexcept {
+    const bool has_lobby_mod = (lobby_mod != nullptr) && lobby_mod->active;
     const ArchetypeStyle& a = archetype_style(arch_id);
     BotCombatStyle out{};
     out.archetype_id = a.id;
@@ -1067,6 +1141,11 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
         p_max = clampi(std::max(p_max + rookie_pause_add, p_min + 40), 40, 800);
     }
 
+    if (has_lobby_mod && !a.floor_exempt && std::isfinite(lobby_mod->close_in_bias_delta)) {
+        const float cdelta = calm_feet ? (lobby_mod->close_in_bias_delta * 0.5f) : lobby_mod->close_in_bias_delta;
+        close = clampf(close + cdelta, -0.55f, 0.70f);
+    }
+
     out.legs.step_min_u     = clampf(s_min, 20.0f, 80.0f);
     out.legs.step_max_u     = clampf(std::max(s_max, out.legs.step_min_u + 12.0f), 32.0f, 105.0f);
     out.legs.fight_radius_u = clampf(rad, 45.0f, 125.0f);
@@ -1080,6 +1159,7 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
     const bool can_acrobat =
         !calm_feet &&
         !a.floor_exempt &&
+        !(has_lobby_mod && lobby_mod->arcade_exempt) &&
         kit.role != WEAP_ROLE_LMG &&
         kit.role != WEAP_ROLE_RIOT_SHIELD &&
         kit.role != WEAP_ROLE_OFFENSIVE_LAUNCHER;
@@ -1087,22 +1167,131 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
     const bool drop_gun_ok = kit.can_jump_peek;
     const float acrobat_skill = curve3(skill.habits, 0.10f, 0.75f, 1.15f);
 
-    out.legs.jumpshot_chance = (can_acrobat && jump_gun_ok)
-        ? clampf(a.jumpshot_chance * acrobat_skill, 0.0f, 0.45f)
-        : 0.0f;
-    if (gremlin_active && can_acrobat && jump_gun_ok) {
-        out.legs.jumpshot_chance = std::max(out.legs.jumpshot_chance,
-                                            clampf(0.16f * acrobat_skill, 0.0f, 0.45f));
+    float jump_base = a.jumpshot_chance;
+    if (tuning.hungry_jumpshot_boost) {
+        switch (a.id) {
+            case ARCH_SWEAT:       jump_base = 0.38f; break;
+            case ARCH_FEMBOY:      jump_base = 0.36f; break;
+            case ARCH_RUSHER:      jump_base = 0.32f; break;
+            case ARCH_STREAMER:    jump_base = 0.28f; break;
+            case ARCH_QUICKSCOPER: jump_base = 0.26f; break;
+            case ARCH_GREMLIN:     jump_base = 0.26f; break;
+            default: break;
+        }
     }
-    out.legs.dropshot_chance = (can_acrobat && drop_gun_ok)
-        ? clampf(a.dropshot_chance * acrobat_skill, 0.0f, 0.18f)
+    const float raw_j_scale = clampf(tuning.jumpshot_scale, 0.0f, 2.0f);
+    const float j_scale = (raw_j_scale <= 0.0f)
+        ? 0.0f
+        : (has_lobby_mod ? damped_mult(raw_j_scale, lobby_mod->jumpshot_scale, 0.25f, 1.35f) : raw_j_scale);
+    float j_cap = 0.45f;
+    if (j_scale <= 0.0f) {
+        j_cap = 0.0f;
+    } else if (j_scale < 0.80f) {
+        j_cap = 0.35f;
+    } else if (j_scale > 1.05f) {
+        j_cap = 0.58f;
+    } else if (tuning.hungry_jumpshot_boost) {
+        j_cap = 0.48f;
+    }
+    out.legs.jumpshot_chance = (can_acrobat && jump_gun_ok && j_scale > 0.0f)
+        ? clampf(jump_base * acrobat_skill * j_scale, 0.0f, j_cap)
+        : 0.0f;
+    if (gremlin_active && can_acrobat && jump_gun_ok && j_scale > 0.0f) {
+        const float grem_floor = tuning.hungry_jumpshot_boost ? 0.22f : 0.16f;
+        out.legs.jumpshot_chance = std::max(out.legs.jumpshot_chance,
+                                            clampf(grem_floor * acrobat_skill * j_scale, 0.0f, j_cap));
+    }
+
+    const float raw_d_scale = clampf(tuning.dropshot_scale, 0.0f, 2.0f);
+    const float d_scale = (raw_d_scale <= 0.0f)
+        ? 0.0f
+        : (has_lobby_mod ? damped_mult(raw_d_scale, lobby_mod->dropshot_scale, 0.25f, 1.35f) : raw_d_scale);
+    const float d_cap = (d_scale > 1.05f) ? 0.24f : 0.18f;
+    out.legs.dropshot_chance = (can_acrobat && drop_gun_ok && d_scale > 0.0f)
+        ? clampf(a.dropshot_chance * acrobat_skill * d_scale, 0.0f, d_cap)
         : 0.0f;
 
     float cplant = a.crouch_plant_chance;
     if (kit.crouch_plant_bonus) cplant = clampf(cplant + 0.20f, 0.0f, 0.90f);
     if (kit.role == WEAP_ROLE_RIOT_SHIELD) cplant = 0.95f;
     if (a.floor_exempt) cplant = a.crouch_plant_chance;
+    if (has_lobby_mod && !a.floor_exempt && kit.role != WEAP_ROLE_RIOT_SHIELD &&
+        std::isfinite(lobby_mod->crouch_plant_mult)) {
+        cplant = clampf(cplant * clampf(lobby_mod->crouch_plant_mult, 0.45f, 1.75f), 0.0f, 0.90f);
+    }
     out.legs.crouch_plant_chance = clampf(cplant * clampf(aim_exec, 0.60f, 1.10f), 0.0f, 0.95f);
+
+    // Combat Movement Tuning Rev 4 Section 3.4A: 4-level difficulty-scaled in-fight duck & weave.
+    // Default crouch_weave_level == 0 keeps all fields 0/off (100% WaW T4 & legacy bit-identical).
+    const bool weave_eligible =
+        (tuning.crouch_weave_level > 0u) &&
+        !a.floor_exempt &&
+        a.id != ARCH_CAMPER &&
+        a.id != ARCH_HEAVY &&
+        kit.role != WEAP_ROLE_LMG &&
+        kit.role != WEAP_ROLE_RIOT_SHIELD &&
+        kit.role != WEAP_ROLE_OFFENSIVE_LAUNCHER &&
+        (out.legs.crouch_plant_chance < 0.55f);
+    if (weave_eligible) {
+        const uint8_t wlvl = (tuning.crouch_weave_level > 3u) ? 3u : tuning.crouch_weave_level;
+        const float raw_wmult = (wlvl == 1u) ? 0.55f : ((wlvl >= 3u) ? 1.40f : 1.00f);
+        const float wmult = has_lobby_mod
+            ? damped_mult(raw_wmult, lobby_mod->crouch_weave_mult, 0.40f, 1.55f)
+            : raw_wmult;
+        const float h = std::isfinite(skill.habits) ? clampf(skill.habits, 0.0f, 100.0f) : 50.0f;
+        if (calm_feet) {
+            // Unc: calm, deliberate single contact duck (never twitchy; <= 0.10f & max_dips = 1 at ALL levels!).
+            const float unc_cap =
+#ifdef ARCHSTYLE_MUTANT_WEAVE_UNC_EXCEEDS_010
+                0.25f;
+#else
+                0.10f;
+#endif
+            out.legs.crouch_weave_chance        = clampf(0.10f * wmult, 0.0f, unc_cap);
+            out.legs.crouch_weave_hold_min_ms   = 380;
+            out.legs.crouch_weave_hold_max_ms   = 500;
+            out.legs.crouch_weave_delay_ms      = 60;
+            out.legs.crouch_weave_max_dips      = 1u;
+            out.legs.crouch_weave_sync_reversal = false;
+        } else if (h > 15.0f) {
+            // Piecewise anchors: Rookie(<=15)=0, Casual(30)=0.08, Regular(50)=0.22, Veteran(68)=0.36, Legend(95)=0.52.
+            float base_ch = 0.0f;
+            if (h <= 30.0f) {
+                base_ch = 0.08f * ((h - 15.0f) / 15.0f);
+            } else if (h <= 50.0f) {
+                base_ch = 0.08f + 0.14f * ((h - 30.0f) / 20.0f);
+            } else if (h <= 68.0f) {
+                base_ch = 0.22f + 0.14f * ((h - 50.0f) / 18.0f);
+            } else {
+                base_ch = 0.36f + 0.16f * std::min((h - 68.0f) / 27.0f, 1.15f);
+            }
+            float delay_f = 0.0f;
+            if (h <= 30.0f) {
+                delay_f = 220.0f;
+            } else if (h <= 50.0f) {
+                delay_f = 220.0f - 130.0f * ((h - 30.0f) / 20.0f);
+            } else if (h <= 68.0f) {
+                delay_f = 90.0f - 50.0f * ((h - 50.0f) / 18.0f);
+            } else if (h < 95.0f) {
+                delay_f = 40.0f * (1.0f - ((h - 68.0f) / 27.0f));
+            }
+            const bool is_reg_plus = (h >= 42.0f);
+            out.legs.crouch_weave_chance = clampf(base_ch * wmult, 0.0f, 0.68f);
+            if (h < 40.0f) {
+                out.legs.crouch_weave_hold_min_ms = 420;
+                out.legs.crouch_weave_hold_max_ms = 600;
+            } else if (h < 60.0f) {
+                out.legs.crouch_weave_hold_min_ms = 400;
+                out.legs.crouch_weave_hold_max_ms = 560;
+            } else {
+                out.legs.crouch_weave_hold_min_ms = 300;
+                out.legs.crouch_weave_hold_max_ms = 460;
+            }
+            out.legs.crouch_weave_delay_ms      = static_cast<int16_t>(clampi(static_cast<int32_t>(std::lround(delay_f)), 0, 300));
+            out.legs.crouch_weave_max_dips      = (wlvl == 1u || !is_reg_plus) ? 1u : 2u;
+            out.legs.crouch_weave_sync_reversal = is_reg_plus;
+        }
+    }
 
     out.legs.bolt_weave_enabled     = a.allow_bolt_weave && kit.bolt_weave_capable && !calm_feet;
     out.legs.peek_pop_tuck_enabled  = a.allow_peek_pop_tuck && kit.peek_pop_tuck_capable;
@@ -1149,7 +1338,11 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
     out.tact.offangle_0_100 = apply_lean(base_oa, unc_oa_add, apply_floor_exemption ? 0 : std::max(0, tier_floor - 15));
 
     out.tact.offangle_hold_scale       = a.offangle_hold_scale;
-    out.tact.vantage_duck_hp           = calm_feet ? std::max(a.vantage_duck_hp, 58) : a.vantage_duck_hp;
+    int32_t vduck_hp = calm_feet ? std::max(a.vantage_duck_hp, 58) : a.vantage_duck_hp;
+    if (has_lobby_mod && !a.floor_exempt && lobby_mod->vantage_duck_hp_delta != 0) {
+        vduck_hp = clampi(vduck_hp + lobby_mod->vantage_duck_hp_delta, calm_feet ? 50 : 25, 80);
+    }
+    out.tact.vantage_duck_hp           = vduck_hp;
     out.tact.vantage_duck_hold_ms      = a.vantage_duck_hold_ms;
     out.tact.vantage_repeek_ms         = a.vantage_repeek_ms;
     out.tact.cqc_interior_vantage_only = a.cqc_interior_vantage_only;
@@ -1189,10 +1382,21 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
     if (gremlin_active) {
         push_p += 0.15f;
     }
+    if (has_lobby_mod && !a.floor_exempt && std::isfinite(lobby_mod->smoke_push_delta)) {
+        // Guardrail: Scoped Snipers & LMGs keep their -0.30 smoke-push guard (never boosted positive by Blitz!)
+        float sd = clampf(lobby_mod->smoke_push_delta, -0.35f, 0.35f);
+        if ((kit.is_scoped_sniper || kit.role == WEAP_ROLE_LMG) && sd > 0.0f) {
+            sd = 0.0f;
+        }
+        push_p += sd;
+    }
     out.smoke.push_propensity            = clampf(push_p * curve3(skill.habits, 0.70f, 1.00f, 1.08f), 0.0f, 0.95f);
     out.smoke.lane_beat_min_ms           = a.smoke_beat_min_ms;
     out.smoke.lane_beat_max_ms           = a.smoke_beat_max_ms;
-    out.smoke.overlook_smoke_eagerness   = clampf(a.overlook_smoke_eagerness * curve3(skill.game_sense, 0.30f, 1.00f, 1.25f), 0.0f, 1.0f);
+    const float ovl_mult = (has_lobby_mod && std::isfinite(lobby_mod->overlook_smoke_mult))
+        ? clampf(lobby_mod->overlook_smoke_mult, 0.40f, 1.75f)
+        : 1.0f;
+    out.smoke.overlook_smoke_eagerness   = clampf(a.overlook_smoke_eagerness * ovl_mult * curve3(skill.game_sense, 0.30f, 1.00f, 1.25f), 0.0f, 1.0f);
     out.smoke.thermal_smoke_predator     = kit.perks.has_thermal;
     out.smoke.thermal_smoke_ambush       = kit.perks.has_thermal && kit.perks.has_smoke;
     out.smoke.lmg_smoke_suppress_allowed = a.allow_lmg_smoke_suppress && kit.lmg_suppression_capable;
@@ -1225,9 +1429,23 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
         : clampf(throwback * curve3(skill.reflexes, 0.25f, 1.00f, 1.15f), 0.0f, 1.0f);
     out.offhand.cover_first_missile_evade = a.cover_first_missile_evade || calm_feet;
     out.offhand.combat_throw_window_mult  = kit.perks.has_quickdraw_pro ? 0.78f : 1.00f;
-    out.offhand.hitmarker_play            = (calm_feet && a.hitmarker_play == HM_SWING_PUSH)
+    HitmarkerFollowUp hm_play = (calm_feet && a.hitmarker_play == HM_SWING_PUSH)
         ? HM_LETHAL_FOLLOWUP
         : a.hitmarker_play;
+    if (has_lobby_mod && hm_play != HM_IGNORE && lobby_mod->hitmarker_lean != 0) {
+        if (lobby_mod->hitmarker_lean > 0 && !calm_feet &&
+            a.id != ARCH_SNIPER && a.id != ARCH_CAMPER && a.id != ARCH_COWARD) {
+            if (hm_play == HM_HOLD_CAUTIOUS) hm_play = HM_LETHAL_FOLLOWUP;
+            else if (hm_play == HM_LETHAL_FOLLOWUP) hm_play = HM_SWING_PUSH;
+        } else if (lobby_mod->hitmarker_lean < 0) {
+            if (hm_play == HM_SWING_PUSH) hm_play = HM_LETHAL_FOLLOWUP;
+            else if (hm_play == HM_LETHAL_FOLLOWUP &&
+                     (a.id == ARCH_SNIPER || a.id == ARCH_CAMPER || a.id == ARCH_COWARD || a.id == ARCH_RAT)) {
+                hm_play = HM_HOLD_CAUTIOUS;
+            }
+        }
+    }
+    out.offhand.hitmarker_play            = hm_play;
     out.offhand.backdoor_mine_ok          = a.backdoor_mine_ok || calm_feet;
     out.offhand.cover_trophy_ok           = a.cover_trophy_ok || calm_feet || kit.perks.has_blast_shield;
     out.offhand.ti_ambush_ok              = a.ti_ambush_ok || gremlin_active;

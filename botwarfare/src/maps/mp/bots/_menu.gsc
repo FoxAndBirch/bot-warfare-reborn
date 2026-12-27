@@ -398,7 +398,7 @@ addOptions()
 
 	//
 
-	self menu_page( "man_senses", 6, "Senses" );
+	self menu_page( "man_senses", 6, "Senses & Movement" );
 
 	self menu_flag( "man_senses", 0, "Hearing and suppression: ", ::bot_persona, "bots_senses", getdvarint( "bots_senses" ) );
 
@@ -421,6 +421,18 @@ addOptions()
 	self menu_count( "man_senses", 9, "Near-miss snap radius: ", ::bot_persona, "sensemiss", getdvarint( "bots_senses_nearmiss" ) );
 
 	self menu_count( "man_senses", 10, "Smoke point-blank sight: ", ::bot_persona, "smokepb", getdvarint( "bots_smoke_pb_dist" ) );
+
+	self menu_choice( "man_senses", 11, "Bot prone use: ", ::bot_persona, "proneuse", getdvarint( "bots_prone_use" ),
+		menu_pick( getdvarint( "bots_prone_use" ), 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+
+	self menu_choice( "man_senses", 12, "Jump-shots & jump-clearing: ", ::bot_persona, "jumpshotuse", getdvarint( "bots_jumpshot_use" ),
+		menu_pick( getdvarint( "bots_jumpshot_use" ), 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+
+	self menu_choice( "man_senses", 13, "Combat duck & weave: ", ::bot_persona, "crouchweave", getdvarint( "bots_crouch_weave" ),
+		menu_pick( getdvarint( "bots_crouch_weave" ), 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+
+	self menu_choice( "man_senses", 14, "Angle holding & patience: ", ::bot_persona, "holdpatience", getdvarint( "bots_hold_patience" ),
+		menu_pick( getdvarint( "bots_hold_patience" ), 0, "off", 1, "short", 2, "normal", 3, "patient" ) );
 
 	// The "Next match" page. Its rows and all it does live in _bot_nextmatch.gsc. It is here
 	// only where Weapon Lab's launcher listed its maps for a server on this PC: on any other
@@ -669,6 +681,26 @@ bot_persona( a, b )
 			}
 			break;
 
+		case "proneuse":
+			setdvar( "bots_prone_use", ( b + 1 ) % 4 );
+			self iprintln( "Bot prone use: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+			break;
+
+		case "jumpshotuse":
+			setdvar( "bots_jumpshot_use", ( b + 1 ) % 4 );
+			self iprintln( "Jump-shots & jump-clearing: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+			break;
+
+		case "crouchweave":
+			setdvar( "bots_crouch_weave", ( b + 1 ) % 4 );
+			self iprintln( "Combat duck & weave: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+			break;
+
+		case "holdpatience":
+			setdvar( "bots_hold_patience", ( b + 1 ) % 4 );
+			self iprintln( "Angle holding & patience: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "short", 2, "normal", 3, "patient" ) );
+			break;
+
 		case "bots_personality_names":
 			setdvar( "bots_personality_names", !b );
 			self iprintln( "Names pick personalities: " + !b );
@@ -700,7 +732,7 @@ bot_persona( a, b )
 			}
 
 			setdvar( "bots_brain_chemistry", b );
-			self iprintln( "Lobby chemistry: " + menu_chem_word( b ) + " (applies next map)" );
+			self iprintln( "Lobby chemistry: " + menu_chem_word( b ) );
 			break;
 
 		case "streamer":
@@ -902,6 +934,13 @@ print_bot_roster()
 	{
 		self iprintln( "Personalities are off." );
 		return;
+	}
+
+	raw_chem_str = getdvar( "bots_brain_chemistry" );
+	raw_chem = getdvarint( "bots_brain_chemistry" );
+	if ( raw_chem_str != "" && raw_chem >= 0 && raw_chem <= 4 )
+	{
+		lines[ lines.size ] = "Lobby chemistry: " + menu_chem_word( raw_chem );
 	}
 	
 	for ( i = 0; i < bots.size; i++ )
@@ -1403,12 +1442,13 @@ menu_word( now, on, off )
     return "false";
 }
 
-/* A label word for a setting with three named values; any other value reads "out of range". */
-menu_pick( now, a, aw, b, bw, c, cw )
+/* A label word for a setting with three or four named values; any other value reads "out of range". */
+menu_pick( now, a, aw, b, bw, c, cw, d, dw )
 {
     if ( now == a ) return aw;
     if ( now == b ) return bw;
     if ( now == c ) return cw;
+    if ( isdefined( d ) && now == d ) return dw;
     return "out of range";
 }
 
@@ -2275,7 +2315,7 @@ menu_step_back( fn, a, b )
             b--;
             if ( b < -1 ) b = 4;
             setdvar( "bots_brain_chemistry", b );
-            self iprintln( "Lobby chemistry: " + menu_chem_word( b ) + " (applies next map)" );
+            self iprintln( "Lobby chemistry: " + menu_chem_word( b ) );
             return;
         }
         if ( a == "streamer" )
@@ -2508,6 +2548,34 @@ menu_step_back( fn, a, b )
             }
             return;
         }
+        if ( a == "proneuse" )
+        {
+            _prev = ( b + 3 ) % 4;
+            setdvar( "bots_prone_use", _prev );
+            self iprintln( "Bot prone use: " + menu_pick( _prev, 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+            return;
+        }
+        if ( a == "jumpshotuse" )
+        {
+            _prev = ( b + 3 ) % 4;
+            setdvar( "bots_jumpshot_use", _prev );
+            self iprintln( "Jump-shots & jump-clearing: " + menu_pick( _prev, 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+            return;
+        }
+        if ( a == "crouchweave" )
+        {
+            _prev = ( b + 3 ) % 4;
+            setdvar( "bots_crouch_weave", _prev );
+            self iprintln( "Combat duck & weave: " + menu_pick( _prev, 0, "off", 1, "low", 2, "normal", 3, "high" ) );
+            return;
+        }
+        if ( a == "holdpatience" )
+        {
+            _prev = ( b + 3 ) % 4;
+            setdvar( "bots_hold_patience", _prev );
+            self iprintln( "Angle holding & patience: " + menu_pick( _prev, 0, "off", 1, "short", 2, "normal", 3, "patient" ) );
+            return;
+        }
         // Remaining bot_persona setting rows are boolean flags: stepping back toggles cleanly.
         self bot_persona( a, b );
         return;
@@ -2737,6 +2805,10 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_route_spread", 50 );
         setdvar( "bots_hearing_v2", 1 );
         setdvar( "bots_quiet_approach", 1 );
+        setdvar( "bots_prone_use", 2 );
+        setdvar( "bots_jumpshot_use", 2 );
+        setdvar( "bots_crouch_weave", 2 );
+        setdvar( "bots_hold_patience", 2 );
         setdvar( "bots_sky_shadow", 1 );
         setdvar( "bots_sky_guns", 2 );
         setdvar( "bots_loadout_riot_shields", 1 );
@@ -2764,6 +2836,10 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_route_spread", 50 );
         setdvar( "bots_hearing_v2", 1 );
         setdvar( "bots_quiet_approach", 1 );
+        setdvar( "bots_prone_use", 2 );
+        setdvar( "bots_jumpshot_use", 3 );
+        setdvar( "bots_crouch_weave", 3 );
+        setdvar( "bots_hold_patience", 1 );
         setdvar( "bots_senses_steps_level", 75 );
         setdvar( "bots_sky_shadow", 1 );
         setdvar( "bots_sky_guns", 2 );
@@ -2796,6 +2872,10 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_social_hunt", 1 );
         setdvar( "bots_social_hunt_bots", 3 );
         setdvar( "bots_route_spread", 80 );
+        setdvar( "bots_prone_use", 2 );
+        setdvar( "bots_jumpshot_use", 3 );
+        setdvar( "bots_crouch_weave", 2 );
+        setdvar( "bots_hold_patience", 0 );
         setdvar( "bots_play_killstreak", 1 );
         setdvar( "bots_rides", 1 );
         setdvar( "bots_loadout_riot_shields", 1 );
@@ -2823,6 +2903,10 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_route_spread", 50 );
         setdvar( "bots_hearing_v2", 1 );
         setdvar( "bots_quiet_approach", 1 );
+        setdvar( "bots_prone_use", 3 );
+        setdvar( "bots_jumpshot_use", 1 );
+        setdvar( "bots_crouch_weave", 2 );
+        setdvar( "bots_hold_patience", 3 );
         setdvar( "bots_senses_steps_level", 75 );
         setdvar( "bots_sky_shadow", 1 );
         setdvar( "bots_sky_guns", 2 );

@@ -193,9 +193,11 @@ struct SkillProfileInput {
     float                     dvar_aim_error_deg  = 0.5f;   // 0.0f disables spread cleanly even when sheet is ON
     bool                      is_gremlin_overlay  = false;
     bool                      compose_style       = true;   // true for live bot slots; false skips style composition
-    botstyle::KitWeaponInput  kit_weapon{};
-    StyleFilterFn             style_filter        = nullptr; // optional per-game clamp hook (e.g. WaW WW2 clamps)
-    void*                     style_filter_user   = nullptr;
+    botstyle::KitWeaponInput       kit_weapon{};
+    botstyle::CombatMoveTuning     move_tuning{};                // default-neutral -> 100% WaW T4 bit-identical
+    const botstyle::LobbyStyleMod* lobby_style_mod     = nullptr; // optional per-team Lobby Chemistry style mod (default nullptr = no-op)
+    StyleFilterFn                  style_filter        = nullptr; // optional per-game clamp hook (e.g. WaW WW2 clamps; runs AFTER lobby_style_mod!)
+    void*                          style_filter_user   = nullptr;
 };
 
 // Returns true when skill_sheet_enabled && valid sheet/archetype applied to prof.
@@ -226,7 +228,8 @@ inline bool apply_skill_profile_v32(
     if (in.compose_style) {
         const botstyle::KitCombatProfile kit = botstyle::build_kit_combat_profile(in.kit_weapon);
         out_style = botstyle::compose_combat_style(
-            in.archetype_id, kit, skill_style_input_from_v32(in.skill), in.is_gremlin_overlay);
+            in.archetype_id, kit, skill_style_input_from_v32(in.skill),
+            in.is_gremlin_overlay, in.move_tuning, in.lobby_style_mod);
         if (in.style_filter != nullptr) {
             in.style_filter(out_style, in.style_filter_user);
         }

@@ -55,6 +55,9 @@ template <class V> constexpr void fields(V& v, botstyle::FightLegsStyleSlice& m)
     v("dropshot_chance", m.dropshot_chance); v("crouch_plant_chance", m.crouch_plant_chance);
     v("bolt_weave_enabled", m.bolt_weave_enabled); v("peek_pop_tuck_enabled", m.peek_pop_tuck_enabled);
     v("hipfire_stride_enabled", m.hipfire_stride_enabled); v("hipfire_stride_max_u", m.hipfire_stride_max_u);
+    v("crouch_weave_chance", m.crouch_weave_chance); v("crouch_weave_hold_min_ms", m.crouch_weave_hold_min_ms);
+    v("crouch_weave_hold_max_ms", m.crouch_weave_hold_max_ms); v("crouch_weave_delay_ms", m.crouch_weave_delay_ms);
+    v("crouch_weave_max_dips", m.crouch_weave_max_dips); v("crouch_weave_sync_reversal", m.crouch_weave_sync_reversal);
 }
 // Without lanes, lane_n, mates and mate_n.
 template <class V> constexpr void fields(V& v, botlegs::In& m) {
@@ -75,6 +78,8 @@ template <class V> constexpr void fields(V& v, botlegs::In& m) {
     v("dropshot_active", m.dropshot_active); v("stance_ready", m.stance_ready);
     v("hold_launcher_settle", m.hold_launcher_settle);
     v("cover_duck_active", m.cover_duck_active);
+    v("crouch_weave_enabled", m.crouch_weave_enabled);
+    v("jumpshot_active", m.jumpshot_active);
 }
 template <class V> constexpr void fields(V& v, LegsStep& m) {
     v("on", m.on); v("bot", m.bot); v.part("in.", m.in); v("lanes", m.lanes); v("mates", m.mates);
@@ -88,6 +93,7 @@ template <class V> constexpr void fields(V& v, botlegs::Out& m) {
     v("step_to", m.step_to); v("bias", m.bias); v("gave_back", m.gave_back);
     v("fight_stance", m.fight_stance); v("peek_pop_tuck_active", m.peek_pop_tuck_active);
     v("bolt_weave_active", m.bolt_weave_active); v("hipfire_stride_active", m.hipfire_stride_active);
+    v("crouch_weave_active", m.crouch_weave_active);
 }
 template <class V> constexpr void fields(V& v, LegsOut& m) { v("bot", m.bot); v.part("out.", m.out); }
 template <class V> constexpr void fields(V& v, LegsClear& m) { v("bot", m.bot); }
@@ -106,7 +112,7 @@ template <class V> constexpr void fields(V& v, LegsCounters& m) { v("set", m.set
 static_assert(detail::complete<botstyle::FightLegsStyleSlice>() && detail::complete<botlegs::Out>() &&
                   detail::complete<botlegs::Counters>(),
               "a botlegs struct has a field that its fields() list in botnav_input_record_legs.hpp lacks");
-static_assert(detail::member_count<botlegs::In>() == 48u && detail::listed_count<botlegs::In>() == 44u,
+static_assert(detail::member_count<botlegs::In>() == 50u && detail::listed_count<botlegs::In>() == 46u,
               "botlegs::In has a new member: add it to fields(), or write it as bytes like the lanes and teammates");
 
 class RecLegs : public botlegs::Table {

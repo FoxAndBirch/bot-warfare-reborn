@@ -72,17 +72,21 @@ BW_Settings = {
     { category = "Living Bots & Squads", dvar = "bots_social_hunt_streak", label = "Killstreak that starts hunt: ", default = "5", values = { "3", "4", "5", "6", "7", "8", "9", "10" }, editable = true, source_line = 393 },
     { category = "Living Bots & Squads", dvar = "bots_social_hunt_bots", label = "Bots that join the hunt: ", default = "2", values = { "1", "2", "3" }, editable = true, source_line = 395 },
     { category = "Living Bots & Squads", dvar = "bots_route_spread", label = "Route & flank spread %: ", default = "50", values = { "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100" }, editable = true, source_line = 397 },
-    { category = "Senses & Hearing", dvar = "bots_senses", label = "Hearing and suppression: ", default = "true", values = { "0", "1" }, editable = true, source_line = 403 },
-    { category = "Senses & Hearing", dvar = "bots_hearing_v2", label = "Directional 3D hearing: ", default = "1", values = { "0", "1" }, editable = true, source_line = 405 },
-    { category = "Senses & Hearing", dvar = "bots_quiet_approach", label = "Quiet corner approaches: ", default = "1", values = { "0", "1" }, editable = true, source_line = 407 },
-    { category = "Senses & Hearing", dvar = "bots_senses_steps_level", label = "Footstep hearing threshold: ", default = "100", values = { "25", "50", "75", "100", "125", "150", "175", "200" }, editable = true, source_line = 409 },
-    { category = "Senses & Hearing", dvar = "bots_senses_steps_quiet", label = "Dead Silence footstep volume %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 411 },
-    { category = "Senses & Hearing", dvar = "bots_senses_steps_mask", label = "Nearby gunfire masking %: ", default = "200", values = { "100", "150", "200", "250", "300", "350", "400" }, editable = true, source_line = 413 },
-    { category = "Senses & Hearing", dvar = "bots_senses_steps_mask_ms", label = "Gunfire masks footsteps (ms): ", default = "300", values = { "0", "100", "200", "300", "400", "500", "600", "700", "800", "900", "1000" }, editable = true, source_line = 415 },
-    { category = "Senses & Hearing", dvar = "bots_senses_gunfire", label = "Gunshot hearing radius: ", default = "2200", values = { "400", "800", "1200", "1600", "2000", "2200", "2400", "2600", "2800", "3000", "3200", "3400", "3600", "3800", "4000" }, editable = true, source_line = 417 },
-    { category = "Senses & Hearing", dvar = "bots_senses_silenced", label = "Silenced gunshot radius: ", default = "800", values = { "0", "200", "400", "600", "800", "1000", "1200", "1400", "1600", "1800" }, editable = true, source_line = 419 },
-    { category = "Senses & Hearing", dvar = "bots_senses_nearmiss", label = "Near-miss snap radius: ", default = "150", values = { "50", "100", "150", "200", "250", "300", "350" }, editable = true, source_line = 421 },
-    { category = "Senses & Hearing", dvar = "bots_smoke_pb_dist", label = "Smoke point-blank sight: ", default = "100", values = { "0", "60", "80", "100", "120" }, editable = true, source_line = 423 },
+    { category = "Senses & Movement", dvar = "bots_senses", label = "Hearing and suppression: ", default = "true", values = { "0", "1" }, editable = true, source_line = 403 },
+    { category = "Senses & Movement", dvar = "bots_hearing_v2", label = "Directional 3D hearing: ", default = "1", values = { "0", "1" }, editable = true, source_line = 405 },
+    { category = "Senses & Movement", dvar = "bots_quiet_approach", label = "Quiet corner approaches: ", default = "1", values = { "0", "1" }, editable = true, source_line = 407 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_level", label = "Footstep hearing threshold: ", default = "100", values = { "25", "50", "75", "100", "125", "150", "175", "200" }, editable = true, source_line = 409 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_quiet", label = "Dead Silence footstep volume %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 411 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_mask", label = "Nearby gunfire masking %: ", default = "200", values = { "100", "150", "200", "250", "300", "350", "400" }, editable = true, source_line = 413 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_mask_ms", label = "Gunfire masks footsteps (ms): ", default = "300", values = { "0", "100", "200", "300", "400", "500", "600", "700", "800", "900", "1000" }, editable = true, source_line = 415 },
+    { category = "Senses & Movement", dvar = "bots_senses_gunfire", label = "Gunshot hearing radius: ", default = "2200", values = { "400", "800", "1200", "1600", "2000", "2200", "2400", "2600", "2800", "3000", "3200", "3400", "3600", "3800", "4000" }, editable = true, source_line = 417 },
+    { category = "Senses & Movement", dvar = "bots_senses_silenced", label = "Silenced gunshot radius: ", default = "800", values = { "0", "200", "400", "600", "800", "1000", "1200", "1400", "1600", "1800" }, editable = true, source_line = 419 },
+    { category = "Senses & Movement", dvar = "bots_senses_nearmiss", label = "Near-miss snap radius: ", default = "150", values = { "50", "100", "150", "200", "250", "300", "350" }, editable = true, source_line = 421 },
+    { category = "Senses & Movement", dvar = "bots_smoke_pb_dist", label = "Smoke point-blank sight: ", default = "100", values = { "0", "60", "80", "100", "120" }, editable = true, source_line = 423 },
+    { category = "Senses & Movement", dvar = "bots_prone_use", label = "Bot prone use: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 425 },
+    { category = "Senses & Movement", dvar = "bots_jumpshot_use", label = "Jump-shots & jump-clearing: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 428 },
+    { category = "Senses & Movement", dvar = "bots_crouch_weave", label = "Combat duck & weave: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 431 },
+    { category = "Senses & Movement", dvar = "bots_hold_patience", label = "Angle holding & patience: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 434 },
 }
 -- BOTMENU GENERATED SETTINGS END
 
@@ -91,7 +95,7 @@ BW_ArmErrorPopupName = "bw_ded_arm_error_popup"
 BW_Menus = {}
 BW_MenuItems = {}
 BW_RootBuilt = false
-BW_MaxRows = 14
+BW_MaxRows = 15
 BW_ActiveTab = "quick"
 BW_ActiveRows = {}
 BW_RowSlots = {}
@@ -263,6 +267,30 @@ BW_ValueNames = {
     },
     bots_smoke_pb_dist = {
         ["0"] = "Off",
+    },
+    bots_prone_use = {
+        ["0"] = "Off",
+        ["1"] = "Low",
+        ["2"] = "Normal",
+        ["3"] = "High",
+    },
+    bots_jumpshot_use = {
+        ["0"] = "Off",
+        ["1"] = "Low",
+        ["2"] = "Normal",
+        ["3"] = "High",
+    },
+    bots_crouch_weave = {
+        ["0"] = "Off",
+        ["1"] = "Low",
+        ["2"] = "Normal",
+        ["3"] = "High",
+    },
+    bots_hold_patience = {
+        ["0"] = "Off",
+        ["1"] = "Short",
+        ["2"] = "Normal",
+        ["3"] = "Patient",
     },
 }
 
@@ -600,6 +628,22 @@ BW_Descriptions = {
         "Point-blank distance in units within which bots can spot enemies inside smoke.",
         "Default 100 u allows close-range awareness; set Off (0) for total smoke blindness.",
     },
+    bots_prone_use = {
+        "How often bots go prone holding angles, rooftops, and objectives plus dropshots.",
+        "Off disables angle/objective prone and dropshots; High raises prone holds.",
+    },
+    bots_jumpshot_use = {
+        "How often aggressive bots jumpshot in gunfights and jump-peek hot corners.",
+        "Off disables bot jumpshots & corner jump-peeks; High boosts agile roles.",
+    },
+    bots_crouch_weave = {
+        "How often skilled bots duck and crouch-strafe during open gunfights.",
+        "Off keeps strafes upright; scales by difficulty (absent on Rookie).",
+    },
+    bots_hold_patience = {
+        "How long bots hold sightlines and cutoffs before rotating when lanes go quiet.",
+        "Off stops proactive camping (keeps obj defense); Patient holds hot lanes longer.",
+    },
 }
 
 BW_QuickSetupOrder = {
@@ -643,6 +687,10 @@ BW_Presets = {
             { "bots_route_spread", "50" },
             { "bots_hearing_v2", "1" },
             { "bots_quiet_approach", "1" },
+            { "bots_prone_use", "2" },
+            { "bots_jumpshot_use", "2" },
+            { "bots_crouch_weave", "2" },
+            { "bots_hold_patience", "2" },
             { "bots_sky_shadow", "1" },
             { "bots_sky_guns", "2" },
             { "bots_loadout_riot_shields", "1" },
@@ -674,6 +722,10 @@ BW_Presets = {
             { "bots_route_spread", "50" },
             { "bots_hearing_v2", "1" },
             { "bots_quiet_approach", "1" },
+            { "bots_prone_use", "2" },
+            { "bots_jumpshot_use", "3" },
+            { "bots_crouch_weave", "3" },
+            { "bots_hold_patience", "1" },
             { "bots_senses_steps_level", "75" },
             { "bots_sky_shadow", "1" },
             { "bots_sky_guns", "2" },
@@ -710,6 +762,10 @@ BW_Presets = {
             { "bots_social_hunt", "1" },
             { "bots_social_hunt_bots", "3" },
             { "bots_route_spread", "80" },
+            { "bots_prone_use", "2" },
+            { "bots_jumpshot_use", "3" },
+            { "bots_crouch_weave", "2" },
+            { "bots_hold_patience", "0" },
             { "bots_play_killstreak", "1" },
             { "bots_rides", "1" },
             { "bots_loadout_riot_shields", "1" },
@@ -741,6 +797,10 @@ BW_Presets = {
             { "bots_route_spread", "50" },
             { "bots_hearing_v2", "1" },
             { "bots_quiet_approach", "1" },
+            { "bots_prone_use", "3" },
+            { "bots_jumpshot_use", "1" },
+            { "bots_crouch_weave", "2" },
+            { "bots_hold_patience", "3" },
             { "bots_senses_steps_level", "75" },
             { "bots_sky_shadow", "1" },
             { "bots_sky_guns", "2" },
@@ -765,7 +825,7 @@ BW_SidebarTabs = {
     { id = "Killstreaks & Sky", label = "Streaks & Sky", title = "KILLSTREAKS & SKY", desc1 = "Configure bot killstreaks, piloted streaks, care packages,", desc2 = "sky-shadow indoor cover, and dedicated anti-air responses." },
     { id = "Personalities & Chat", label = "Personalities", title = "PERSONALITIES & CHAT", desc1 = "Tune bot archetypes, lobby chemistry, rare cameos, trash talk,", desc2 = "chat frequency, player replies, and bot-to-bot crossfire." },
     { id = "Living Bots & Squads", label = "Living & Squads", title = "LIVING BOTS & SQUADS", desc1 = "Control Living Bots moods, antics, teabagging, grudges, weapon envy,", desc2 = "buddy pairs, human wingmen, and killstreak hunts." },
-    { id = "Senses & Hearing", label = "Senses & Audio", title = "SENSES & HEARING", desc1 = "Tune 3D directional hearing, quiet corner approaches, footstep thresholds,", desc2 = "gunfire masking, gunshot hearing radii, and near-miss reactions." },
+    { id = "Senses & Movement", label = "Senses & Movement", title = "SENSES & MOVEMENT", desc1 = "Tune 3D hearing, quiet approaches, footsteps, smoke sight,", desc2 = "prone holds & dropshots, jumpshots, and combat duck & weave." },
     { id = "presets", label = "Presets", title = "ONE-CLICK PRESETS", desc1 = "Instantly configure the entire lobby for Classic Casual, Sweaty Lobby,", desc2 = "Pure Chaos, or Tactical playstyles in a single click." },
     { id = "updates", label = "Updates & Info", title = "UPDATES & INFO", desc1 = "View installed Bot Warfare Reborn & Map Data Pack versions, check GitHub", desc2 = "Releases for updates, and toggle Playtest Feedback Recording." },
 }
@@ -834,6 +894,14 @@ BW_DownloadMapsAction = {
     pill = "^3GET MAPS",
     desc1 = "Close MW3 and launch bwr-updater.exe to download the signed 66-map navigation pack.",
     desc2 = "MW3 reopens automatically in LAN mode once the Map Data Pack finishes installing.",
+}
+
+BW_ViewChangelogAction = {
+    id = "view_changelog",
+    label = "View Full Changelog",
+    pill = "^3NOTES",
+    desc1 = "Browse the full Bot Warfare Reborn changelog (including any pending update notes).",
+    desc2 = "Use < PREV PAGE and NEXT PAGE > to scroll through recent and past versions.",
 }
 
 local function bw_index_settings()
@@ -1347,6 +1415,7 @@ function BW_rows_for_tab(tab_id)
         elseif Game.GetDvarString("bw_update_available") == "1" then
             rows[#rows + 1] = { kind = "action", action = BW_InstallUpdateAction }
         end
+        rows[#rows + 1] = { kind = "action", action = BW_ViewChangelogAction }
         rows[#rows + 1] = { kind = "setting", setting = BW_PlaytestSetting }
         return rows
     end
@@ -1397,13 +1466,13 @@ function BW_refresh_row(slot_index)
         return
     end
 
-    slot.bg:SetRect(140, y, 424, 20, 1, 1)
+    slot.bg:SetRect(140, y, 424, 19, 1, 1)
     if (slot_index % 2) == 1 then
         slot.bg:SetBackColor(0.10, 0.12, 0.11, 0.58)
     else
         slot.bg:SetBackColor(0.06, 0.08, 0.07, 0.44)
     end
-    slot.label_btn:SetRect(140, y, 232, 20, 1, 1)
+    slot.label_btn:SetRect(140, y, 232, 19, 1, 1)
 
     if entry.kind == "info" then
         slot.mode = "info"
@@ -1414,7 +1483,7 @@ function BW_refresh_row(slot_index)
         slot.prev_btn:SetRect(0, 0, 0, 0, 1, 1)
         slot.prev_btn:SetText("")
         slot.prev_btn:SetBackColor(0, 0, 0, 0)
-        slot.val_btn:SetRect(374, y + 1, 186, 18, 1, 1)
+        slot.val_btn:SetRect(374, y + 1, 186, 17, 1, 1)
         slot.val_btn:SetBackColor(0.10, 0.13, 0.12, 0.88)
         slot.val_btn:SetText(entry.value or "")
         slot.next_btn:SetRect(0, 0, 0, 0, 1, 1)
@@ -1426,7 +1495,7 @@ function BW_refresh_row(slot_index)
     if entry.kind == "action" then
         slot.mode = "pill"
         slot.label_btn:SetText("^7" .. entry.action.label)
-        slot.pill_btn:SetRect(470, y + 1, 90, 18, 1, 1)
+        slot.pill_btn:SetRect(470, y + 1, 90, 17, 1, 1)
         slot.pill_btn:SetText(entry.action.pill)
         if entry.action.id == "install_update" then
             slot.pill_btn:SetBackColor(0.15, 0.42, 0.19, 0.94)
@@ -1450,7 +1519,7 @@ function BW_refresh_row(slot_index)
     if entry.kind == "preset" then
         slot.mode = "pill"
         slot.label_btn:SetText("^7" .. entry.preset.label)
-        slot.pill_btn:SetRect(470, y + 1, 90, 18, 1, 1)
+        slot.pill_btn:SetRect(470, y + 1, 90, 17, 1, 1)
         slot.pill_btn:SetText("^2APPLY")
         slot.pill_btn:SetBackColor(0.15, 0.38, 0.18, 0.90)
         slot.prev_btn:SetRect(0, 0, 0, 0, 1, 1)
@@ -1469,7 +1538,7 @@ function BW_refresh_row(slot_index)
     slot.label_btn:SetText("^7" .. BW_setting_label(setting))
     if BW_is_bool_pill(setting) then
         slot.mode = "pill"
-        slot.pill_btn:SetRect(470, y + 1, 90, 18, 1, 1)
+        slot.pill_btn:SetRect(470, y + 1, 90, 17, 1, 1)
         local on = BW_is_truthy(BW_value(setting))
         if on then
             slot.pill_btn:SetText("^2ON")
@@ -1492,12 +1561,12 @@ function BW_refresh_row(slot_index)
         slot.pill_btn:SetRect(0, 0, 0, 0, 1, 1)
         slot.pill_btn:SetText("")
         slot.pill_btn:SetBackColor(0, 0, 0, 0)
-        slot.prev_btn:SetRect(374, y + 1, 24, 18, 1, 1)
+        slot.prev_btn:SetRect(374, y + 1, 24, 17, 1, 1)
         slot.prev_btn:SetText("^7<")
         slot.prev_btn:SetBackColor(0.16, 0.19, 0.18, 0.90)
-        slot.val_btn:SetRect(400, y + 1, 134, 18, 1, 1)
+        slot.val_btn:SetRect(400, y + 1, 134, 17, 1, 1)
         slot.val_btn:SetBackColor(0.12, 0.14, 0.13, 0.88)
-        slot.next_btn:SetRect(536, y + 1, 24, 18, 1, 1)
+        slot.next_btn:SetRect(536, y + 1, 24, 17, 1, 1)
         slot.next_btn:SetText("^7>")
         slot.next_btn:SetBackColor(0.16, 0.19, 0.18, 0.90)
         local text = BW_format_value(setting)
@@ -1567,6 +1636,8 @@ function BW_run_action(action)
         if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_update_available") == "1" then
             Game.OpenMenu("bw_update_popup")
         end
+    elseif action.id == "view_changelog" then
+        Game.OpenMenu("bw_changelog_popup")
     elseif action.id == "download_maps" then
         if Game.GetDvarString("bw_ded_armed") == "1" and Game.GetDvarString("bw_map_data_missing") == "1" then
             Game.ExecuteCommand('set bw_update_error ""; set bw_update_req "download_maps"')
@@ -2008,11 +2079,11 @@ function BW_build_root()
     end)
     BW_add_item(screen, refs, close_btn)
 
-    -- Right Pane: 14 reusable aligned Label | Control row slots (shown/hidden via SetRect, ZERO per-frame callbacks)
+    -- Right Pane: 15 reusable aligned Label | Control row slots (shown/hidden via SetRect, ZERO per-frame callbacks)
     BW_RowSlots = {}
     for slot_index = 1, BW_MaxRows do
         local idx = slot_index
-        local y = 56 + ((idx - 1) * 22)
+        local y = 54 + ((idx - 1) * 21)
 
         local bg = BW_make_rect(screen, refs, 0, 0, 0, 0, 1, 1, 0, 0, 0, 0)
 

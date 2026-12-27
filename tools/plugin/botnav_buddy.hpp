@@ -134,13 +134,54 @@ struct Vec3f {
     float z = 0.0f;
 };
 
+// Per-team REASON_LANE_PAIR cap ([0]=Axis team==1, [1]=Allies team==2).
+// Default {0, 0} keeps legacy callers bit-identical; operator=(int) sets both teams symmetrically.
+struct LanePairCap {
+    uint8_t team[2] = {0u, 0u};
+
+    constexpr LanePairCap() noexcept = default;
+    constexpr LanePairCap(int both) noexcept : team{clamp_u8(both), clamp_u8(both)} {}
+    constexpr LanePairCap(uint8_t axis, uint8_t allies) noexcept : team{axis, allies} {}
+
+    static constexpr uint8_t clamp_u8(int v) noexcept {
+        return (v <= 0) ? 0u : ((v > 255) ? 255u : static_cast<uint8_t>(v));
+    }
+
+    constexpr LanePairCap& operator=(int both) noexcept {
+        const uint8_t c = clamp_u8(both);
+        team[0] = c;
+        team[1] = c;
+        return *this;
+    }
+
+    constexpr uint8_t& operator[](size_t idx) noexcept { return team[idx & 1u]; }
+    constexpr uint8_t  operator[](size_t idx) const noexcept { return team[idx & 1u]; }
+
+    constexpr int for_team(int team_id) const noexcept {
+        if (team_id == 1) return static_cast<int>(team[0]);
+        if (team_id == 2) return static_cast<int>(team[1]);
+        return static_cast<int>(team[0] > team[1] ? team[0] : team[1]);
+    }
+
+    constexpr bool any_enabled() const noexcept { return team[0] > 0u || team[1] > 0u; }
+};
+
 struct BuddyConfig {
-    bool     buddy_pairs_enabled = false;  // bots_buddy_pairs (default 0 OFF)
-    bool     buddy_human_enabled = true;   // bots_buddy_human (default 1 when pairs ON)
-    bool     is_teambased = true;
-    ModeKind mode = MODE_TDM;
-    bool     skill_scaling_enabled = false; // Difficulty v3.2 curve3 trade_delay/rate & overwatch_rate (OFF by default)
-    int      lane_pair_cap = 0;             // REASON_LANE_PAIR cap/team (0=off/legacy, 2=Tactical/Siege, 1=other)
+    bool        buddy_pairs_enabled = false;  // bots_buddy_pairs (default 0 OFF)
+    bool        buddy_human_enabled = true;   // bots_buddy_human (default 1 when pairs ON)
+    bool        is_teambased = true;
+    ModeKind    mode = MODE_TDM;
+    bool        skill_scaling_enabled = false; // Difficulty v3.2 curve3 trade_delay/rate & overwatch_rate (OFF by default)
+    LanePairCap lane_pair_cap{};              // per-team REASON_LANE_PAIR cap ([0]=Axis, [1]=Allies; 0=off/legacy)
+
+    constexpr void set_lane_pair_caps(uint8_t axis_cap, uint8_t allies_cap) noexcept {
+        lane_pair_cap[0] = axis_cap;
+        lane_pair_cap[1] = allies_cap;
+    }
+
+    constexpr int lane_pair_cap_for_team(int team_id) const noexcept {
+        return lane_pair_cap.for_team(team_id);
+    }
 };
 
 // Compact per-slot BuddyLink matching Sec 3.2 (zero heap allocs)
@@ -683,7 +724,7 @@ public:
                     constexpr uint16_t kLaneBreakWalkDs = 32u;
                     constexpr float    kLaneBreakDzU    = 84.0f;
                     constexpr uint32_t kLaneStopBreakMs = 2500u;
-                    bool break_now = (cfg_.lane_pair_cap <= 0) || me->retreating || lead->retreating ||
+                    bool break_now = (cfg_.lane_pair_cap_for_team(me->team) <= 0) || me->retreating || lead->retreating ||
                                      lead->doing_objective;
                     if (!break_now) {
                         const float dz = std::fabs(me->origin.z - lead->origin.z);
@@ -765,7 +806,7 @@ public:
         }
 
         // 4) Pure 3D REASON_LANE_PAIR (proximity <= 25 ds, |dz| <= 72 u, compatible heading <= 55 ds; zero 2D lanes)
-        if (cfg_.lane_pair_cap > 0) {
+        if (cfg_.lane_pair_cap.any_enabled()) {
             constexpr uint16_t kLaneHeadingMaxDs = 55u;
             constexpr uint32_t kLanePairTtlMs    = 16000u;
             for (uint32_t i = 0u; i < kMaxSlots; ++i) {
@@ -777,8 +818,9 @@ public:
                 if (!is_slot_free(a->ent)) continue;
                 if (is_lone_wolf_archetype(a->archetype_id) || is_overwatch_only_archetype(a->archetype_id)) continue;
 
-                const int team_max = (cfg_.lane_pair_cap < (team_alive[a->team] / 2))
-                                         ? cfg_.lane_pair_cap
+                const int team_cap = cfg_.lane_pair_cap_for_team(a->team);
+                const int team_max = (team_cap < (team_alive[a->team] / 2))
+                                         ? team_cap
                                          : (team_alive[a->team] / 2);
                 if (team_max <= 0 || count_team_lane_pairs(a->team, by_ent) >= team_max) continue;
 

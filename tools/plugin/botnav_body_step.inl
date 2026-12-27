@@ -531,39 +531,11 @@ botcorridor::NextStep cb_corridor_query_next(
                                       static_cast<float>(n.point.z)};
         ns.area_stance = n.stance;
         // Corner-slicing lookahead: zero-alloc peek of ps.route.targets[cursor + 1].
-        // if targets[cursor + 1] is a short (<64 u flat) stair-landing kink and cursor + 2 exists,
-        // peek targets[cursor + 2] so bots naturally sweep into the room at the top of the stairs!
-        auto resolve_target_pt = [&](std::size_t idx, botnav::poly::V3& out_pt) -> bool {
-            if (idx >= ps.route.targets.size()) return false;
-            const botnav::poly::Target& t = ps.route.targets[idx];
-            if (t.stretch >= ps.route.steer.size()) return false;
-            const botnav::poly::Stretch& st = ps.route.steer[t.stretch];
-            if (t.link) {
-                const double dx = st.take.x - n.point.x;
-                const double dy = st.take.y - n.point.y;
-                out_pt = ((dx * dx + dy * dy) < 64.0) ? st.land : st.take;
-                return true;
-            }
-            if (t.point < st.pts.size()) {
-                out_pt = st.pts[t.point];
-                return true;
-            }
-            return false;
-        };
-        if (ps.route.cursor + 1u < ps.route.targets.size()) {
+        // Only skips short (<64 u flat) stair-landing kinks when n.stance < 2; any n.stance >= 2 step
+        // preserves immediate targets[cursor + 1] so late_crouch +4/+12 u probes aim into crouch segments.
+        {
             botnav::poly::V3 la{};
-            if (resolve_target_pt(ps.route.cursor + 1u, la)) {
-                const bool kink_not_link = !ps.route.targets[ps.route.cursor + 1u].link;
-                const double kdx = la.x - n.point.x;
-                const double kdy = la.y - n.point.y;
-                const double kdz = std::fabs(la.z - n.point.z);
-                if (kink_not_link && (kdx * kdx + kdy * kdy) < (64.0 * 64.0) && kdz <= 24.0 &&
-                    ps.route.cursor + 2u < ps.route.targets.size()) {
-                    botnav::poly::V3 la2{};
-                    if (resolve_target_pt(ps.route.cursor + 2u, la2)) {
-                        la = la2;
-                    }
-                }
+            if (botnav::poly::resolve_walk_look_ahead(ps.route, n, la)) {
                 ns.has_look_ahead = true;
                 ns.look_ahead = botcorridor::Vec3f{
                     static_cast<float>(la.x), static_cast<float>(la.y), static_cast<float>(la.z)};
@@ -1150,7 +1122,7 @@ bool try_evaluate_impromptu_jump(int bot_ent, std::int32_t now_ms, const EngineS
 
     // ---- 1. 0-Trace Combat Sprint-Jump -> Mid-Air ADS Corner Peek ("cameraing")
     const float min_peek_spd = (std::max)(145.0f, 0.85f * cin.max_walk_speed);
-    if (!cur_is_link && v_horiz >= min_peek_spd && (cur_idx + 1u) < ps.route.targets.size()) {
+    if (g_jumpshot_use_level > 0u && !cur_is_link && v_horiz >= min_peek_spd && (cur_idx + 1u) < ps.route.targets.size()) {
         botbody::Vec3f nxt_pt{}, nxt_land{};
         bool nxt_is_link = false;
         std::uint32_t nxt_link_id = 0xFFFFFFFFu;
@@ -1227,11 +1199,12 @@ bool try_evaluate_impromptu_jump(int bot_ent, std::int32_t now_ms, const EngineS
                                     if (pq.ok && pq.expected_enemies > cand_threat) cand_threat = pq.expected_enemies;
                                 }
                             }
-                            if (seen_old != seen_new && cand_threat < 0.20f && !differs_counted) {
+                            const float peek_threat_min = (g_jumpshot_use_level >= 3u) ? 0.14f : 0.20f;
+                            if (seen_old != seen_new && cand_threat < peek_threat_min && !differs_counted) {
                                 ++g_peek_recent.differs;
                                 differs_counted = true;
                             }
-                            if (!recent_seen && cand_threat < 0.20f) continue;
+                            if (!recent_seen && cand_threat < peek_threat_min) continue;
 
                             const float ldx = lx - snap.origin.x;
                             const float ldy = ly - snap.origin.y;
@@ -1256,6 +1229,7 @@ bool try_evaluate_impromptu_jump(int bot_ent, std::int32_t now_ms, const EngineS
                             pin.bloodlust_01 = in.drives.bloodlust;
                             pin.is_scoped_sniper = in.is_sniper && (pin.archetype_id != botjump::kArchQuickscoper);
                             pin.is_launcher = in.is_launcher;
+                            pin.jumpshot_use_level = g_jumpshot_use_level;
                             if (g_skill_sheet_on && g_profiles[bot_ent].has_style_v2) {
                                 pin.style_enabled = true;
                                 pin.style = g_style_v2[bot_ent].legs;
@@ -2120,6 +2094,25 @@ void log_offhand_report(const char* tag, const char* why) {
             static_cast<unsigned long long>(g_arrive_c.end_other),
             static_cast<unsigned long long>(g_arrive_c.started), static_cast<unsigned long long>(g_arrive_c.held),
             static_cast<unsigned long long>(g_arrive_crouched));
+    {
+        const auto& pc = g_ambush_prone.counters();
+        out_fmt("ambush_prone %s why %s on %d lvl %u arrivals %llu eligible %llu elig_corner %llu held %llu actual_prone %llu "
+                "down_watch %llu down_leg %llu down_sight %llu down_latch %llu down_stand %llu woke %llu reproned %llu",
+                tag ? tag : "summary", why ? why : "-", g_ambush_prone_on ? 1 : 0,
+                static_cast<unsigned>(g_prone_use_level),
+                static_cast<unsigned long long>(pc.arrivals),
+                static_cast<unsigned long long>(pc.eligible),
+                static_cast<unsigned long long>(pc.eligible_corner),
+                static_cast<unsigned long long>(pc.held),
+                static_cast<unsigned long long>(g_ambush_prone_actual),
+                static_cast<unsigned long long>(pc.down_watch),
+                static_cast<unsigned long long>(pc.down_leg),
+                static_cast<unsigned long long>(pc.down_sight),
+                static_cast<unsigned long long>(pc.down_latch),
+                static_cast<unsigned long long>(pc.down_stand),
+                static_cast<unsigned long long>(pc.woke),
+                static_cast<unsigned long long>(pc.reproned));
+    }
     out_fmt("human_gunplay_v2 %s why %s on %d", tag ? tag : "summary", why ? why : "-",
             g_human_gunplay_v2_on ? 1 : 0);
     out_fmt("foresight %s why %s on %d slates %llu merges %llu evicts %llu transfers %llu sprint_drops %llu "
@@ -3205,6 +3198,8 @@ void reset_all(const char* why, bool log_first) {
         g_style_v2_alt[i] = false;
         g_style_v2_gen[i] = 0u;
         g_style_v2_built_gen[i] = 0u;
+        g_style_v2_built_lobby_gen[i] = 0u;
+        g_style_v2_built_team[i] = 0;
         g_push_clear_pre_ads[i] = false;
         g_push_clear_has_focus[i] = false;
         g_push_clear_focus_pt[i] = botbody::Vec3f{};
@@ -3357,6 +3352,7 @@ void reset_all(const char* why, bool log_first) {
     g_arrive_c = botarrive::Counters{};
     g_ambush_crouch.clear_all();
     g_ambush_prone.clear_all();
+    g_ambush_prone.reset_counters();
     for (auto& sl : g_obj_sector) sl.clear();
     g_has_last_dmg_yaw.fill(false);
     g_last_dmg_yaw_deg.fill(0.0f);
@@ -3364,6 +3360,7 @@ void reset_all(const char* why, bool log_first) {
     g_prone_ray_frame_ms = -1;
     g_prone_rays_used_frame = 0;
     g_arrive_crouched = 0u;
+    g_ambush_prone_actual = 0u;
     g_arrival_crouch_on = false;
     g_ambush_prone_on = false;
     g_foresight.clear_all();
@@ -3992,6 +3989,17 @@ bottact::SkillTactDials trace_body_tact_dials(int bot_ent) {
     return bodyg::tact_dials_for_bot(bot_ent);
 }
 
+bool trace_body_tact_style(int bot_ent, botstyle::TacticalPosStyleSlice* out) {
+    if (out == nullptr || bot_ent < 0 || bot_ent >= static_cast<int>(botbody::kBotBodyMaxSlots)) {
+        return false;
+    }
+    if (!bodyg::g_profiles[bot_ent].has_style_v2) {
+        return false;
+    }
+    *out = bodyg::g_style_v2[bot_ent].tact;
+    return true;
+}
+
 bool trace_body_tact_vantages_on() {
     return true;
 }
@@ -4023,6 +4031,19 @@ void trace_body_vantage_begin(int bot_ent, std::uint32_t post_idx, const botbtc1
     bodyg::g_vantage_rotate_pending[bot_ent] = false;
     bodyg::g_vantage_was_duck[bot_ent] = false;
     ++bodyg::g_vantage_c.entries;
+}
+
+void trace_body_vantage_sync_cap(int bot_ent, std::int32_t now_ms, std::int32_t remaining_cap_ms) {
+    if (bot_ent < 0 || bot_ent >= static_cast<int>(botbody::kBotBodyMaxSlots)) return;
+    auto& st = bodyg::g_vantage_hold[bot_ent];
+    if (!st.active) return;
+    const std::int32_t rem = (remaining_cap_ms > 1000) ? remaining_cap_ms : 1000;
+    if (st.arrived_ms >= 0) {
+        const std::int32_t elapsed = (now_ms > st.arrived_ms) ? (now_ms - st.arrived_ms) : 0;
+        st.hold_cap_ms = (std::max)(static_cast<std::int32_t>(1000), elapsed + rem);
+    } else {
+        st.hold_cap_ms = rem;
+    }
 }
 
 void trace_body_vantage_clear(int bot_ent) {
@@ -4353,6 +4374,8 @@ void trace_body_on_player_reset(unsigned int client_num) {
     bodyg::g_style_v2_alt[ent] = false;
     bodyg::g_style_v2_gen[ent] = 0u;
     bodyg::g_style_v2_built_gen[ent] = 0u;
+    bodyg::g_style_v2_built_lobby_gen[ent] = 0u;
+    bodyg::g_style_v2_built_team[ent] = 0;
     bodyg::g_planner.on_player_disconnect(ent);
     bodyg::g_corridor.on_player_disconnect(ent);
     bodyg::g_jump.on_player_spawn(ent);
@@ -4780,18 +4803,24 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             live_varzoom_stage = opt.varzoom_stage;
             update_bot_gun_window_range(bot_ent, opt, akimbo);
             if (g_skill_sheet_on) {
+                const std::uint32_t cur_lobby_gen = trace_brain_lobby_profile_gen();
+                const int cur_team = es.active ? es.team : 0;
                 if (!g_profiles[bot_ent].has_style_v2 ||
                     g_style_v2_wid[bot_ent] != snap.weapon_id ||
                     g_style_v2_alt[bot_ent] != is_alt ||
-                    g_style_v2_built_gen[bot_ent] != g_style_v2_gen[bot_ent]) {
+                    g_style_v2_built_gen[bot_ent] != g_style_v2_gen[bot_ent] ||
+                    g_style_v2_built_lobby_gen[bot_ent] != cur_lobby_gen ||
+                    g_style_v2_built_team[bot_ent] != cur_team) {
                     if (!g_profiles[bot_ent].use_sheet) {
                         apply_skill_sheet(g_profiles[bot_ent], &g_bot_tact_dials[bot_ent], bot_ent);
                     }
                     rebuild_style_v2(bot_ent, &wm, akimbo, &opt,
-                                     es.active ? es.perks0 : 0u, es.active ? es.perks1 : 0u);
+                                     es.active ? es.perks0 : 0u, es.active ? es.perks1 : 0u, cur_team);
                     g_style_v2_wid[bot_ent] = snap.weapon_id;
                     g_style_v2_alt[bot_ent] = is_alt;
                     g_style_v2_built_gen[bot_ent] = g_style_v2_gen[bot_ent];
+                    g_style_v2_built_lobby_gen[bot_ent] = cur_lobby_gen;
+                    g_style_v2_built_team[bot_ent] = cur_team;
                     g_planner.set_profile(bot_ent, g_profiles[bot_ent]);
                 }
             }
@@ -5193,7 +5222,8 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                         const bool hold_intent =
                             (bdec.intent == botbrain::INTENT_HOLDOUT_PRIMARY ||
                              bdec.intent == botbrain::INTENT_HOLDOUT_ROTATE ||
-                             bdec.intent == botbrain::INTENT_ANTICIPATE);
+                             bdec.intent == botbrain::INTENT_ANTICIPATE ||
+                             bdec.intent == botbrain::INTENT_HIGHGROUND);
                         brain_is_tactical_hold = hold_intent && (corr_arrived || bdec.goal_active == 0u);
                         brain_has_look = true;
                         brain_look_pt = cand_look;
@@ -5592,6 +5622,19 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
         // Only arrived vantage holds own P2_VANTAGE_SILL pre-ADS/camera lock, cover flags, and Foresight/stance clamps;
         // bots walking in transit to a distant window sprint and fight normally!
         const bool vantage_arrived_hold = bottact::vantage_hold_is_arrived(g_vantage_out[bot_ent]);
+        const std::uint32_t vantage_prone_ban_mask =
+            (g_prone_use_level >= 2u)
+                ? (botbtc1::kVantageFlagSillCover | botbtc1::kVantageFlagBreakableGlass)
+                : (botbtc1::kVantageFlagSillCover | botbtc1::kVantageFlagBreakableGlass |
+                   botbtc1::kVantageFlagNarrowLedge);
+        const bool vantage_blocks_prone =
+            vantage_arrived_hold &&
+            (((g_vantage_hold[bot_ent].post_flags & vantage_prone_ban_mask) != 0u) ||
+             !g_vantage_out[bot_ent].crouch_shoot_ok ||
+             g_vantage_out[bot_ent].hold_crouch);
+        const bool vantage_open_prone = vantage_arrived_hold && !vantage_blocks_prone;
+        const bool vantage_narrow_ledge_prone =
+            vantage_open_prone && ((g_vantage_hold[bot_ent].post_flags & botbtc1::kVantageFlagNarrowLedge) != 0u);
 
         // Push Corner Clearing v2.1 (bots_push_clear == 1, default 0; 0-diff when OFF):
         // P4 corner slice is strictly separated from P7 open-ground Horizon Scan!
@@ -6006,16 +6049,37 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                 }
             }
             }
-            if (vantage_arrived_hold && g_vantage_hold[bot_ent].active) {
+            const bool open_vantage_prone_holding =
+                vantage_open_prone && g_ambush_prone_on && g_ambush_prone.is_holding(bot_ent);
+            const bool vantage_prone_arrived_now =
+                (g_last_state[bot_ent].goal_status == botbody::kGoalStatusArrived) &&
+                (g_last_mover_goal_seq[bot_ent] == goal_seq);
+            const bool open_vantage_prone_active =
+                vantage_open_prone && g_ambush_prone_on &&
+                (g_ambush_prone.is_holding(bot_ent) ||
+                 g_ambush_prone.is_aligning(bot_ent, goal_seq) ||
+                 (stance_pref == botarrive::kProne &&
+                  vantage_prone_arrived_now &&
+                  !g_ambush_prone.is_downgraded(bot_ent, goal_seq) &&
+                  !g_ambush_prone.is_downgraded_stand(bot_ent, goal_seq)));
+            const bool aligning_prone_now =
+                g_ambush_prone_on && g_ambush_prone.is_aligning(bot_ent, goal_seq);
+            if (vantage_arrived_hold && g_vantage_hold[bot_ent].active && !open_vantage_prone_active) {
                 const auto& vp = g_vantage_hold[bot_ent].window_aim_pos;
                 attn_in.has_p2_vantage = true;
                 attn_in.p2_pt = botattn::Vec3f{vp.x, vp.y, vp.z};
                 attn_in.p2_pre_ads = weap_allows_ads_now && !g_vantage_out[bot_ent].hold_crouch;
             }
-            if ((off_pre_ads || brain_is_tactical_hold) && brain_has_look) {
+            if (((off_pre_ads || brain_is_tactical_hold || open_vantage_prone_holding) && brain_has_look) ||
+                (open_vantage_prone_holding && g_vantage_hold[bot_ent].active)) {
+                const botbody::Vec3f p3p = brain_has_look
+                    ? brain_look_pt
+                    : botbody::Vec3f{g_vantage_hold[bot_ent].window_aim_pos.x,
+                                     g_vantage_hold[bot_ent].window_aim_pos.y,
+                                     g_vantage_hold[bot_ent].window_aim_pos.z};
                 attn_in.has_p3_tactical_hold = true;
-                attn_in.p3_pt = botattn::Vec3f{brain_look_pt.x, brain_look_pt.y, brain_look_pt.z};
-                attn_in.p3_pre_ads = weap_allows_ads_now;
+                attn_in.p3_pt = botattn::Vec3f{p3p.x, p3p.y, p3p.z};
+                attn_in.p3_pre_ads = weap_allows_ads_now && !aligning_prone_now;
             }
             if (!attn_in.has_p4_push_corner && push_clear_out.look && !push_clear_out.horizon_scan) {
                 attn_in.has_p4_push_corner = true;
@@ -6054,7 +6118,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             // Collects wall-cleared real exits ONCE per (bot_ent, goal_seq) arrival, coordinates with allies
             // within 260 u aiming +/-28 deg, holds steady in 1-door/fully-covered rooms, sweeps multi-entrance
             // objectives with cap_rank % n_uncovered offset, and clamps to +/-50 deg around prone entry_yaw_deg.
-            if (g_obj_tactics_on && snap_ok &&
+            if (g_obj_tactics_on && snap_ok && !trace_brain_is_forward_obj_perch(bot_ent) &&
                 stuck_intent == static_cast<int>(botbrain::INTENT_OBJECTIVE) &&
                 !in.has_target && !in.kill_tail_active &&
                 (in.special_flags & (botbody::kSpecialFlagUsingRemote | botbody::kSpecialFlagPlantDefuse)) == 0u &&
@@ -6200,7 +6264,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                         sin.bot_ent = bot_ent;
                         sin.cap_rank = local_rank;
                         sin.prone_holding = g_ambush_prone_on && g_ambush_prone.is_holding(bot_ent);
-                        sin.prone_entry_yaw_deg = g_ambush_prone.watch_yaw_deg(bot_ent);
+                        sin.prone_entry_yaw_deg = g_ambush_prone.align_yaw_deg(bot_ent);
                         const bool p5_active_now =
                             (attn_in.has_p5_belief && attn_in.p5_belief_prob >= botattn::kBeliefPreaimMinProb);
                         sin.has_p5_preaim = p5_active_now;
@@ -6430,6 +6494,8 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
         botcorridor::OrderWhy corridor_order = botcorridor::OrderWhy::kNone;
         bool hold_crouch = false;  // crouch on arrival / crouch-plant asks for the crouch button
         bool hold_prone = false;   // fight-stance dropshot / open-field prone asks for standstill prone
+        bool prone_align_override = false;
+        float prone_align_yaw_deg = 0.0f;
         bool legs_at_spot = false;
         bool legs_near_cover_corner = false;
         bool link_active_now = false;
@@ -6470,6 +6536,16 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             cin.health = snap_ok ? snap.health : 100;
             cin.has_target = in.has_target && !lost.free_move && !oor_hold_fire_stalk;  // lost target or OOR stalk keeps moving
             cin.target_visible = in.has_target && in.target_visible && !oor_hold_fire_stalk;  // live LOS only
+            const bool kt_flashed = (in.special_flags & botbody::kSpecialFlagFlashed) != 0u;
+            const bool firing_kt_holds = g_planner.will_hold_firing_kill_tail(
+                bot_ent, now_ms, in.kill_tail_active, in.kill_tail_until_ms,
+                kt_flashed, g_is_oic_gametype, in.is_c4death, in.is_riotshield,
+                in.clip_ammo, in.is_reloading);
+            const bool post_kill_settle_live =
+                !firing_kt_holds && !(in.has_target && in.target_visible) &&
+                g_planner.is_post_kill_window(bot_ent, now_ms);
+            const bool post_kill_no_sprint = firing_kt_holds || post_kill_settle_live;
+            cin.kill_tail_yield = firing_kt_holds && !evading_missile && !stuck_hazard && !melee_charge;
             cin.hold_fire_hands = ((in.fire_policy & botbody::kFirePolicyHoldFireHands) != 0u) ||
                                   (g_mantle_fix_on && g_offhand_track[bot_ent].active);
             cin.fm_tail_active = in.fm_tail_active;
@@ -6489,10 +6565,19 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             } else {
                 cin.combat_strafe_yield = true;
             }
+            // Urgency-aware reload sprint guard: protect non-urgent active/pending reloads from
+            // sprint/jump cancellation while preserving survival, defuse, shelter, and retreat sprints.
+            const bool reload_survival_sprint =
+                trace_brain_goal_is_urgent(bot_ent) ||
+                (stuck_intent == static_cast<int>(botbrain::INTENT_STREAK_SHELTER)) ||
+                (stuck_intent == static_cast<int>(botbrain::INTENT_COVER_RETREAT) && !brain_corr_arrived);
+            const bool reload_hold_sprint =
+                (in.is_reloading || trace_brain_top_up_pending(bot_ent)) &&
+                !evading_missile && !melee_charge && !reload_survival_sprint;
             // Protect jump-peeker sprint near hot corners from ALL 4 sprint-killers
             // (brain_corner slow, lost.careful, ear_v2_sprint_drop, quiet_approach) when cooldown is ready.
             bool jumper_hot_corner_sprint = false;
-            if (g_impromptu_jump_on && snap_ok && !in.has_target && !melee_charge && cin.goal_active == 1u &&
+            if (g_impromptu_jump_on && g_jumpshot_use_level > 0u && snap_ok && !in.has_target && !melee_charge && !post_kill_no_sprint && !reload_hold_sprint && cin.goal_active == 1u &&
                 !g_offhand_track[bot_ent].active && !in.is_riotshield && !in.is_launcher &&
                 botpush::is_jump_peeker(g_profiles[bot_ent].archetype_id) &&
                 g_jump.combat_peek_ready(bot_ent, now_ms)) {
@@ -6536,6 +6621,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             cg_in.stuck_hazard = stuck_hazard;
             cg_in.fs_sandwich_isolate = fs_out.sandwich_isolate;
             cg_in.fs_readiness_pause = fs_out.readiness_pause;
+            cg_in.post_kill_no_sprint = post_kill_no_sprint;
             const botbody::BodyChargeGateOut cg_out = botbody::eval_body_charge_gates(cg_in);
             cin.pace_pref = cg_out.pace_pref;
             if (cg_out.ear_v2_dropped_sprint) {
@@ -6580,7 +6666,8 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             const bool ambush_hold_intent =
                 (stuck_intent == static_cast<int>(botbrain::INTENT_HOLDOUT_PRIMARY) ||
                  stuck_intent == static_cast<int>(botbrain::INTENT_HOLDOUT_ROTATE) ||
-                 stuck_intent == static_cast<int>(botbrain::INTENT_ANTICIPATE));
+                 stuck_intent == static_cast<int>(botbrain::INTENT_ANTICIPATE) ||
+                 stuck_intent == static_cast<int>(botbrain::INTENT_HIGHGROUND));
             float ambush_enemy_dist_u = 9999.0f;
             bool ambush_has_enemy_yaw = false;
             float ambush_enemy_yaw_deg = 0.0f;
@@ -6626,10 +6713,11 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             }
             const bool ambush_obj_intent =
                 g_obj_tactics_on && (stuck_intent == static_cast<int>(botbrain::INTENT_OBJECTIVE));
-            const bool ambush_has_watch =
-                (ambush_obj_intent && g_attn_focus[bot_ent].has_look) || brain_has_look || in.has_look_pt;
+            const bool obj_sector_watch_ok =
+                ambush_obj_intent && !trace_brain_is_forward_obj_perch(bot_ent) && g_attn_focus[bot_ent].has_look;
+            const bool ambush_has_watch = obj_sector_watch_ok || brain_has_look || in.has_look_pt;
             const botbody::Vec3f ambush_watch_pt =
-                (ambush_obj_intent && g_attn_focus[bot_ent].has_look)
+                obj_sector_watch_ok
                     ? botbody::Vec3f{g_attn_focus[bot_ent].focus_pt.x, g_attn_focus[bot_ent].focus_pt.y, g_attn_focus[bot_ent].focus_pt.z}
                     : (brain_has_look ? brain_look_pt : in.look_pt);
             float ambush_watch_dist_2d = 0.0f;
@@ -6662,7 +6750,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     pi_pre.on_ground = cin.on_ground;
                     pi_pre.busy = pre_busy;
                     pi_pre.evading_hazard = evading_missile || stuck_hazard;
-                    pi_pre.vantage_active = vantage_arrived_hold;
+                    pi_pre.vantage_active = vantage_blocks_prone;
                     pi_pre.arrived = arrived_prev;
                     pi_pre.walking = false;
                     pi_pre.goal_stance = stance_pref;
@@ -6681,12 +6769,27 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     pi_pre.incoming_hit_yaw_deg = g_last_dmg_yaw_deg[bot_ent];
                     pi_pre.has_live_aim_yaw = g_obj_tactics_on;
                     pi_pre.live_aim_yaw_deg = in.viewangles.y;
+                    pi_pre.prone_use_level = g_prone_use_level;
+                    pi_pre.allow_diag = (g_prone_use_level >= 2u);
+                    pi_pre.allow_wide_diag = (g_prone_use_level >= 2u);
+                    pi_pre.allow_forward_drop = vantage_open_prone;
+                    pi_pre.require_lateral_width = vantage_narrow_ledge_prone || (g_prone_use_level >= 2u);
+                    pi_pre.check_prone_latch = true;
+                    pi_pre.is_prone_actual = ((in.pm_flags & 0x1u) != 0u);
+                    pi_pre.current_body_yaw_deg = in.viewangles.y;
+                    pi_pre.origin_x = in.origin.x;
+                    pi_pre.origin_y = in.origin.y;
                     ambush_prone_holding = g_ambush_prone.check_pre_fight(g_ambush_prone_on, bot_ent, pi_pre);
                 }
+                const bool prone_downgraded_stand_pre =
+                    g_ambush_prone_on && (stance_pref == botarrive::kProne) &&
+                    g_ambush_prone.is_downgraded_stand(bot_ent, cin.goal_seq);
                 const bool prone_downgraded_pre =
                     g_ambush_prone_on && (stance_pref == botarrive::kProne) &&
                     g_ambush_prone.is_downgraded(bot_ent, cin.goal_seq);
-                const std::int32_t eff_stance_pre = prone_downgraded_pre ? botarrive::kCrouch : stance_pref;
+                const std::int32_t eff_stance_pre = prone_downgraded_stand_pre
+                    ? botarrive::kStand
+                    : (prone_downgraded_pre ? botarrive::kCrouch : stance_pref);
                 const bool crouch_keep_on = g_arrival_crouch_on || prone_downgraded_pre || ambush_obj_intent;
                 botarrive::AmbushCrouchIn ac_pre{};
                 ac_pre.now_ms = now_ms;
@@ -6746,8 +6849,9 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                                           ((in.pm_flags & (0x4u | 0x8u)) != 0u) ||
                                           (now_ms < lt.dropshot_start_ms) ||
                                           ((now_ms - lt.dropshot_start_ms) >= lt.dropshot_cap_ms) ||
-                                          !in.has_target || (!in.target_visible && in.target_no_trace_ms > 350);
-                        if (!abort_drop && has_target_floor_pt) {
+                                          (!in.has_target && !firing_kt_holds) ||
+                                          (!firing_kt_holds && !in.target_visible && in.target_no_trace_ms > 350);
+                        if (!abort_drop && has_target_floor_pt && !firing_kt_holds) {
                             const float tdx = target_floor_pt.x - in.origin.x;
                             const float tdy = target_floor_pt.y - in.origin.y;
                             const float td = std::sqrt(tdx * tdx + tdy * tdy);
@@ -6766,6 +6870,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                         }
                     }
                     li.dropshot_active = lt.dropshot_active;
+                    li.jumpshot_active = fight_jump_air;
                     {
                         const bool is_off_la_live = wm_ptr ? wm_ptr->is_offensive_launcher : false;
                         const float la_safe = g_planner.config().launcher_safe_dist;
@@ -6793,7 +6898,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
 
                     // The target and where this bot's own eyes last saw it. Never where an enemy is now.
                     // Option B: while stalking an OOR target, let Corridor push cover-to-cover instead of sidestepping.
-                    li.has_target = in.has_target && has_target_floor_pt && !oor_hold_fire_stalk;
+                    li.has_target = in.has_target && has_target_floor_pt && !oor_hold_fire_stalk && !firing_kt_holds;
                     li.visible = in.target_visible;
                     li.target_ent = in.target_ent;
                     li.no_trace_ms = in.target_no_trace_ms;
@@ -6876,6 +6981,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                         li.style_enabled = true;
                         li.style = g_style_v2[bot_ent].legs;
                         li.fight_stance_enabled = g_fight_stance_on;
+                        li.crouch_weave_enabled = g_fight_stance_on && (g_crouch_weave_level > 0u);
                         li.stance_ready = in.has_target && in.target_visible && !in.target_orient_only;
                         li.clip_ammo = in.clip_ammo;
                         li.is_reloading = in.is_reloading;
@@ -6925,6 +7031,10 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                 }
                 legs = g_legs.step(true, bot_ent, li, legs_floor_at,
                                    [](std::uint32_t a, std::uint32_t b) { return polyg::pg_poly.joined(a, b); }, g_legs_c);
+                if (lt.prev_weave_active && !legs.crouch_weave_active) {
+                    lt.last_weave_end_ms = now_ms;
+                }
+                lt.prev_weave_active = legs.crouch_weave_active;
                 const long long legs_us = micros() - legs_from;
                 g_legs_us += legs_us;
                 if (legs_us > g_legs_us_worst) g_legs_us_worst = legs_us;
@@ -6972,7 +7082,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     const std::uint32_t last = g_last_state[bot_ent].goal_status;
                     const auto& prog = fmglue::g_prog[bot_ent];
                     const bool prog_live = prog.active && now_ms - prog.last_poll_ms <= 500;
-                    if (cin.has_target) gai.busy |= botaround::kFight;
+                    if (cin.has_target || cin.kill_tail_yield) gai.busy |= botaround::kFight;
                     if (legs.choice != botlegs::Choice::kNotMine) gai.busy |= botaround::kFightLegs;
                     if (last == botbody::kGoalStatusLinkActive || in.fm_tail_active || prog_live ||
                         g_corridor.is_impromptu_air(bot_ent) || g_jump_track[bot_ent].active || !cin.on_ground ||
@@ -7385,7 +7495,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     (g_attn_focus[bot_ent].pre_ads || off_pre_ads || (!g_foresight_on && ear_v2_pre_ads) ||
                      quiet_pre_ads_out || push_clear_out.pre_ads);
                 gi.may_sprint = stand && (cin.pace_pref == 0 || cin.pace_pref == 1) && far_off && !plant &&
-                                !in.has_target && !cin.has_target && !in.is_reloading && !cin.hold_fire_hands &&
+                                !in.has_target && !cin.has_target && !post_kill_no_sprint && !in.is_reloading && !reload_hold_sprint && !cin.hold_fire_hands &&
                                 !(g_reload_cover_on && (rc_reloading_blocked || rc_out.active)) &&
                                 !g_offhand_track[bot_ent].active &&
                                 !want_pre_ads_now && !hot_attn_no_sprint &&
@@ -7457,11 +7567,30 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             // Impromptu Jump-Arc: evaluate & arm PHASE_IMPROMPTU_AIR
             // BEFORE CorridorStepper so frame 1 launches cleanly with weapon up (and never collides with goal_seq reset).
             const bool was_imp_air = g_corridor.is_impromptu_air(bot_ent);
-            if (!was_imp_air && g_impromptu_jump_on && !melee_charge &&
+            if (!was_imp_air && g_impromptu_jump_on && !melee_charge && !post_kill_no_sprint && !reload_hold_sprint &&
                 !(g_reload_cover_on && (rc_reloading_blocked || rc_out.active)) &&
                 g_last_goal_seq[bot_ent] == goal_seq &&
                 g_last_state[bot_ent].goal_status == botbody::kGoalStatusMoving) {
                 try_evaluate_impromptu_jump(bot_ent, now_ms, snap, in, cin);
+            }
+            if (reload_hold_sprint && cin.pace_pref == 1) cin.pace_pref = 0;
+
+            // Route-gated 56 u + +/-14 u shoulder pre-duck (ported from T4, zero raycasts):
+            // ONLY engages when g_nav_late_crouch_on is enabled AND the bot's own active route actually enters
+            // a stance >= 2 area within the next 64 u (open standing routes never duck).
+            if (g_nav_late_crouch_on && polyg::pg_loaded && cin.goal_active == 1u &&
+                bot_ent >= 0 && bot_ent < polyg::kSlots) {
+                const polyg::Slot& ps_duck = polyg::pg_slot[bot_ent];
+                if (ps_duck.level == polyg::pg_level && ps_duck.route.found) {
+                    const NextCorner& nc_duck = g_next_corner[bot_ent];
+                    const bool has_nc = nc_duck.valid && nc_duck.level == polyg::pg_level && nc_duck.goal_seq == cin.goal_seq;
+                    const botnav::poly::V3 orig_v3{in.origin.x, in.origin.y, in.origin.z};
+                    const botnav::poly::V3 nc_v3{nc_duck.point.x, nc_duck.point.y, nc_duck.point.z};
+                    if (botnav::poly::route_needs_shoulder_pre_duck(
+                            polyg::pg_poly, ps_duck.route, orig_v3, in.viewangles.y, has_nc, nc_v3, 64.0)) {
+                        cin.stance_pref = (std::max)(cin.stance_pref, 1);
+                    }
+                }
             }
 
             if (box_on) {
@@ -7657,7 +7786,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                                      g_jump_track[bot_ent].active ||
                                      ((in.special_flags & botbody::kSpecialFlagPlantDefuse) != 0u) ||
                                      g_offhand_track[bot_ent].active || cin.hold_fire_hands;
-            const bool target_live_vis = in.has_target && in.target_visible && !in.target_orient_only && has_target_floor_pt;
+            const bool target_live_vis = in.has_target && in.target_visible && !in.target_orient_only && has_target_floor_pt && !firing_kt_holds;
             float tgt_dist_2d = 9999.0f;
             float aim_err_yaw_deg = 180.0f;
             if (target_live_vis) {
@@ -7693,16 +7822,21 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             // never jump off window sills while VantageHold is active!).
             bool synth_jump_target = false;
             Vec3 synth_jump_pt{};
-            if (g_fight_stance_on && legs.fight_stance == botlegs::FightStance::kJumpShot &&
+            const std::int32_t fight_jumpshot_cd_ms = (g_jumpshot_use_level >= 3u) ? 2000 : 2500;
+            if (g_fight_stance_on && g_jumpshot_use_level > 0u &&
+                legs.fight_stance == botlegs::FightStance::kJumpShot &&
                 !(g_reload_cover_on && rc_reloading_blocked && !rc_shell_snap_cancel) &&
                 !vantage_arrived_hold &&
                 botarrive::fight_stance_allowed(ambush_crouch_keep_combat, ambush_prone_holding) &&
-                !lt_exec.dropshot_active && !stance_busy && !evading_missile && ga.act == botaround::Act::kNone &&
+                !lt_exec.dropshot_active && !legs.crouch_weave_active &&
+                (now_ms - lt_exec.last_weave_end_ms) >= 250 &&
+                !stance_busy && !evading_missile && ga.act == botaround::Act::kNone &&
                 target_live_vis && tgt_dist_2d <= 480.0f && aim_err_yaw_deg <= 45.0f &&
                 cin.on_ground && snap_ok && snap.stance_standing && !snap.prev_jump_held &&
                 (now_ms - snap.jump_time_ms) > botjump::kJumpPrecondCooldownMs &&
                 ((in.pm_flags & (0x1u | 0x2u | 0x4u | 0x8u | 0x400u | 0x40000u)) == 0u) &&
-                (now_ms - lt_exec.jumpshot_ms) >= 2500 && (now_ms - lt_exec.dropshot_end_ms) >= 1500 &&
+                (now_ms - lt_exec.jumpshot_ms) >= fight_jumpshot_cd_ms &&
+                (now_ms - lt_exec.dropshot_end_ms) >= 1500 &&
                 polyg::pg_loaded) {
                 const botnav::poly::Projection pr = polyg::pg_poly.project(
                     botnav::poly::V3{in.origin.x, in.origin.y, in.origin.z}, 16.0);
@@ -7757,10 +7891,12 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
             // 2.3: Fight-Stance Drop Shot (140..540 u, <= 38 deg, 48 u rear floor check, 1000..1300 ms max hold;
             // never drop prone behind solid window sills while VantageHold is active!).
             if (!lt_exec.dropshot_active && !trigger_fight_jumpshot && !fight_jump_air_now &&
+                !legs.crouch_weave_active && (now_ms - lt_exec.last_weave_end_ms) >= 250 &&
                 !(g_reload_cover_on && rc_reloading_blocked && !rc_shell_snap_cancel) &&
                 !vantage_arrived_hold &&
                 botarrive::fight_stance_allowed(ambush_crouch_keep_combat, ambush_prone_holding) &&
-                g_fight_stance_on && legs.fight_stance == botlegs::FightStance::kDropShot &&
+                g_fight_stance_on && g_prone_use_level > 0u &&
+                legs.fight_stance == botlegs::FightStance::kDropShot &&
                 !stance_busy && !evading_missile && ga.act == botaround::Act::kNone &&
                 cin.on_ground && ((in.pm_flags & (0x4u | 0x8u)) == 0u) &&
                 target_live_vis && tgt_dist_2d >= 140.0f && tgt_dist_2d <= 540.0f && aim_err_yaw_deg <= 38.0f &&
@@ -7798,6 +7934,12 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                 }
                 botopen::OpenFieldIn of_in{};
                 of_in.enabled = g_human_gunplay_v2_on && !unfair_of && in.alive && !last_stand_now;
+                const auto& of_es = eyesg::g_eyes.snap(bot_ent);
+                const botstyle::LobbyStyleMod of_lmod =
+                    trace_brain_style_mod_for_team(of_es.active ? of_es.team : 0);
+                if (of_lmod.active) {
+                    of_in.lobby_open_field_lean = of_lmod.open_field_lean;
+                }
                 of_in.now_ms = now_ms;
                 of_in.bot_ent = bot_ent;
                 of_in.origin_x = in.origin.x;
@@ -7930,7 +8072,8 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     stance = (stance & ~(botcorridor::kFmFlagCrouch | botcorridor::kFmFlagProne |
                                          botcorridor::kFmFlagSprint)) |
                              botcorridor::kFmFlagJump;
-                } else if (g_fight_stance_on && legs.fight_stance == botlegs::FightStance::kCrouchPlant) {
+                } else if (g_fight_stance_on &&
+                           (legs.fight_stance == botlegs::FightStance::kCrouchPlant || legs.crouch_weave_active)) {
                     stance = (stance & ~botcorridor::kFmFlagSprint) | botcorridor::kFmFlagCrouch;
                 }
                 stance = apply_foliage_floor_flags(stance);
@@ -8001,6 +8144,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
 
                 // OFF-by-default standstill prone ambush (dual-gate.bna leg-room + 2 budgeted sight rays)
                 bool prone_downgraded = false;
+                bool prone_downgraded_stand = false;
                 if (g_ambush_prone_on) {
                     if (now_ms != g_prone_ray_frame_ms) {
                         g_prone_ray_frame_ms = now_ms;
@@ -8013,7 +8157,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     pi_post.on_ground = ai.on_ground;
                     pi_post.busy = ai.busy;
                     pi_post.evading_hazard = evading_missile || stuck_hazard;
-                    pi_post.vantage_active = vantage_arrived_hold;
+                    pi_post.vantage_active = vantage_blocks_prone;
                     pi_post.arrived = ai.arrived;
                     pi_post.walking = ai.walking;
                     pi_post.goal_stance = stance_pref;
@@ -8035,8 +8179,19 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     pi_post.defer_missing_watch = g_obj_tactics_on && ai.arrived &&
                         !(g_last_state[bot_ent].goal_status == botbody::kGoalStatusArrived &&
                           g_last_mover_goal_seq[bot_ent] == cin.goal_seq);
+                    pi_post.prone_use_level = g_prone_use_level;
+                    pi_post.allow_diag = (g_prone_use_level >= 2u);
+                    pi_post.allow_wide_diag = (g_prone_use_level >= 2u);
+                    pi_post.allow_forward_drop = vantage_open_prone;
+                    pi_post.require_lateral_width = vantage_narrow_ledge_prone || (g_prone_use_level >= 2u);
+                    pi_post.check_prone_latch = true;
+                    pi_post.is_prone_actual = ((in.pm_flags & 0x1u) != 0u);
+                    pi_post.prone_suppressed_externally = (eff_foliage_floor >= 1u);
+                    pi_post.current_body_yaw_deg = in.viewangles.y;
+                    pi_post.origin_x = in.origin.x;
+                    pi_post.origin_y = in.origin.y;
 
-                    auto prone_leg_room = [&](float wyaw) -> bool {
+                    auto prone_leg_room = [&](float wyaw, float* out_diag) -> bool {
                         if (!polyg::pg_loaded) return false;
                         auto sample_floor = [](float x, float y, float z) -> botarrive::FloorSample {
                             const botlegs::Floor f = legs_floor_at(botlegs::V3{x, y, z});
@@ -8046,38 +8201,132 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                             return polyg::pg_poly.joined(a, b);
                         };
                         return botarrive::check_prone_leg_room(
-                            in.origin.x, in.origin.y, in.origin.z, wyaw, sample_floor, areas_joined);
+                            in.origin.x, in.origin.y, in.origin.z, wyaw, sample_floor, areas_joined,
+                            pi_post.allow_diag, pi_post.allow_forward_drop, out_diag,
+                            botarrive::prone_leg_max_dz(pi_post.prone_use_level),
+                            pi_post.prone_use_level >= 2u,
+                            pi_post.require_lateral_width);
                     };
                     auto prone_can_spend = [](int need) -> bool {
                         return (g_prone_rays_used_frame + need) <= botarrive::kProneRayBudgetPerFrame;
                     };
+                    const bool watch_from_obj_sector =
+                        obj_sector_watch_ok &&
+                        (g_attn_focus[bot_ent].winner == botattn::Priority::kP5bObjSectorScan);
                     float watch_floor_z = ambush_watch_pt.z - 48.0f;
                     bool watch_floor_resolved = false;
-                    auto prone_sight_ray = [&](float target_height_u) -> bool {
-                        if (!watch_floor_resolved) {
-                            watch_floor_resolved = true;
-                            if (polyg::pg_loaded) {
-                                const botnav::poly::Projection wpr = polyg::pg_poly.project(
+                    auto resolve_watch_floor = [&]() -> void {
+                        if (watch_floor_resolved) return;
+                        watch_floor_resolved = true;
+                        if (polyg::pg_loaded) {
+                            botnav::poly::Projection wpr = polyg::pg_poly.project(
+                                botnav::poly::V3{ambush_watch_pt.x, ambush_watch_pt.y, ambush_watch_pt.z - 48.0f},
+                                64.0);
+                            if (!wpr.ok && pi_post.prone_use_level >= 2u) {
+                                wpr = polyg::pg_poly.project_down_fallback(
                                     botnav::poly::V3{ambush_watch_pt.x, ambush_watch_pt.y, ambush_watch_pt.z - 48.0f},
-                                    64.0);
-                                if (wpr.ok) watch_floor_z = static_cast<float>(wpr.z);
+                                    48.0, 72.0);
                             }
+                            if (wpr.ok) {
+                                watch_floor_z = static_cast<float>(wpr.z);
+                            } else if (pi_post.prone_use_level >= 2u && watch_from_obj_sector) {
+                                watch_floor_z = std::min(ambush_watch_pt.z - 48.0f, in.origin.z);
+                            }
+                        } else if (pi_post.prone_use_level >= 2u && watch_from_obj_sector) {
+                            watch_floor_z = std::min(ambush_watch_pt.z - 48.0f, in.origin.z);
+                        }
+                    };
+                    auto prone_sight_ray = [&](float target_height_u, bool* out_pitch_clamped) -> bool {
+                        resolve_watch_floor();
+                        if (pi_post.prone_use_level >= 2u &&
+                            std::fabs((watch_floor_z + botarrive::kProneRayUpperHeightU) -
+                                      (in.origin.z + botarrive::kProneEyeHeightU)) > 0.75f * ambush_watch_dist_2d) {
+                            if (out_pitch_clamped != nullptr) *out_pitch_clamped = true;
+                            return false;
                         }
                         ++g_prone_rays_used_frame;
                         const float fa[3] = {in.origin.x, in.origin.y, in.origin.z + botarrive::kProneEyeHeightU};
                         const float fb[3] = {ambush_watch_pt.x, ambush_watch_pt.y, watch_floor_z + target_height_u};
                         return trace_sight_line_clear(fa, fb, now_ms);
                     };
+                    auto prone_crouch_stand_class = [&]() -> botarrive::SightFallbackClass {
+                        resolve_watch_floor();
+                        const float tgt_z = (pi_post.prone_use_level >= 2u)
+                            ? (watch_floor_z + botarrive::kProneRayUpperHeightU)
+                            : ambush_watch_pt.z;
+                        ++g_prone_rays_used_frame;
+                        const float fa_crouch[3] = {in.origin.x, in.origin.y, in.origin.z + 40.0f};
+                        const float fb[3] = {ambush_watch_pt.x, ambush_watch_pt.y, tgt_z};
+                        if (trace_sight_line_clear(fa_crouch, fb, now_ms)) {
+                            return botarrive::SightFallbackClass::kCrouchOpen;
+                        }
+                        ++g_prone_rays_used_frame;
+                        const float fa_stand[3] = {in.origin.x, in.origin.y, in.origin.z + 60.0f};
+                        if (trace_sight_line_clear(fa_stand, fb, now_ms)) {
+                            return botarrive::SightFallbackClass::kStandOnly;
+                        }
+                        return botarrive::SightFallbackClass::kBothBlocked;
+                    };
+                    auto prone_corner_fg_ok = [&]() -> bool {
+                        resolve_watch_floor();
+                        const float d = std::min(ambush_watch_dist_2d, 180.0f);
+                        if (d < 16.0f) return false;
+                        const float rad = ambush_watch_yaw_deg * 0.01745329252f;
+                        const float px = in.origin.x + std::cos(rad) * d;
+                        const float py = in.origin.y + std::sin(rad) * d;
+                        float z1 = in.origin.z + botarrive::kProneEyeHeightU;
+                        float z2 = z1 + 15.0f;
+                        bool on_local_ground = false;
+                        if (polyg::pg_loaded) {
+                            botnav::poly::Projection pr =
+                                polyg::pg_poly.project(botnav::poly::V3{px, py, in.origin.z}, 24.0);
+                            if (!pr.ok) {
+                                pr = polyg::pg_poly.project(botnav::poly::V3{px, py, in.origin.z + 32.0f}, 24.0);
+                            }
+                            if (!pr.ok) {
+                                pr = polyg::pg_poly.project_down_fallback(
+                                    botnav::poly::V3{px, py, in.origin.z}, 24.0, 48.0);
+                            }
+                            if (pr.ok && std::fabs(static_cast<float>(pr.z) - in.origin.z) <= 48.0f) {
+                                on_local_ground = true;
+                                z1 = static_cast<float>(pr.z) + 20.0f;
+                                z2 = static_cast<float>(pr.z) + 36.0f;
+                            }
+                        }
+                        if (!on_local_ground) {
+                            const float slope_z =
+                                ((watch_floor_z + botarrive::kProneRayMidHeightU) -
+                                 (in.origin.z + botarrive::kProneEyeHeightU)) /
+                                std::max(ambush_watch_dist_2d, 1.0f);
+                            z1 = in.origin.z + botarrive::kProneEyeHeightU + slope_z * d;
+                            z2 = z1 + 15.0f;
+                        }
+                        const float fa[3] = {in.origin.x, in.origin.y, in.origin.z + botarrive::kProneEyeHeightU};
+                        ++g_prone_rays_used_frame;
+                        const float fb1[3] = {px, py, z1};
+                        if (!trace_sight_line_clear(fa, fb1, now_ms)) return false;
+                        ++g_prone_rays_used_frame;
+                        const float fb2[3] = {px, py, z2};
+                        return trace_sight_line_clear(fa, fb2, now_ms);
+                    };
                     const botarrive::AmbushProneOut po = g_ambush_prone.step(
-                        g_ambush_prone_on, bot_ent, pi_post, prone_leg_room, prone_sight_ray, prone_can_spend);
+                        g_ambush_prone_on, bot_ent, pi_post, prone_leg_room, prone_sight_ray, prone_can_spend,
+                        prone_crouch_stand_class, prone_corner_fg_ok);
                     ambush_prone_holding = po.hold_prone;
                     prone_downgraded = po.downgraded_to_crouch;
+                    prone_downgraded_stand = po.downgraded_to_stand;
+                    if (po.align_before_prone || po.hold_align_yaw) {
+                        prone_align_override = true;
+                        prone_align_yaw_deg = po.align_yaw_deg;
+                    }
                 } else {
                     ambush_prone_holding = false;
                     g_ambush_prone.clear(bot_ent);
                 }
 
-                const std::int32_t eff_goal_stance = prone_downgraded ? botarrive::kCrouch : stance_pref;
+                const std::int32_t eff_goal_stance = prone_downgraded_stand
+                    ? botarrive::kStand
+                    : (prone_downgraded ? botarrive::kCrouch : stance_pref);
                 const bool crouch_hold_on = g_arrival_crouch_on || (g_ambush_prone_on && prone_downgraded) || ambush_obj_intent;
                 {
                     botarrive::AmbushCrouchIn ac_post{};
@@ -8120,7 +8369,8 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                 if (g_vantage_out[bot_ent].hold_crouch && !ai.busy) {
                     hold_crouch = true;
                 }
-                if (g_fight_stance_on && legs.fight_stance == botlegs::FightStance::kCrouchPlant &&
+                if (g_fight_stance_on &&
+                    (legs.fight_stance == botlegs::FightStance::kCrouchPlant || legs.crouch_weave_active) &&
                     !ai.busy && !ambush_prone_holding) {
                     hold_crouch = true;
                 }
@@ -8212,6 +8462,7 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
                     }
                 }
                 if (hold_crouch && (in.pm_flags & 0x2u) != 0u) ++g_arrive_crouched;  // really crouched
+                if (ambush_prone_holding && (in.pm_flags & 0x1u) != 0u) ++g_ambush_prone_actual;  // really prone
             }
             if (stuck_on || box_on) {
                 const long long t_stuck = micros();
@@ -8376,12 +8627,22 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
 
         //  Step 7: make a copy of PlannerIn for the sky gunner target so the corridor,
         // brain, view-hold logger and native offhand/grenade solver keep the original `in` untouched.
+        if (prone_align_override && !in.has_target && !script_look && !evading_missile) {
+            const float arad = prone_align_yaw_deg * 0.01745329252f;
+            in.look_mode = botbody::kLookModeOverrideSoft;
+            in.has_look_pt = true;
+            in.look_pt = botbody::Vec3f{
+                in.origin.x + std::cos(arad) * 280.0f,
+                in.origin.y + std::sin(arad) * 280.0f,
+                in.eye.z};
+        }
         botbody::PlannerIn plan_in = in;
         plan_in.oic_one_shot = g_is_oic_gametype;
         plan_in.melee_prepared = melee_charge || (g_is_infect_gametype && snap_ok && snap.team == 1) ||
                                  g_ear_held_corner[bot_ent] || off_pre_ads;
         const bool dmg_turn_won = (g_attn_focus[bot_ent].winner == botattn::Priority::kP0DamageTurn);
-        plan_in.offangle_pre_ads = !in.mantle_look_active && !dmg_turn_won && !melee_charge && weap_allows_ads_now &&
+        plan_in.offangle_pre_ads = !prone_align_override && !in.mantle_look_active && !dmg_turn_won &&
+            !melee_charge && weap_allows_ads_now &&
             (g_attn_focus[bot_ent].pre_ads || off_pre_ads || (!g_foresight_on && ear_v2_pre_ads) ||
              quiet_pre_ads_out || push_clear_out.pre_ads);
         // End-of-pipe continuous rear-glance cap while marching in transit (>220 u from goal).
@@ -8570,8 +8831,8 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
         const int ambush_consume_ent =
             (g_human_gunplay_v2_on && plan_in.has_target && plan_in.target_visible &&
              !plan_in.target_orient_only && tmp_slot.aim_plan.view_tier == botbody::VIEW_COMBAT_AIM &&
-             plan_in.target_ent >= 0)
-                ? plan_in.target_ent
+             st_out.target_ent >= 0)
+                ? st_out.target_ent
                 : -1;
         if (st_out.want_crouch_advance && !corridor_crouch_busy && !evading_missile) {
             // Track 2D.2: hold crouch immediately so Riot Shield protects feet under fire!
@@ -8611,8 +8872,8 @@ bool trace_body_dispatch(botnav::opcodes::BotOp op) {
         }
 
         // Canonical post-body-step Eyes sync: kill_confirm_delay on_fire + one-shot ambush consume.
-        const int fire_target_ent = (st_out.firing_now && in.target_ent >= 0 && !in.target_orient_only)
-                                        ? in.target_ent
+        const int fire_target_ent = (st_out.firing_now && st_out.target_ent >= 0 && !in.target_orient_only)
+                                        ? st_out.target_ent
                                         : -1;
         botnav::hal::finalize_eyes_after_body_step(
             eyesg::g_eyes, bot_ent, fire_target_ent, ambush_consume_ent, now_ms);

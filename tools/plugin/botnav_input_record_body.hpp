@@ -86,7 +86,8 @@ template <class V> constexpr void fields(V& v, botcorridor::CorridorIn& m) {
     v("viewangles", m.viewangles); v("pm_flags", m.pm_flags); v("on_ground", m.on_ground);
     v("max_walk_speed", m.max_walk_speed); v("max_sprint_speed", m.max_sprint_speed); v("health", m.health);
     v("has_target", m.has_target); v("hold_fire_hands", m.hold_fire_hands); v("fm_tail_active", m.fm_tail_active);
-    v("combat_strafe_yield", m.combat_strafe_yield); v("hold_links", m.hold_links); v("bias", m.bias);
+    v("combat_strafe_yield", m.combat_strafe_yield); v("kill_tail_yield", m.kill_tail_yield);
+    v("hold_links", m.hold_links); v("bias", m.bias);
     v("replan_free", m.replan_free); v("hold_frozen_clock", m.hold_frozen_clock);
     v("block_mask", m.block_mask); v("mover_memory", m.mover_memory);
     v("go_around_on", m.go_around_on); v("pause_stuck_clock", m.pause_stuck_clock);
@@ -507,6 +508,10 @@ public:
         if (on()) rec_->put(Type::BodyGone, Ent{ent});
         if (valid(ent)) last_profile_[static_cast<std::size_t>(ent)].clear();
         Base::on_player_disconnect(ent);
+    }
+    // WaW T4 preemption helper (MW3 clears post-kill state exclusively inside recorded plan_bot() exits).
+    void clear_post_kill_state(int ent) noexcept {
+        Base::clear_post_kill_state(ent);
     }
     // The glue sets both of these often, mostly to the same values. Only a change is written.
     void set_profile(int ent, const botbody::BotProfile& p) noexcept {

@@ -347,7 +347,7 @@ def cmd_tree(a) -> int:
     _report_holes(w)
     rows = loads(w)
     for m, b, c in rows[:5] if maps is None else rows:
-        own = sums(w, w["maps"][m])
+        own = sums(w, w["maps"].get(m, []))
         print("   A LOAD OF %s: its folder %d scripts, bytecode %d | the load: bytecode %d | charged %d | room under the ceiling %d"
               % (m, own[0], own[1], b, c, CEILING_CHARGED - c))
     if maps is None:

@@ -86,7 +86,7 @@ CATEGORIES = {
     "man_streaks": "Killstreaks & Sky",
     "man_persona": "Personalities & Chat",
     "man_living": "Living Bots & Squads",
-    "man_senses": "Senses & Hearing",
+    "man_senses": "Senses & Movement",
 }
 
 # These controls make the in-game GSC menu exist, lay it out, and print its
@@ -111,7 +111,7 @@ MENU_INTERNAL_DVARS = frozenset({
 FRONTEND_OMIT_DVARS = frozenset()
 
 # Curated player-facing system controls live on their domain pages (Killstreaks & Sky,
-# Loadouts & Grenades, Living Bots & Squads, Senses & Hearing, Teams & Difficulty) rather
+# Loadouts & Grenades, Living Bots & Squads, Senses & Movement, Teams & Difficulty) rather
 # than a separate Custom Systems dump. Keep this inventory explicit: adding a replacement
 # ``*_model`` must either be exposed here or listed as an internal model below.
 CUSTOM_SYSTEMS_DVARS = frozenset({
@@ -1024,7 +1024,68 @@ def ingame_lua_problems(label: str, source: str) -> list[str]:
     return problems
 
 
-def lua_ui_problems(ui_dir: Path = UI_DIR) -> list[str]:
+def warfare_lua_problems(
+    label: str,
+    source: str,
+    expected_categories: tuple[str, ...] | None = None,
+    rows: list[Row] | None = None,
+) -> list[str]:
+    """Verify bots_warfare.lua BW_SidebarTabs covers every category and every tab fits <= BW_MaxRows."""
+    problems: list[str] = []
+    tabs_body = _extract_lua_table_body(source, "BW_SidebarTabs")
+    if tabs_body is None:
+        problems.append(f"{label}: missing BW_SidebarTabs table")
+        return problems
+    tab_ids = set(re.findall(r'\bid\s*=\s*"([^"]+)"', tabs_body))
+    cats = expected_categories if expected_categories is not None else tuple(CATEGORIES.values())
+    missing = [c for c in cats if c not in tab_ids]
+    if missing:
+        problems.append(
+            f"{label}: BW_SidebarTabs missing category id(s) {missing} "
+            "(update BW_SidebarTabs to match botmenu.CATEGORIES)"
+        )
+    max_rows_m = re.search(r'\bBW_MaxRows\s*=\s*(\d+)', source)
+    if max_rows_m is None:
+        problems.append(f"{label}: missing BW_MaxRows constant")
+        return problems
+    max_rows = int(max_rows_m.group(1))
+    counts: dict[str, int] = {}
+    has_pf_in_lobby = False
+    has_personality = False
+    if rows is not None:
+        for r in rows:
+            if r.category == "Lobby & Bots" and r.dvar == "bots_personality_force":
+                has_pf_in_lobby = True
+                continue
+            counts[r.category] = counts.get(r.category, 0) + 1
+            if r.category == "Personalities & Chat" and r.dvar == "bots_personality":
+                has_personality = True
+    else:
+        settings_body = _extract_lua_table_body(source, "BW_Settings")
+        if settings_body is not None:
+            for cat, dv in re.findall(r'category\s*=\s*"([^"]+)"\s*,\s*dvar\s*=\s*"([^"]+)"', settings_body):
+                if cat == "Lobby & Bots" and dv == "bots_personality_force":
+                    has_pf_in_lobby = True
+                    continue
+                counts[cat] = counts.get(cat, 0) + 1
+                if cat == "Personalities & Chat" and dv == "bots_personality":
+                    has_personality = True
+    # Mirror BW_rows_for_tab() injected rows: BW_RandomNamesSetting on Lobby & Bots,
+    # and bots_personality_force moved right under bots_personality on Personalities & Chat.
+    if "Lobby & Bots" in counts or "BW_RandomNamesSetting" in source:
+        if "BW_RandomNamesSetting" in source:
+            counts["Lobby & Bots"] = counts.get("Lobby & Bots", 0) + 1
+    if has_pf_in_lobby and has_personality:
+        counts["Personalities & Chat"] = counts.get("Personalities & Chat", 0) + 1
+    for cat, n in sorted(counts.items()):
+        if n > max_rows:
+            problems.append(
+                f"{label}: tab '{cat}' renders {n} rows > BW_MaxRows ({max_rows})"
+            )
+    return problems
+
+
+def lua_ui_problems(ui_dir: Path = UI_DIR, rows: list[Row] | None = None) -> list[str]:
     problems: list[str] = []
     if not ui_dir.is_dir():
         return problems
@@ -1036,6 +1097,8 @@ def lua_ui_problems(ui_dir: Path = UI_DIR) -> list[str]:
             problems.extend(nextmatch_lua_problems(rel, text))
         elif path.name == "bots_ingame.lua":
             problems.extend(ingame_lua_problems(rel, text))
+        elif path.name == "bots_warfare.lua":
+            problems.extend(warfare_lua_problems(rel, text, rows=rows))
     return problems
 
 
@@ -1063,7 +1126,7 @@ def check(rows: list[Row], expected: str, info: dict[str, dict]) -> list[str]:
         problems.append("generated schema contains duplicate dvars")
     problems.extend(coverage_problems(rows, info))
     problems.extend(custom_systems_problems(rows, info))
-    problems.extend(lua_ui_problems())
+    problems.extend(lua_ui_problems(rows=rows))
     return problems
 
 
@@ -1363,9 +1426,42 @@ menu_flip( dvar, now )
     )) == 8
     ig_guard_ok = ig_good and ig_bad
     print(f"  {'PASS' if ig_guard_ok else 'FAIL'}  enforces In-Game Bot Menu tabs/bounds/no-SetPopup/protocol gate")
+    wf_good = not warfare_lua_problems(
+        "bots_warfare.lua",
+        'BW_MaxRows = 15\n'
+        'BW_Settings = {\n'
+        + "".join(f'    {{ category = "Senses & Movement", dvar = "bots_s{i}" }},\n' for i in range(15))
+        + '    { category = "Lobby & Bots", dvar = "bots_personality_force" },\n'
+        + '    { category = "Personalities & Chat", dvar = "bots_personality" },\n'
+        + '}\n'
+        'BW_RandomNamesSetting = {}\n'
+        'BW_SidebarTabs = {\n'
+        + "".join(f'    {{ id = "{c}", label = "{c}" }},\n' for c in CATEGORIES.values())
+        + '}\n',
+    )
+    wf_bad_cat = len(warfare_lua_problems(
+        "bots_warfare.lua",
+        'BW_MaxRows = 15\n'
+        'BW_SidebarTabs = {\n    { id = "Senses & Hearing", label = "Old" },\n}\n',
+        expected_categories=("Senses & Movement",),
+    )) == 1
+    wf_bad_overflow = len(warfare_lua_problems(
+        "bots_warfare.lua",
+        'BW_MaxRows = 15\n'
+        'BW_Settings = {\n'
+        + "".join(f'    {{ category = "Personalities & Chat", dvar = "bots_p{i}" }},\n' for i in range(14))
+        + '    { category = "Personalities & Chat", dvar = "bots_personality" },\n'
+        + '    { category = "Lobby & Bots", dvar = "bots_personality_force" },\n'
+        + '}\n'
+        'BW_SidebarTabs = {\n'
+        + "".join(f'    {{ id = "{c}", label = "{c}" }},\n' for c in CATEGORIES.values())
+        + '}\n',
+    )) == 1
+    wf_guard_ok = wf_good and wf_bad_cat and wf_bad_overflow
+    print(f"  {'PASS' if wf_guard_ok else 'FAIL'}  enforces Lobby BW_SidebarTabs category-match & <= BW_MaxRows gate")
     all_ok = (ok and ladders_ok and closed_ok and front_end_ok and quoted and embed_ok
               and coverage_ok and custom_contract_ok and read_default_ok and lua_guard_ok
-              and nm_parity_ok and ig_guard_ok)
+              and nm_parity_ok and ig_guard_ok and wf_guard_ok)
     print("selftest:", "OK" if all_ok else "BROKEN")
     return 0 if all_ok else 1
 

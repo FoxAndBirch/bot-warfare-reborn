@@ -376,7 +376,12 @@ inline ObjSectorScanOut step_obj_sector_scan(ObjSectorSlot& slot, const ObjSecto
         }
     }
     if (n_elig == 0) {
-        // Fallback when prone entry yaw has no cached sector within +/-50 deg: pick closest sector to entry yaw.
+        if (in.prone_holding) {
+            // Never fall back to an unclamped off-arc sector past +/-50 deg while prone
+            // (would snap aim into IW5/T4's hardcoded +/-85 deg prone yaw clamp).
+            return out;
+        }
+        // Fallback when no sector matched (!prone_holding): pick closest sector.
         int best_i = 0;
         float best_off = 999.0f;
         for (int i = 0; i < slot.count && i < kObjMaxSectors; ++i) {

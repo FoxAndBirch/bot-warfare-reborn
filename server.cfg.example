@@ -69,6 +69,7 @@ set bots_brain_chemistry "-1"
 set bots_mode_strategy "1"      // Mode-specific team playbooks (Dom, S&D, CTF, Drop Zone, etc.)
 set bots_tactical_utility "1"   // Smart smoke, trophy, claymore, and Betty ducks
 set bots_push_clear "1"         // Corner clearing and room-entry checks
+set bots_low_clip_reload "1"    // Proactive low-clip reloads between fights
 
 // --- Loadout Rules & Pure Gunplay -------------------------------------------
 set bots_play_nade "1"          // Set 0 to suppress all bot grenades, smoke, mines, and EMPs

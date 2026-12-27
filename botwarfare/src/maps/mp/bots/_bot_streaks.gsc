@@ -332,7 +332,7 @@ sc_emp_target_tier()
 		return 2;
 	if ( self sc_any_enemy_in( level.littlebirds ) ) return 2;
 	if ( isdefined( level.remote_mortar ) && self sc_is_enemy_ent( level.remote_mortar ) ) return 2;
-	if ( isdefined( level.remote_uav ) && self sc_is_enemy_ent( level.remote_uav ) ) return 2;
+	if ( self sc_any_enemy_in( level.remote_uav ) ) return 2;
 	if ( self sc_any_enemy_in( level.ugvs ) ) return 2;
 	if ( self sc_any_enemy_in( level.turrets ) ) return 2;
 	if ( self sc_any_enemy_in( level.ims ) ) return 2;
@@ -1126,7 +1126,11 @@ sc_step( a )
 
 		if ( self sc_slot_consumed( c.idx, c.kid0 ) )
 		{
-			if ( c.mode == "marker" && isdefined( a.aim_pt ) ) ks_flare_note( a.aim_pt, self );
+			if ( c.mode == "marker" && isdefined( a.aim_pt ) && !isdefined( c.flare_noted ) )
+			{
+				c.flare_noted = true;
+				ks_flare_note( a.aim_pt, self, undefined );
+			}
 			return true;
 		}
 
@@ -1177,7 +1181,7 @@ sc_step( a )
 			if ( left_hand && c.mode == "marker" && isdefined( a.aim_pt ) && !isdefined( c.flare_noted ) )
 			{
 				c.flare_noted = true;
-				ks_flare_note( a.aim_pt, self );
+				ks_flare_note( a.aim_pt, self, undefined );
 			}
 			// Trap 2: hold self.killstreakindexweapon while marker is still leaving hand & stock consumes slot!
 			if ( self sc_slot_consumed( c.idx, c.kid0 ) )
@@ -1455,24 +1459,93 @@ sc_watch( c )
    into level.bot_hazards via ks_hazard_add().)
    ============================================================================ */
 
-ks_flare_note( pos, owner )
+ks_watch_flare_marker( g, f )
+{
+	level endon( "game_ended" );
+	if ( !isdefined( g ) || !isdefined( f ) ) return;
+	g.bot_flare_watched = true;
+	g endon( "death" );
+	g waittill( "missile_stuck" );
+	if ( isdefined( g ) && isdefined( g.origin ) )
+	{
+		f.origin = g.origin;
+		f.stuck = true;
+		f.t0 = gettime();
+	}
+}
+
+ks_flare_note( pos, owner, ent )
 {
 	if ( !isdefined( pos ) ) return;
 	if ( !isdefined( level.bot_ks_flares ) ) level.bot_ks_flares = [];
 	now = gettime();
-	for ( i = 0; i < level.bot_ks_flares.size; i++ )
+
+	if ( isdefined( ent ) )
 	{
-		f = level.bot_ks_flares[ i ];
-		if ( isdefined( f ) && distancesquared( f.origin, pos ) < 96 * 96 && now - f.t0 < 12000 )
-			return;
+		for ( i = 0; i < level.bot_ks_flares.size; i++ )
+		{
+			f = level.bot_ks_flares[ i ];
+			if ( !isdefined( f ) ) continue;
+			if ( isdefined( f.ent ) && f.ent == ent )
+			{
+				if ( ( !isdefined( f.stuck ) || !f.stuck ) && isdefined( ent.origin ) )
+					f.origin = ent.origin;
+				if ( !isdefined( ent.bot_flare_watched ) )
+					level thread ks_watch_flare_marker( ent, f );
+				return;
+			}
+		}
+
+		// Adopt/replace any throw-time aim_pt placeholder for this owner so rolling canisters leave zero ghosts.
+		for ( i = 0; i < level.bot_ks_flares.size; i++ )
+		{
+			f = level.bot_ks_flares[ i ];
+			if ( !isdefined( f ) || isdefined( f.ent ) || ( isdefined( f.stuck ) && f.stuck ) ) continue;
+			same_owner = isdefined( owner ) && isdefined( f.owner ) && f.owner == owner && now - f.t0 < 6000;
+			near_pos = distancesquared( f.origin, pos ) < 96 * 96 && now - f.t0 < 12000;
+			if ( same_owner || near_pos )
+			{
+				f.ent = ent;
+				f.origin = pos;
+				f.stuck = false;
+				if ( isdefined( ent.weaponname ) && ( issubstr( ent.weaponname, "escort" ) || issubstr( ent.weaponname, "mega" ) ) )
+					f.is_multi = true;
+				if ( !isdefined( ent.bot_flare_watched ) )
+					level thread ks_watch_flare_marker( ent, f );
+				return;
+			}
+		}
 	}
+	else
+	{
+		for ( i = 0; i < level.bot_ks_flares.size; i++ )
+		{
+			f = level.bot_ks_flares[ i ];
+			if ( !isdefined( f ) ) continue;
+			if ( isdefined( owner ) && isdefined( f.owner ) && f.owner == owner && now - f.t0 < 4000 )
+				return;
+			if ( distancesquared( f.origin, pos ) < 96 * 96 && now - f.t0 < 12000 )
+				return;
+		}
+	}
+
 	f = spawnstruct();
 	f.origin = pos;
 	f.t0 = now;
+	f.t0_born = now;
+	if ( isdefined( ent ) && isdefined( ent.bot_flare_t0 ) )
+		f.t0_born = ent.bot_flare_t0;
 	f.owner = owner;
+	f.ent = ent;
+	f.stuck = false;
+	f.is_multi = isdefined( ent ) && isdefined( ent.weaponname ) &&
+	             ( issubstr( ent.weaponname, "escort" ) || issubstr( ent.weaponname, "mega" ) );
 	f.team = "none";
 	if ( isdefined( owner ) && isdefined( owner.team ) ) f.team = owner.team;
 	level.bot_ks_flares[ level.bot_ks_flares.size ] = f;
+
+	if ( isdefined( ent ) && !isdefined( ent.bot_flare_watched ) )
+		level thread ks_watch_flare_marker( ent, f );
 }
 
 ks_watch_vest_marker( g )
@@ -1543,6 +1616,7 @@ ks_world_refresh()
 	{
 		c = raw_crates[ i ];
 		if ( !isdefined( c ) || !isdefined( c.cratetype ) || !isdefined( c.mode ) ) continue;
+		if ( !isdefined( c.bot_seen_t ) ) c.bot_seen_t = now;
 		crates[ crates.size ] = c;
 	}
 	level.bot_ks_crates = crates;
@@ -1560,7 +1634,10 @@ ks_world_refresh()
 		}
 		else if ( issubstr( g.weaponname, "airdrop_" ) && isdefined( g.origin ) )
 		{
-			ks_flare_note( g.origin, g.owner );
+			if ( !isdefined( g.bot_flare_t0 ) ) g.bot_flare_t0 = now;
+			g_multi = issubstr( g.weaponname, "escort" ) || issubstr( g.weaponname, "mega" );
+			if ( !ks_flare_has_landed_crate_at( g.origin, g.owner, g.bot_flare_t0, g_multi, now ) )
+				ks_flare_note( g.origin, g.owner, g );
 		}
 	}
 
@@ -1571,13 +1648,10 @@ ks_world_refresh()
 		for ( i = 0; i < level.bot_ks_flares.size; i++ )
 		{
 			f = level.bot_ks_flares[ i ];
-			if ( !isdefined( f ) || now - f.t0 >= 16000 ) continue;
-			landed = false;
-			for ( j = 0; j < crates.size; j++ )
-			{
-				if ( distancesquared( crates[ j ].origin, f.origin ) < 140 * 140 ) { landed = true; break; }
-			}
-			if ( !landed ) kept_flares[ kept_flares.size ] = f;
+			if ( isdefined( f ) && isdefined( f.ent ) && isdefined( f.ent.origin ) && ( !isdefined( f.stuck ) || !f.stuck ) )
+				f.origin = f.ent.origin;
+			if ( !ks_flare_is_live( f, now ) ) continue;
+			kept_flares[ kept_flares.size ] = f;
 		}
 	}
 	level.bot_ks_flares = kept_flares;
@@ -1739,7 +1813,83 @@ ks_crate_safe_for_bot( c )
 	return true;
 }
 
-/* Computes a safe stand-clear point ~220 u outside a falling Care Package smoke flare. */
+ks_flare_has_landed_crate_at( flare_pos, flare_owner, flare_t0, is_multi, now )
+{
+	if ( !isdefined( flare_pos ) || !isdefined( level.bot_ks_crates ) || level.bot_ks_crates.size == 0 )
+		return false;
+
+	multi = isdefined( is_multi ) && is_multi;
+	matched = 0;
+	latest_t = -1;
+	want_multi_n = 4;
+
+	for ( j = 0; j < level.bot_ks_crates.size; j++ )
+	{
+		c = level.bot_ks_crates[ j ];
+		if ( !isdefined( c ) || !isdefined( c.origin ) ) continue;
+
+		// Require the crate to have appeared after the flare was born so older uncollected crates
+		// (e.g. Drop Zone / repeat drops) never cancel a brand-new incoming Care Package warning.
+		if ( isdefined( flare_t0 ) && isdefined( c.bot_seen_t ) && c.bot_seen_t < flare_t0 )
+			continue;
+
+		near_hit = ( ks_dist2d_sq( c.origin, flare_pos ) < 260 * 260 && abs( c.origin[ 2 ] - flare_pos[ 2 ] ) <= 128 );
+		owner_hit = ( isdefined( flare_owner ) && isdefined( c.owner ) && c.owner == flare_owner );
+		if ( !near_hit && !owner_hit )
+			continue;
+
+		c_multi = isdefined( c.droptype ) && ( c.droptype == "airdrop_escort" || c.droptype == "airdrop_mega" );
+		if ( c_multi )
+		{
+			multi = true;
+			if ( c.droptype == "airdrop_escort" ) want_multi_n = 5;
+		}
+		if ( !multi )
+			return true;
+
+		matched++;
+		ct = now;
+		if ( isdefined( c.bot_seen_t ) ) ct = c.bot_seen_t;
+		if ( ct > latest_t ) latest_t = ct;
+	}
+
+	if ( multi && matched > 0 )
+	{
+		if ( matched >= want_multi_n )
+			return true;
+		if ( isdefined( now ) && latest_t >= 0 && now - latest_t >= 3500 )
+			return true;
+	}
+	return false;
+}
+
+ks_flare_is_live( f, now )
+{
+	if ( !isdefined( f ) || !isdefined( f.origin ) || !isdefined( f.t0 ) )
+		return false;
+	// Unadopted throw-time placeholder expires quickly (4 s) so dud throws never ghost for 16 s.
+	if ( !isdefined( f.ent ) && ( !isdefined( f.stuck ) || !f.stuck ) && now - f.t0 >= 4000 )
+		return false;
+	if ( now - f.t0 >= 16000 )
+		return false;
+	born_t = f.t0;
+	if ( isdefined( f.t0_born ) ) born_t = f.t0_born;
+	f_multi = isdefined( f.is_multi ) && f.is_multi;
+	if ( ks_flare_has_landed_crate_at( f.origin, f.owner, born_t, f_multi, now ) )
+		return false;
+	return true;
+}
+
+ks_flare_clear_evade()
+{
+	self.bot_ks_flare_evade_f = undefined;
+	self.bot_ks_flare_evade_pt = undefined;
+	self.bot_ks_flare_evade_src = undefined;
+	self.bot_ks_flare_evade_until = undefined;
+	self.bot_ks_flare_evade_life = undefined;
+}
+
+/* Computes a safe stand-clear point ~280 u outside a falling Care Package smoke flare. */
 ks_flare_evade_pt( flare_pos )
 {
 	away = ( self.origin[ 0 ] - flare_pos[ 0 ], self.origin[ 1 ] - flare_pos[ 1 ], 0 );
@@ -1749,17 +1899,17 @@ ks_flare_evade_pt( flare_pos )
 		base_yaw = vectortoangles( away )[ 1 ];
 
 	eye = self geteye();
-	offsets = [ 0, 60, -60, 120, -120 ];
+	offsets = [ 0, 45, -45, 90, -90, 135, -135, 180 ];
 	for ( i = 0; i < offsets.size; i++ )
 	{
 		fwd = anglestoforward( ( 0, base_yaw + offsets[ i ], 0 ) );
-		cand = flare_pos + fwd * 220 + ( 0, 0, 24 );
+		cand = flare_pos + fwd * 280 + ( 0, 0, 24 );
 		if ( !bullettracepassed( eye, cand, false, self ) ) continue;
 		tr = bullettrace( cand, cand - ( 0, 0, 96 ), false, self );
 		if ( tr[ "fraction" ] < 1.0 && abs( tr[ "position" ][ 2 ] - self.origin[ 2 ] ) <= 56 )
 			return tr[ "position" ];
 	}
-	return flare_pos + anglestoforward( ( 0, base_yaw, 0 ) ) * 220;
+	return flare_pos + anglestoforward( ( 0, base_yaw, 0 ) ) * 280;
 }
 
 ks_claim_ok( ent, now )
@@ -1788,21 +1938,75 @@ ks_make_goal( pt, rad, kind, ent )
    Returns undefined when nothing nearby applies or live combat takes priority. */
 ks_interact_goal( now )
 {
-	if ( !isalive( self ) || self sc_has_enemy_in_view() ) return undefined;
+	if ( !isalive( self ) )
+	{
+		self ks_flare_clear_evade();
+		return undefined;
+	}
+
+	cur_life = -1;
+	if ( isdefined( self.lastspawntime ) ) cur_life = self.lastspawntime;
+	if ( isdefined( self.bot_ks_flare_evade_life ) && self.bot_ks_flare_evade_life != cur_life )
+		self ks_flare_clear_evade();
+
+	if ( self sc_has_enemy_in_view() ) return undefined;
 	if ( self isusingremote() || ( isdefined( self.iscarrying ) && self.iscarrying ) ) return undefined;
 	if ( self inLastStand() || self isPlanting() || self isDefusing() ) return undefined;
 
-	// 1. Always step clear of an active falling airdrop flare (within 165 u horizontally).
+	// 1. Step clear of an active falling airdrop flare with live canister tracking, latched target, and hysteresis.
 	if ( isdefined( level.bot_ks_flares ) && level.bot_ks_flares.size > 0 )
 	{
 		for ( i = 0; i < level.bot_ks_flares.size; i++ )
 		{
 			f = level.bot_ks_flares[ i ];
-			if ( !isdefined( f ) || now - f.t0 >= 16000 ) continue;
-			if ( ks_dist2d_sq( self.origin, f.origin ) <= 165 * 165 && abs( self.origin[ 2 ] - f.origin[ 2 ] ) <= 96 )
+			if ( isdefined( f ) && isdefined( f.ent ) && isdefined( f.ent.origin ) && ( !isdefined( f.stuck ) || !f.stuck ) )
+				f.origin = f.ent.origin;
+			if ( !ks_flare_is_live( f, now ) ) continue;
+			if ( ks_dist2d_sq( self.origin, f.origin ) <= 220 * 220 && abs( self.origin[ 2 ] - f.origin[ 2 ] ) <= 96 )
 			{
-				return ks_make_goal( self ks_flare_evade_pt( f.origin ), 32, "flare_evade", undefined );
+				need_recalc = !isdefined( self.bot_ks_flare_evade_f ) || self.bot_ks_flare_evade_f != f ||
+				              !isdefined( self.bot_ks_flare_evade_pt ) || !isdefined( self.bot_ks_flare_evade_src ) ||
+				              ks_dist2d_sq( self.bot_ks_flare_evade_src, f.origin ) > 48 * 48;
+				if ( need_recalc )
+				{
+					self.bot_ks_flare_evade_f = f;
+					self.bot_ks_flare_evade_src = f.origin;
+					self.bot_ks_flare_evade_pt = self ks_flare_evade_pt( f.origin );
+					self.bot_ks_flare_evade_until = now + 2500;
+					self.bot_ks_flare_evade_life = cur_life;
+				}
+				return ks_make_goal( self.bot_ks_flare_evade_pt, 32, "flare_evade", undefined );
 			}
+		}
+	}
+
+	if ( isdefined( self.bot_ks_flare_evade_f ) )
+	{
+		lf = self.bot_ks_flare_evade_f;
+		if ( isdefined( lf ) && isdefined( lf.ent ) && isdefined( lf.ent.origin ) && ( !isdefined( lf.stuck ) || !lf.stuck ) )
+			lf.origin = lf.ent.origin;
+		if ( !ks_flare_is_live( lf, now ) || abs( self.origin[ 2 ] - lf.origin[ 2 ] ) > 128 )
+		{
+			self ks_flare_clear_evade();
+		}
+		else
+		{
+			d2 = ks_dist2d_sq( self.origin, lf.origin );
+			if ( d2 < 275 * 275 )
+			{
+				if ( !isdefined( self.bot_ks_flare_evade_pt ) || !isdefined( self.bot_ks_flare_evade_src ) ||
+				     ks_dist2d_sq( self.bot_ks_flare_evade_src, lf.origin ) > 48 * 48 )
+				{
+					self.bot_ks_flare_evade_src = lf.origin;
+					self.bot_ks_flare_evade_pt = self ks_flare_evade_pt( lf.origin );
+				}
+				return ks_make_goal( self.bot_ks_flare_evade_pt, 32, "flare_evade", undefined );
+			}
+			if ( d2 <= 330 * 330 || ( isdefined( self.bot_ks_flare_evade_until ) && now < self.bot_ks_flare_evade_until ) )
+			{
+				return ks_make_goal( self.origin, 32, "flare_evade", undefined );
+			}
+			self ks_flare_clear_evade();
 		}
 	}
 

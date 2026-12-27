@@ -487,6 +487,7 @@ const bottact::VantageHoldOut* trace_body_vantage_out(int bot_ent);
 void trace_body_vantage_begin(int bot_ent, std::uint32_t post_idx, const botbtc1::VantagePost& post,
                               std::int32_t now_ms, std::int32_t hold_cap_ms,
                               float arrival_radius_u = bottact::kVantageArrivalRadiusU);
+void trace_body_vantage_sync_cap(int bot_ent, std::int32_t now_ms, std::int32_t remaining_cap_ms);
 void trace_body_vantage_clear(int bot_ent);
 bool trace_body_vantage_consume_rotate(int bot_ent);
 bool trace_body_vantage_is_burned(int bot_ent, const botbtc1::Vec3f& pos, std::int32_t now_ms);
@@ -504,6 +505,7 @@ bool trace_body_briefcase_cue(int bot_ent, std::int32_t now_ms, botbody::Vec3f* 
 float trace_body_eff_fire_range_sq(int bot_ent);
 bool trace_body_secondary_swap(int bot_ent, std::uint8_t* out_reason);
 bottact::SkillTactDials trace_body_tact_dials(int bot_ent);
+bool trace_body_tact_style(int bot_ent, botstyle::TacticalPosStyleSlice* out);
 
 void trace_jump_bench_on_map_init(const std::string& map);
 void trace_jump_bench_on_game_shutdown(int free_scripts);
@@ -637,6 +639,7 @@ void trace_brain_note_route(bool found, long long us);
 std::uint64_t trace_brain_match_seed();
 float trace_brain_trade_gap_chance(int bot_ent, int team);
 bool trace_brain_goal_is_urgent(int bot_ent);
+bool trace_brain_top_up_pending(int bot_ent) noexcept;
 int trace_brain_role_of(int bot_ent);
 botbrain::ChokeReactOut trace_brain_eval_choke_react(int bot_ent, const botbrain::ChokeReactIn& in);
 bool trace_brain_sky_gun_target(int bot_ent, botbrain::SkyGunTarget* out);

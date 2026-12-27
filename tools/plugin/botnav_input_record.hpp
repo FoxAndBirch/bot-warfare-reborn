@@ -70,7 +70,7 @@ enum class Type : std::uint8_t {
     BrainSkillProfile, BrainPreset, BrainModeCtx, BrainCarrierPing, BrainHumanCtx,
     BrainNadeTempo, BrainUtilCtx, BrainOrdHitmarker, BrainVantageMask, BrainChokeCommit, GapEchelon,
     BrainFloorProject, BrainZoneOfPos, MoverPointStance, MoverAbortLink,
-    BrainRouteSpread, BrainPlayObj, BrainClearRoute, BeliefStepSlice, BeliefWriteProb,
+    BrainRouteSpread, BrainPlayObj, BrainClearRoute, BeliefStepSlice, BeliefWriteProb, BrainProneUse, BrainChemistry, BrainHoldPatience, BrainSiegeState,
     Count
 };
 constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNames{
@@ -95,7 +95,8 @@ constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNa
     "brain_skill_profile", "brain_preset", "brain_mode_ctx", "brain_carrier_ping", "brain_human_ctx",
     "brain_nade_tempo", "brain_util_ctx", "brain_ord_hitmarker", "brain_vantage_mask", "brain_choke_commit",
     "gap_echelon", "brain_floor_project", "brain_zone_of_pos", "mover_point_stance", "mover_abort_link",
-    "brain_route_spread", "brain_play_obj", "brain_clear_route", "belief_step_slice", "belief_write_prob"};
+    "brain_route_spread", "brain_play_obj", "brain_clear_route", "belief_step_slice", "belief_write_prob",
+    "brain_prone_use", "brain_chemistry", "brain_hold_patience", "brain_siege_state"};
 
 using BrainVec = botbrain::Vec3f;
 using BeliefVec = botnav::belief::Vec3f;
@@ -113,6 +114,8 @@ struct BrainMap {
     std::uint64_t seed = 0;
     std::int32_t chem_override = -1;
     std::string gametype, map;
+    std::int32_t prev_auto_chem = -1;
+    bool unc_lobby = false;
 };
 struct BrainPose {
     std::int32_t ent = -1, team = 0;
@@ -167,6 +170,20 @@ struct BrainRouteSpread {
 };
 struct BrainPlayObj {
     std::int32_t mode = 0;
+};
+struct BrainProneUse {
+    std::int32_t level = -1;
+};
+struct BrainChemistry {
+    std::int32_t chem = -1;
+};
+struct BrainHoldPatience {
+    std::int32_t level = -1;
+};
+struct BrainSiegeState {
+    std::uint32_t round_idx = 0u;
+    std::int32_t initial_blitz_team = 0;
+    bool bound_once = false;
 };
 struct BeliefStepSlice {
     std::int32_t now_ms = 0, phase_idx = 0, num_phases = 1;
@@ -366,6 +383,7 @@ template <class V> constexpr void fields(V& v, Ent& m) { v("ent", m.ent); }
 template <class V> constexpr void fields(V& v, BrainMap& m) {
     v("graph", m.graph); v("belief", m.belief); v("has_gametype", m.has_gametype); v("has_map", m.has_map);
     v("seed", m.seed); v("chem_override", m.chem_override); v("gametype", m.gametype); v("map", m.map);
+    v("prev_auto_chem", m.prev_auto_chem); v("unc_lobby", m.unc_lobby);
 }
 template <class V> constexpr void fields(V& v, BrainPose& m) {
     v("ent", m.ent); v("team", m.team); v("alive", m.alive); v("origin", m.origin); v("zone", m.zone);
@@ -645,6 +663,12 @@ template <class V> constexpr void fields(V& v, BeliefStep& m) {
 }
 template <class V> constexpr void fields(V& v, BrainRouteSpread& m) { v("pct", m.pct); }
 template <class V> constexpr void fields(V& v, BrainPlayObj& m) { v("mode", m.mode); }
+template <class V> constexpr void fields(V& v, BrainProneUse& m) { v("level", m.level); }
+template <class V> constexpr void fields(V& v, BrainChemistry& m) { v("chem", m.chem); }
+template <class V> constexpr void fields(V& v, BrainHoldPatience& m) { v("level", m.level); }
+template <class V> constexpr void fields(V& v, BrainSiegeState& m) {
+    v("round_idx", m.round_idx); v("initial_blitz_team", m.initial_blitz_team); v("bound_once", m.bound_once);
+}
 template <class V> constexpr void fields(V& v, BeliefStepSlice& m) {
     v("now_ms", m.now_ms); v("phase_idx", m.phase_idx); v("num_phases", m.num_phases);
     v("smoke_callback", m.smoke_callback); v("checksum", m.checksum);
@@ -971,18 +995,21 @@ public:
         rec_->put(Type::Switch, Switch{"battlefront_v1_flush", battlefront_flush_on()});
         rec_->put(Type::Switch, Switch{"obj_tactics", obj_tactics_on()});
         rec_->put(Type::Switch, Switch{"obj_tactics_zone", obj_tactics_on() && zone_of_pos_.fn != nullptr});
+        rec_->put(Type::Switch, Switch{"chemistry_v2", chemistry_v2_on()});
+        rec_->put(Type::Switch, Switch{"unc_lobby", unc_lobby_on()});
     }
 
     void on_map_init(const botnav::btz::BtzGraph* graph, const botnav::belief::BeliefEngine* belief,
                      std::uint64_t match_seed, int chem_override = -1, const char* gametype = nullptr,
-                     const char* mapname = nullptr) noexcept {
+                     const char* mapname = nullptr, int prev_auto_chem = -1, bool unc_lobby = false) noexcept {
         if (on()) {
             rec_->put(Type::BrainMap, BrainMap{graph && graph->loaded(), belief != nullptr, gametype != nullptr,
                                                mapname != nullptr, match_seed, chem_override,
-                                               gametype ? gametype : "", mapname ? mapname : ""});
+                                               gametype ? gametype : "", mapname ? mapname : "",
+                                               prev_auto_chem, unc_lobby});
         }
         fresh_ = false;
-        Base::on_map_init(graph, belief, match_seed, chem_override, gametype, mapname);
+        Base::on_map_init(graph, belief, match_seed, chem_override, gametype, mapname, prev_auto_chem, unc_lobby);
     }
     void on_round(std::int32_t now_ms) noexcept {
         if (on()) rec_->put(Type::BrainRound, Now{now_ms});
@@ -1293,6 +1320,32 @@ public:
     void set_tactical_utility(bool v) noexcept { Base::set_tactical_utility(v); note_switch("tactical_utility", v); }
     void set_play_nade(bool v) noexcept { Base::set_play_nade(v); note_switch("play_nade", v); }
     void set_ambush_prone(bool v) noexcept { Base::set_ambush_prone(v); note_switch("ambush_prone", v); }
+    void set_prone_use_level(std::int32_t level) noexcept {
+        fresh_ = false;
+        Base::set_prone_use_level(level);
+        if (on()) rec_->put(Type::BrainProneUse, BrainProneUse{level});
+    }
+    void set_hold_patience_level(std::int32_t level) noexcept {
+        fresh_ = false;
+        Base::set_hold_patience_level(level);
+        if (on()) rec_->put(Type::BrainHoldPatience, BrainHoldPatience{level});
+    }
+    void set_chemistry_v2(bool v) noexcept { Base::set_chemistry_v2(v); note_switch("chemistry_v2", v); }
+    void set_unc_lobby(bool v) noexcept { Base::set_unc_lobby(v); note_switch("unc_lobby", v); }
+    void restore_round_siege_state(std::uint32_t round_idx, int initial_siege_blitz_team,
+                                   bool siege_side_bound_once) noexcept {
+        fresh_ = false;
+        Base::restore_round_siege_state(round_idx, initial_siege_blitz_team, siege_side_bound_once);
+        if (on()) {
+            rec_->put(Type::BrainSiegeState,
+                      BrainSiegeState{round_idx, initial_siege_blitz_team, siege_side_bound_once});
+        }
+    }
+    void set_chemistry(int chem_override) noexcept {
+        fresh_ = false;
+        Base::set_chemistry(chem_override);
+        if (on()) rec_->put(Type::BrainChemistry, BrainChemistry{chem_override});
+    }
     void set_foresight(bool v) noexcept { Base::set_foresight(v); note_switch("foresight", v); }
     void set_floor_project(botbrain::BrainEngine::FloorProjectFn fn, void* user = nullptr) noexcept {
         floor_proj_ = FloorProj{this, fn, user};
