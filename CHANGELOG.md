@@ -4,24 +4,31 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 
 ---
 
-## v1.3.0: Human Gaze, Dynamic S&D Offense, Recalibrated Tiers, Launchers/C4 & Fast LAN Shutdown
+## v1.3.0: Gaze Arbiter, Under-Fire & Reload-Cover Tactics, Dynamic S&D Offense, Recalibrated Tiers & Launchers/C4
 
 ### Highlights
+- **Gaze Arbiter & Human Scanning:** unified gaze priority arbiter, mid-range audio/cold-hold glances, lost-sight tracking & natural look-around.
+- **Under-Fire & Reload-Cover Tactics (ON by default):** bots duck into cover to reload, swap on dry mags & execute multi-leg escape sprints/cover-peeks under fire.
 - **Rockets, Launchers, C4 & Mines:** looser launcher/tube play, reliable C4 throws, smarter mine handling & menu controls.
-- **Human Gaze & Natural Scanning:** calm look-around habits, smooth corner glances & zero robotic wall-staring.
 - **Lobby Player Cards & Chemistry Preview:** real clan tags, clean card alignment & upcoming Lobby Chemistry preview.
 - **S&D Playbook & Dropped-Bomb Squads:** defending teams run dynamic offensive plays & attackers organize bomb retrieval.
-- **Sharper Senses & Recalibrated Tiers:** fair silenced-fire/teammate-death reactions, cleaner difficulty steps & menu polish.
-- **Fast Shutdown & Betty Aim Fix:** instant match teardown, background report packing & accurate Bouncing Betty shooting.
+- **Sharper Senses, Tiers, Carriers & Fast Shutdown:** recalibrated tiers, silenced-fire/teammate-death reactions, Juggernaut/TDef carrier polish, instant teardown & Betty aim fix.
 
 ### Detailed Changes
+- **Unified Gaze Arbiter, Dynamic Mid-Range Audio & Human Gaze:**
+  - Replaced competing look-priority hooks with a single unified **Gaze Arbiter** governing combat tracking, lost-sight tracking splits, reload-cover glances, vantage holds, cold-hold glances, and dynamic mid-range audio cues (with vertical frustum, sky-pitch, and ear-cue fixes).
+  - Added **Human Gaze** natural scanning with calm idle horizon glances, smooth view sweeps, arrival-zone look-around, and anti-wall-stare protection while suppressing idle look-away near planted bombs, dropped bombs, and contested objectives.
+  - Tuned movement Pre-ADS behavior (`bots_pre_ads_move`) so bots keep weapons ready around active corners without sprint-stutter.
+- **Dynamic Reload, Reload-Cover v2 & Low-Ammo Discipline (Enabled by Default):**
+  - Enabled `reload_cover_v2` and `low_ammo_discipline` by default so bots evaluate ammo state dynamically, step behind nearby cover to reload safely, hold corner cover on dry reloads, swap cleanly to a viable secondary when their primary runs dry in close fights, and hold low-ammo trigger discipline instead of spraying their last few rounds wildly.
+- **Under-Fire Tactics & Retreat Escape-Sprint (Enabled by Default):**
+  - Enabled `under_fire_tactics` by default so bots taking fire react situationally: peeking cover toward the real shooter's direction, committing to multi-leg retreat escape-sprints, weaving across open ground when flushed, and respecting bomb/objective proximity.
+- **Juggernaut & Team Defender Carrier Overhaul:**
+  - Upgraded Juggernaut and Team Defender flag-carrier behavior with direct public-carrier pursuit when no delivery pad exists, Hardcore HP-fraction carrier retreats, and guards blocking invalid prone reflexes on Juggernauts and no-prone weapons.
 - **Looser Rockets & Grenade Launchers, Working C4 Throws, Active Mines & Menu Controls:**
   - Relaxed RPG-7, SMAW, M320, XM25, and underbarrel grenade-launcher engagement gates so bots fire explosive launchers naturally into contested lanes and enemy clusters instead of holding onto them all match.
   - Fixed bot C4 throw physics and remote detonation timing so C4 lands cleanly and detonates reliably during live fights and objective pushes.
   - Improved active Claymore and Bouncing Betty handling and added dedicated menu toggles so you can configure rockets, launchers, C4, and mines directly from the Private Match and In-Game Bot Menus.
-- **Human Gaze & Natural Looking-Around:**
-  - Added a unified Human Gaze arbiter with natural idle horizon glances, smooth view sweeps, arrival-zone look-around, and anti-wall-stare protection while suppressing idle look-away within close range of planted bombs, dropped bombs, and contested objectives.
-  - Tuned movement Pre-ADS behavior so bots keep weapons ready around active corners without sprint-stutter.
 - **Lobby Bot Player Cards, Real Clan Tags, Alignment Fix & Upcoming Chemistry Preview:**
   - Upgraded Private Match lobby bot rows with player cards, authentic clan tags, and fixed text/icon alignment across full lobbies.
   - Added an **Upcoming Lobby Chemistry** preview directly in the Private Match lobby so you can see the rolled match personality style before pressing **START GAME**.
