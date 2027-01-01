@@ -1684,6 +1684,10 @@ banter_mode_shift( team, kind )
             lines = [ "new drop zone, rotate!", "move to the next drop zone" ];
         else if ( kind == "last_survivor" )
             lines = [ "last survivor!", "one left, swarm!" ];
+        else if ( kind == "sd_def_wrap" )
+            lines = [ "this lane's empty, wrapping behind", "nothing on my lane, flanking around", "all clear here, wrapping their back" ];
+        else if ( kind == "sd_def_numbers" )
+            lines = [ "we got numbers, collapse on them", "up in numbers, pinch them now", "man advantage, push in together" ];
         if ( !isdefined( lines ) || !lines.size ) return;
         line = lines[ randomint( lines.size ) ];
     }

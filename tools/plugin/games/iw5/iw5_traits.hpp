@@ -67,6 +67,15 @@ struct Iw5Traits {
         static constexpr std::uint32_t kSprinting   = 0x00004000u;  // DB3 ps+0x0c & 0x4000
     };
 
+    // Verified from iw5mp.exe (0x42ba50, 0x42cb90): weaponstate_t reload range 8..12.
+    struct ReloadStates {
+        static constexpr int kReloading      = 8;
+        static constexpr int kReloadingInt   = 9;
+        static constexpr int kReloadStart    = 10;
+        static constexpr int kReloadStartInt = 11;
+        static constexpr int kReloadEnd      = 12;
+    };
+
     struct EarPerks {
         static constexpr std::uint32_t kDeadSilence = 0x20000000u;  // perks0 & 0x20000000 (specialty_quieter)
         static constexpr std::uint32_t kSitrepPro   = 0x00000080u;  // perks1 & 0x80 (specialty_selectivehearing)

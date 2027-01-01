@@ -1069,6 +1069,11 @@ void trace_near_miss_set_react(int bot_ent, std::int32_t react_ms) {
 // count. Without belief there is no reliable team mode, so nothing is counted.
 void near_miss_shot(int shooter, std::int32_t now_ms) {
     using namespace beliefg;
+    if (bodyg::read_dvar_int("bots_senses", 1) == 0) return;
+    const int nearmiss_range = bodyg::read_dvar_int("bots_senses_nearmiss", 250);
+    if (nearmiss_range <= 0) return;
+    const int gunfire_range = bodyg::read_dvar_int("bots_senses_gunfire", 2200);
+    g_miss.set_miss_radius_u(static_cast<float>(nearmiss_range));
     const auto& sh = eyesg::g_eyes.snap(shooter);
     if (!sh.active || !sh.alive || eyesg::g_remote_or_linked[shooter] || (sh.weapon_id & 0xFFu) == 0u) return;
     const bool is_alt = (sh.weap_flags & 0x8000u) != 0u;
@@ -1080,8 +1085,9 @@ void near_miss_shot(int shooter, std::int32_t now_ms) {
     s.teambased = g_belief.teambased();
     s.eye = botmiss::V3{sh.eye.x, sh.eye.y, sh.eye.z};
     s.dir = botmiss::forward_of(sh.viewangles.x, sh.viewangles.y);
-    s.hear_u = botmiss::hear_range(opt.is_silenced,
-                                   opt.weap_class == 1 || opt.weap_class == 2 || opt.weap_class == 4);
+    s.hear_u = botmiss::whiz_range(opt.is_silenced,
+                                   opt.weap_class == 1 || opt.weap_class == 2 || opt.weap_class == 4,
+                                   static_cast<float>(gunfire_range));
     s.now_ms = now_ms;
     [](auto& shot, bool sil) {
         if constexpr (requires { shot.silenced; }) shot.silenced = sil;

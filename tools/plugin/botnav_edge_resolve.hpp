@@ -26,6 +26,8 @@ constexpr float kVanishProjS       = 0.85f;         // own-eyes vanish projectio
 constexpr float kVanishMaxU        = 220.0f;        // max own-eyes vanish projection distance (u)
 constexpr int   kVanishHalvings    = 3;             // 220 u -> ~27.5 u edge precision
 constexpr float kCornerMinU        = 24.0f;         // min flat distance to next path corner
+constexpr float kPortalMinU        = 48.0f;         // min flat distance to entry portal (blocks overhead doorway sky-aim)
+constexpr float kRoofPitchCapTan   = 0.53170943f;   // tan(28.0 deg) non-combat upward pitch cap
 constexpr float kCornerMaxU        = 360.0f;        // max flat distance to next path corner
 constexpr float kCornerCos85       = 0.08715574f;   // cos(85 deg) — handles Favela switchback stairs
 constexpr float kCornerCos60       = 0.50000000f;   // cos(60 deg) — legacy lost-sight cone option
@@ -257,9 +259,18 @@ inline EdgeOut find_revealing_edge(const EdgeIn& in, ClearFn&& clear_line, const
             const float base_z = in.corner.z + kChestZ;
 #ifndef MUTANT_ROOF_AIMS_GROUND_FLOOR
             if (high_cue) {
-                const float high_z = base_z + kRoofBlendAlpha * (chest.z - base_z);
-                const V3 p_high{px, py, high_z};
-                if (!opt.verify_corner_clear || clear_to(p_high)) return found(Kind::kPathCorner, p_high);
+                const float raw_high_z = base_z + kRoofBlendAlpha * (chest.z - base_z);
+#ifdef EDGE_MUTANT_UNCLAMPED_ROOF_PITCH
+                const float high_z = raw_high_z;
+#else
+                const float p_flat_d = flat_dist(in.eye, V3{px, py, in.eye.z});
+                const float max_high_z = in.eye.z + p_flat_d * kRoofPitchCapTan;
+                const float high_z = (raw_high_z < max_high_z) ? raw_high_z : max_high_z;
+#endif
+                if (high_z > base_z + 4.0f) {
+                    const V3 p_high{px, py, high_z};
+                    if (!opt.verify_corner_clear || clear_to(p_high)) return found(Kind::kPathCorner, p_high);
+                }
             }
 #endif
             const V3 p_low{px, py, base_z};
@@ -271,16 +282,27 @@ inline EdgeOut find_revealing_edge(const EdgeIn& in, ClearFn&& clear_line, const
     if (in.my_zone != kNoZone && in.cue_zone != kNoZone && in.my_zone != in.cue_zone) {
         const PortalExit* best = pick_best_portal(in.portals, in.portal_count);
         if (best) {
-            const float base_z = best->center.z + kChestZ;
+            const float portal_flat_d = flat_dist(in.eye, best->center);
+            if (portal_flat_d >= kPortalMinU) {
+                const float base_z = best->center.z + kChestZ;
 #ifndef MUTANT_ROOF_AIMS_GROUND_FLOOR
-            if (high_cue) {
-                const float high_z = base_z + kRoofBlendAlpha * (chest.z - base_z);
-                const V3 p_high{best->center.x, best->center.y, high_z};
-                if (clear_to(p_high)) return found(Kind::kPortal, p_high);
-            }
+                if (high_cue) {
+                    const float raw_high_z = base_z + kRoofBlendAlpha * (chest.z - base_z);
+#ifdef EDGE_MUTANT_UNCLAMPED_ROOF_PITCH
+                    const float high_z = raw_high_z;
+#else
+                    const float max_high_z = in.eye.z + portal_flat_d * kRoofPitchCapTan;
+                    const float high_z = (raw_high_z < max_high_z) ? raw_high_z : max_high_z;
 #endif
-            const V3 p_low{best->center.x, best->center.y, base_z};
-            if (clear_to(p_low)) return found(Kind::kPortal, p_low);
+                    if (high_z > base_z + 4.0f) {
+                        const V3 p_high{best->center.x, best->center.y, high_z};
+                        if (clear_to(p_high)) return found(Kind::kPortal, p_high);
+                    }
+                }
+#endif
+                const V3 p_low{best->center.x, best->center.y, base_z};
+                if (clear_to(p_low)) return found(Kind::kPortal, p_low);
+            }
         }
     }
 

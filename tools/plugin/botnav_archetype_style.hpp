@@ -1303,8 +1303,12 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
     // -------------------------------------------------------------------------
     const int32_t base_lc = curve3_i32(skill.habits, 12.0f, 50.0f, 92.0f);
     const int32_t base_cn = curve3_i32(skill.habits, 10.0f, 50.0f, 92.0f);
-    const int32_t base_cp = curve3_i32(skill.game_sense, 5.0f, 45.0f, 92.0f);
-    const int32_t base_oa = curve3_i32(skill.game_sense, 0.0f, 30.0f, 88.0f);
+    int32_t base_cp = curve3_i32(skill.game_sense, 5.0f, 45.0f, 92.0f);
+    int32_t base_oa = curve3_i32(skill.game_sense, 0.0f, 30.0f, 88.0f);
+    if (a.posture == POSTURE_HYPER_STRAFE && !calm_feet) {
+        if (base_cp > 50) base_cp = 50;
+        if (base_oa > 35) base_oa = 35;
+    }
 
 #ifdef ARCHSTYLE_MUTANT_ACTUAL_BOT_FLOOR_CLAMPED
     bool apply_floor_exemption = false;
@@ -1460,11 +1464,10 @@ inline BotCombatStyle compose_combat_style(uint8_t arch_id,
     // E. Body Planner (Trigger, Swaps, Reloads, Optics, 360 Spins)
     // -------------------------------------------------------------------------
     out.body.trigger_discipline = a.trigger_discipline;
-    // Difficulty v3.2 reshaped shake_bar: Rookies spray longer (higher bar), Legends burst cleanly (lower bar),
-    // while LMG applies its 1.35x sustained-suppression multiplier and low trigger_discipline sprays longer.
+    // Single-owner skill shake_bar lives in botnav_skill_sheet.hpp (v0=1.50f -> v50=1.54f -> v100=2.35f);
+    // style contributes only kit (e.g. LMG 1.35x) and archetype trigger discipline [0.75..1.25].
     const float trig_mult = 1.25f - 0.50f * (static_cast<float>(a.trigger_discipline) * 0.01f);  // [0.75..1.25]
-    const float aim_shake_scale = curve3(skill.aim, 1.35f, 1.00f, 0.80f);
-    out.body.shake_bar_mult = clampf(kit.shake_bar_mult * trig_mult * aim_shake_scale, 0.55f, 2.40f);
+    out.body.shake_bar_mult = clampf(kit.shake_bar_mult * trig_mult, 0.55f, 2.40f);
     out.body.semi_mult      = a.semi_mult;
     out.body.reload_mult    = a.reload_mult;
 

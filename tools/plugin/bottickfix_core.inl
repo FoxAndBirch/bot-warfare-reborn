@@ -141,6 +141,30 @@ BodyPieceApplyResult body_apply_piece(const who& w, void* cmd, const PiecePsSnap
             oh_buttons &= ~(botbody::kCombatBtnAttack | botbody::kCombatBtnAds |
                             botbody::kCombatBtnDualLeft | Btn::kSprint);
             res.suppress_sprint = true;
+        } else if (oh_exec.view_released != 0u && !in.mantle_or_ladder && !in.fm_tail_active &&
+                   out.write_angles &&
+                   (snap.offhand_ps.weapon_state == botoffhand::kWeapStateOffhandFire ||
+                    snap.offhand_ps.weapon_state == botoffhand::kWeapStateOffhandEnd)) {
+            // WS2.4: Smooth 0.25-0.35 s post-release camera recovery while empty-hands raising (ws 19/21),
+            // unless actively taking close combat damage (kOffhandRecoveryDmgFlag).
+            const bool taking_dmg = (slot.aim_plan.plan_flags & botoffhand::kOffhandRecoveryDmgFlag) != 0u;
+            float rp = 0.0f;
+            float ry = 0.0f;
+            botoffhand::slew_offhand_recovery_3ms(pre_oh_p, pre_oh_y,
+                                                  slot.aim_state.live_view.pitch,
+                                                  slot.aim_state.live_view.yaw,
+                                                  in.dt_s, taking_dmg, rp, ry);
+            const std::int32_t cp = fastmove::angle_to_cmd(rp, in.delta_pitch);
+            const std::int32_t cy = fastmove::angle_to_cmd(ry, in.delta_yaw);
+            Cmd::write_angles(bytes, cp, cy);
+            slot.aim_state.live_view.pitch = rp;
+            slot.aim_state.live_view.yaw = ry;
+            slot.aim_state.live_view.wp = 0.0f;
+            slot.aim_state.live_view.wy = 0.0f;
+            slot.aim_state.last_cmd_p = cp;
+            slot.aim_state.last_cmd_y = cy;
+            slot.aim_state.last_cmd_valid = 1u;
+            res.body_owns_view = true;
         }
         Cmd::write_buttons(bytes, oh_buttons);
         res.buttons = oh_buttons;

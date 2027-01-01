@@ -191,35 +191,68 @@ constexpr std::uint8_t kFlagDirectLos       = 1u << 2;
 constexpr std::uint8_t kFlagBuddyDiscounted = 1u << 3;
 constexpr std::uint8_t kFlagOrientGlimpse   = 1u << 4;
 constexpr std::uint8_t kFlagKnownCamper     = 1u << 5;
+constexpr std::uint8_t kFlagAudioRefreshed  = 1u << 6;  // WS3.1: kVanished refreshed by audio >300 ms after vanish
+constexpr std::uint8_t kFlagAllyHit         = 1u << 7;  // Teammate-hit alert track (preserved through merge)
+
+constexpr std::int16_t kNoRawZ = -32768;  // sentinel: raw_z_i unset -> fall back to pos.z
+
+inline std::int16_t pack_vel_i16(float v) noexcept {
+    const float c = clampf(v, -30000.0f, 30000.0f);
+    return static_cast<std::int16_t>(c);
+}
+
+inline std::int16_t pack_raw_z_i16(float z) noexcept {
+    if (!std::isfinite(z)) return kNoRawZ;
+    const float c = clampf(z, -32767.0f, 32767.0f);
+    return static_cast<std::int16_t>(std::lround(c));
+}
+
+inline std::int8_t pack_subject_ent(std::int16_t ent) noexcept {
+    return (ent >= 0 && ent <= 127) ? static_cast<std::int8_t>(ent) : static_cast<std::int8_t>(-1);
+}
 
 struct ThreatTrack {
-    V3           pos{};
-    float        raw_x = 0.0f;
-    float        raw_y = 0.0f;
-    float        vel_x = 0.0f;
-    float        vel_y = 0.0f;
-    std::int32_t last_seen_ms = 0;
-    std::int32_t damage_blur_ms = -100000;  // hit-time stamp protecting kDamage blurred pos for 1600 ms
-    std::int32_t pause_used_ms = 0;
-    float        base_score = 0.0f;
-    float        score = 0.0f;
-    std::uint32_t latch_seq = 0u;
-    std::int16_t subject_ent = -1;
-    std::uint8_t zone_id = kNoZone;
-    std::uint8_t portal_zone = kNoZone;
-    ThreatKind   kind = ThreatKind::kNone;
-    std::uint8_t flags = 0u;
-    std::int16_t clear_seen_ms = 0;
-    std::int16_t buddy_glance_ms = 0;
+    V3            pos{};
+    float         raw_x = 0.0f;
+    float         raw_y = 0.0f;
+    std::int32_t  last_seen_ms = 0;
+    std::int32_t  damage_blur_ms = -100000;   // hit-time stamp protecting kDamage blurred pos for 1600 ms
+    std::int32_t  vanished_ms = -100000;      // WS3.1: stamped ONLY on kVanished sight-loss cues
+    std::int32_t  audio_refresh_ms = -100000; // WS3.1: stamped on fresh audio/damage/whiz refresh
+    float         base_score = 0.0f;
+    float         score = 0.0f;
+    std::int16_t  vel_x_i = 0;
+    std::int16_t  vel_y_i = 0;
+    std::int16_t  pause_used_ms = 0;
+    std::int16_t  raw_z_i = kNoRawZ;          // packed raw source Z (kNoRawZ = unset -> fall back to pos.z)
+    std::int16_t  clear_seen_ms = 0;
+    std::int16_t  buddy_glance_ms = 0;
+    std::uint16_t audio_rel = 0u;             // WS3: footstep/gunshot loudness rel (0 = unspecified)
+    std::uint8_t  latch_seq = 0u;
+    std::int8_t   subject_ent = -1;
+    std::uint8_t  zone_id = kNoZone;
+    std::uint8_t  portal_zone = kNoZone;
+    ThreatKind    kind = ThreatKind::kNone;
+    std::uint8_t  flags = 0u;
 };
 
 static_assert(sizeof(ThreatTrack) <= 64u, "Keep ThreatTrack compact (<= 1 cache line, ~384 B/bot)");
+
+inline bool track_has_raw_pos(const ThreatTrack& t) noexcept {
+    return (t.raw_z_i != kNoRawZ) || (t.raw_x != 0.0f) || (t.raw_y != 0.0f);
+}
+
+inline V3 track_raw_pos(const ThreatTrack& t) noexcept {
+    if (!track_has_raw_pos(t)) return t.pos;
+    const float rz = (t.raw_z_i != kNoRawZ) ? static_cast<float>(t.raw_z_i) : t.pos.z;
+    return V3{t.raw_x, t.raw_y, rz};
+}
 
 struct ThreatCueIn {
     ThreatKind   kind = ThreatKind::kNone;
     V3           pos{};
     bool         has_raw_pos = false;
-    V3           raw_pos{};  // optional unblurred source pos for raw-to-raw 120 u footstep latching
+    V3           raw_pos{};  // optional unblurred source pos for raw-to-raw 120 u footstep latching & ally-hit victim pos
     float        vel_x = 0.0f;
     float        vel_y = 0.0f;
     std::int16_t subject_ent = -1;
@@ -229,8 +262,11 @@ struct ThreatCueIn {
     bool         direct_los = false;
     bool         orient_glimpse = false;
     bool         known_camper = false;
+    bool         is_ally_hit = false;
+    bool         preserve_ally_bearing = false; // keep active <500 ms kFlagAllyHit glance_pt when death skull merges
     bool         preserve_damage_blur = false;  // block kFootstep/kGunfire from overwriting kDamage pos within 1600 ms
     float        base_score = 0.0f;  // 0 -> auto default for ThreatKind
+    std::uint16_t audio_rel = 0u;    // footstep/gunshot loudness rel (0 = unspecified)
 };
 
 inline float default_base_score(ThreatKind k, bool directed, bool orient_glimpse) noexcept {
@@ -404,6 +440,7 @@ struct StepIn {
     bool         moving_in_transit = false;
     float        vel_x = 0.0f;
     float        vel_y = 0.0f;
+    float        close_rel_scale = 1.0f;  // bothear::effective_close_rel_scale (0.80x holders .. 1.25x rushers)
 };
 
 enum class AttnChannel : std::uint8_t {
@@ -419,12 +456,21 @@ struct StepOut {
     ThreatKind   focus_kind = ThreatKind::kNone;
     std::uint8_t focus_zone = kNoZone;
     V3           focus_pt{};
+    V3           focus_raw_pos{};              // Honest unprojected raw source pos (victim_pos for ally-hit)
+    bool         has_focus_raw_pos = false;    // True when focus_raw_pos came from stored raw coords
     bool         want_pre_ads = false;
     bool         has_near_doorframe_pt = false;
     V3           near_doorframe_pt{};
-    bool         override_lost_look = false;   // P0/whiz overrides lost.look when !target_visible && no_trace>400
+    bool         override_lost_look = false;   // P0/whiz/audio-refreshed overrides lost.look when !target_visible && no_trace>400
     float        top_score = 0.0f;
     int          active_slots = 0;
+    std::uint32_t focus_change_seq = 0u;       // WS3.1: monotonic bump on track switch, fresh audio/dmg/whiz refresh, or >96 u shift
+    std::int32_t focus_age_ms = 0;             // WS3.1: ms since winning focus track was last updated
+    std::int16_t focus_subject_ent = -1;       // WS3.1: subject_ent of winning focus track
+    bool         focus_audio_refreshed = false;// WS3.1: true when kVanished was refreshed by fresh audio <= 2000 ms
+    bool         focus_is_ally_hit = false;    // true when winning track carries kFlagAllyHit
+    std::uint16_t focus_audio_rel = 0u;        // WS3: winning track loudness rel (0 = unspecified)
+    bool         close_footstep_sprint_drop = false;  // WS3: fresh close footstep (rel >= 150, <1.5 s) -> drop sprint
 
     // 120-180 ms human post-kill transfer
     bool         compress_kill_tail = false;
@@ -539,10 +585,20 @@ public:
             if ((t.flags & kFlagActive) == 0u) continue;
             const float mrdx = t.raw_x - in_raw.x;
             const float mrdy = t.raw_y - in_raw.y;
+            const float t_raw_z = (t.raw_z_i != kNoRawZ) ? static_cast<float>(t.raw_z_i) : t.pos.z;
             const bool same_ent = (cue.subject_ent >= 0 && t.subject_ent == cue.subject_ent);
-            const bool near_pos = ((mrdx * mrdx + mrdy * mrdy <= (kMergeDistU * kMergeDistU)) ||
-                                   (flat_dist_sq(t.pos, cue.pos) <= (kMergeDistU * kMergeDistU))) &&
-                                  (std::fabs(t.pos.z - cue.pos.z) <= kMergeMaxDzU);
+            const bool near_raw =
+                (mrdx * mrdx + mrdy * mrdy <= (kMergeDistU * kMergeDistU)) &&
+#ifdef FORESIGHT_MUTANT_NO_RAW_Z_MERGE
+                (std::fabs(t.pos.z - cue.pos.z) <= kMergeMaxDzU);
+            (void)t_raw_z;
+#else
+                (std::fabs(t_raw_z - in_raw.z) <= kMergeMaxDzU);
+#endif
+            const bool near_blur =
+                (flat_dist_sq(t.pos, cue.pos) <= (kMergeDistU * kMergeDistU)) &&
+                (std::fabs(t.pos.z - cue.pos.z) <= kMergeMaxDzU);
+            const bool near_pos = near_raw || near_blur;
             const bool same_portal = (cue.portal_zone != kNoZone && t.portal_zone == cue.portal_zone &&
                                       cue.zone_id != kNoZone && t.zone_id == cue.zone_id);
             if (same_ent || near_pos || same_portal) {
@@ -553,11 +609,22 @@ public:
 #endif
         if (merge_idx >= 0) {
             ThreatTrack& t = bs.tracks[static_cast<std::size_t>(merge_idx)];
+            // Never rewind last_seen_ms/pos backward or inflate score on an older out-of-order cue_ms.
+            if (now_ms < t.last_seen_ms) {
+                return;
+            }
             const bool keep_dmg_pos =
                 cue.preserve_damage_blur &&
                 (t.kind == ThreatKind::kDamage) &&
                 (cue.kind == ThreatKind::kFootstep || cue.kind == ThreatKind::kGunfire) &&
                 (now_ms >= t.damage_blur_ms) && ((now_ms - t.damage_blur_ms) <= 1600);
+            bool keep_ally_bearing = false;
+#ifndef FORESIGHT_MUTANT_SKULL_OVERWRITES_ALLY_BEARING
+            keep_ally_bearing =
+                cue.preserve_ally_bearing &&
+                ((t.flags & kFlagAllyHit) != 0u) &&
+                (now_ms >= t.last_seen_ms) && ((now_ms - t.last_seen_ms) <= 500);
+#endif
             const bool newly_directed = cue.directed_at_me && ((t.flags & kFlagDirectedAtMe) == 0u);
             const float rdx = t.raw_x - in_raw.x;
             const float rdy = t.raw_y - in_raw.y;
@@ -579,34 +646,70 @@ public:
                 (in_base < t.base_score * 1.15f) && !newly_directed;
 #endif
 #ifndef FORESIGHT_MUTANT_AUDIO_ERASES_DMG_BLUR
-            if (!keep_dmg_pos && !latch_footstep) {
+            if (!keep_dmg_pos && !latch_footstep && !keep_ally_bearing) {
                 t.pos = cue.pos;
                 t.raw_x = in_raw.x;
                 t.raw_y = in_raw.y;
-                if (cue.kind == ThreatKind::kFootstep) ++t.latch_seq;
+                t.raw_z_i = (cue.has_raw_pos && finite3(cue.raw_pos)) ? pack_raw_z_i16(cue.raw_pos.z) : kNoRawZ;
+                if (cue.kind == ThreatKind::kFootstep) {
+                    t.latch_seq = (t.latch_seq < 255u) ? static_cast<std::uint8_t>(t.latch_seq + 1u)
+                                                       : static_cast<std::uint8_t>(1u);
+                }
+            } else if (keep_ally_bearing && cue.has_raw_pos && finite3(cue.raw_pos)) {
+                t.raw_x = in_raw.x;
+                t.raw_y = in_raw.y;
+                t.raw_z_i = pack_raw_z_i16(cue.raw_pos.z);
             }
 #else
             (void)keep_dmg_pos;
-            if (!latch_footstep) {
+            if (!latch_footstep && !keep_ally_bearing) {
                 t.pos = cue.pos;
                 t.raw_x = in_raw.x;
                 t.raw_y = in_raw.y;
-                if (cue.kind == ThreatKind::kFootstep) ++t.latch_seq;
+                t.raw_z_i = (cue.has_raw_pos && finite3(cue.raw_pos)) ? pack_raw_z_i16(cue.raw_pos.z) : kNoRawZ;
+                if (cue.kind == ThreatKind::kFootstep) {
+                    t.latch_seq = (t.latch_seq < 255u) ? static_cast<std::uint8_t>(t.latch_seq + 1u)
+                                                       : static_cast<std::uint8_t>(1u);
+                }
             }
 #endif
             if (cue.kind == ThreatKind::kDamage) {
                 t.damage_blur_ms = now_ms;
+                t.audio_refresh_ms = now_ms;
+            } else if (cue.kind == ThreatKind::kVanished) {
+                t.vanished_ms = now_ms;
+                t.flags &= static_cast<std::uint8_t>(~kFlagAudioRefreshed);
+            } else if (t.kind == ThreatKind::kVanished &&
+                       (cue.kind == ThreatKind::kGunfire || cue.kind == ThreatKind::kFootstep) &&
+                       (now_ms - t.vanished_ms) > 300) {
+                // WS3.1 (Sanctuary Altar fix): fresh audio >300 ms after vanish clears stale velocity,
+                // updates position/zone, and stamps kFlagAudioRefreshed so step() routes via kP1Ear!
+                t.vel_x_i = 0;
+                t.vel_y_i = 0;
+                t.flags |= kFlagAudioRefreshed;
+                t.audio_refresh_ms = now_ms;
+            } else if (cue.kind == ThreatKind::kWhiz ||
+                       (!latch_footstep &&
+                        (cue.kind == ThreatKind::kGunfire || cue.kind == ThreatKind::kFootstep))) {
+                t.audio_refresh_ms = now_ms;
             }
             if (cue.vel_x * cue.vel_x + cue.vel_y * cue.vel_y > 1.0f || cue.kind == ThreatKind::kVanished) {
-                t.vel_x = cue.vel_x;
-                t.vel_y = cue.vel_y;
+                t.vel_x_i = pack_vel_i16(cue.vel_x);
+                t.vel_y_i = pack_vel_i16(cue.vel_y);
             }
             t.last_seen_ms = now_ms;
             t.pause_used_ms = 0;
             t.clear_seen_ms = 0;
             t.buddy_glance_ms = 0;
-            if (cue.subject_ent >= 0) t.subject_ent = cue.subject_ent;
-            if (!latch_footstep && cue.zone_id != kNoZone) t.zone_id = cue.zone_id;
+            if (cue.audio_rel > 0u) {
+                if (latch_footstep) {
+                    if (cue.audio_rel > t.audio_rel) t.audio_rel = cue.audio_rel;
+                } else {
+                    t.audio_rel = cue.audio_rel;
+                }
+            }
+            if (cue.subject_ent >= 0) t.subject_ent = pack_subject_ent(cue.subject_ent);
+            if (!latch_footstep && !keep_ally_bearing && cue.zone_id != kNoZone) t.zone_id = cue.zone_id;
             if (cue.portal_zone != kNoZone) t.portal_zone = cue.portal_zone;
             // Higher-severity kind wins (kDamage < kWhiz < kVanished < kFootstep < kGunfire)
             if (static_cast<std::uint8_t>(cue.kind) < static_cast<std::uint8_t>(t.kind)) {
@@ -615,6 +718,11 @@ public:
             if (cue.directed_at_me) t.flags |= kFlagDirectedAtMe;
             if (cue.direct_los) t.flags |= kFlagDirectLos;
             if (cue.known_camper) t.flags |= kFlagKnownCamper;
+            if (cue.is_ally_hit) {
+                t.flags |= kFlagAllyHit;
+            } else if (cue.kind == ThreatKind::kDamage || cue.kind == ThreatKind::kWhiz) {
+                t.flags &= static_cast<std::uint8_t>(~kFlagAllyHit);
+            }
             if (!cue.orient_glimpse) t.flags &= static_cast<std::uint8_t>(~kFlagOrientGlimpse);
             t.flags &= static_cast<std::uint8_t>(~kFlagBuddyDiscounted);
             t.base_score = clampf(std::max(t.base_score, in_base) + 4.0f, 10.0f, 100.0f);
@@ -651,15 +759,22 @@ public:
         nt.pos = cue.pos;
         nt.raw_x = in_raw.x;
         nt.raw_y = in_raw.y;
-        nt.vel_x = cue.vel_x;
-        nt.vel_y = cue.vel_y;
+        nt.raw_z_i = (cue.has_raw_pos && finite3(cue.raw_pos)) ? pack_raw_z_i16(cue.raw_pos.z) : kNoRawZ;
+        nt.vel_x_i = pack_vel_i16(cue.vel_x);
+        nt.vel_y_i = pack_vel_i16(cue.vel_y);
         nt.last_seen_ms = now_ms;
         nt.damage_blur_ms = (cue.kind == ThreatKind::kDamage) ? now_ms : -100000;
+        nt.vanished_ms = (cue.kind == ThreatKind::kVanished) ? now_ms : -100000;
+        nt.audio_refresh_ms = (cue.kind == ThreatKind::kDamage || cue.kind == ThreatKind::kWhiz ||
+                               cue.kind == ThreatKind::kGunfire || cue.kind == ThreatKind::kFootstep)
+                                  ? now_ms
+                                  : -100000;
         nt.pause_used_ms = 0;
         nt.base_score = in_base;
         nt.score = in_base;
         nt.latch_seq = 1u;
-        nt.subject_ent = cue.subject_ent;
+        nt.subject_ent = pack_subject_ent(cue.subject_ent);
+        nt.audio_rel = cue.audio_rel;
         nt.zone_id = cue.zone_id;
         nt.portal_zone = cue.portal_zone;
         nt.kind = cue.kind;
@@ -668,6 +783,7 @@ public:
         if (cue.direct_los) nt.flags |= kFlagDirectLos;
         if (cue.orient_glimpse) nt.flags |= kFlagOrientGlimpse;
         if (cue.known_camper) nt.flags |= kFlagKnownCamper;
+        if (cue.is_ally_hit) nt.flags |= kFlagAllyHit;
         bs.tracks[static_cast<std::size_t>(dst)] = nt;
         ++c.cues_added;
     }
@@ -784,6 +900,8 @@ public:
         float best_eff_score = -1.0f;
         int focus_idx = -1;
         float focus_eff_score = -1.0f;
+        int best_stale_preempt_idx = -1;
+        float best_stale_preempt_score = -1.0f;
         int best_non_target_idx = -1;
         float best_non_target_score = -1.0f;
         V3 best_non_target_pt{};
@@ -852,15 +970,17 @@ public:
             const bool other_target_duel = engaged && (t.subject_ent < 0 || t.subject_ent != in.target_ent);
             if (other_target_duel) {
 #ifdef FORESIGHT_MUTANT_UNLIMITED_DUEL_PAUSE
-                t.pause_used_ms += dt_ms;
+                t.pause_used_ms = static_cast<std::int16_t>(
+                    std::min<std::int32_t>(30000, static_cast<std::int32_t>(t.pause_used_ms) + dt_ms));
 #else
                 if (t.pause_used_ms < kMaxDuelPauseMs) {
-                    t.pause_used_ms = std::min(kMaxDuelPauseMs, t.pause_used_ms + dt_ms);
+                    t.pause_used_ms = static_cast<std::int16_t>(
+                        std::min<std::int32_t>(kMaxDuelPauseMs, static_cast<std::int32_t>(t.pause_used_ms) + dt_ms));
                 }
 #endif
             }
             const std::int32_t raw_age = (in.now_ms >= t.last_seen_ms) ? (in.now_ms - t.last_seen_ms) : 0;
-            const std::int32_t eff_age = std::max<std::int32_t>(0, raw_age - t.pause_used_ms);
+            const std::int32_t eff_age = std::max<std::int32_t>(0, raw_age - static_cast<std::int32_t>(t.pause_used_ms));
             const std::int32_t ttl = ttl_for_kind(t.kind);
             if (ttl <= 0 || eff_age >= ttl) {
                 t = ThreatTrack{};
@@ -947,11 +1067,20 @@ public:
                 best_eff_score = rank_sc;
                 best_idx = i;
             }
+            const float rx = track_has_raw_pos(t) ? t.raw_x : t.pos.x;
+            const float ry = track_has_raw_pos(t) ? t.raw_y : t.pos.y;
+            const float rdx = rx - in.origin.x;
+            const float rdy = ry - in.origin.y;
+            const float rd = std::sqrt(rdx * rdx + rdy * rdy);
+            const float tdot = (has_tdir && rd > 1.0f) ? ((rdx * tdir_x + rdy * tdir_y) / rd) : 1.0f;
             bool skip_rear_focus = false;
 #ifndef FORESIGHT_MUTANT_TRANSIT_STARES_BEHIND
-            if (in.moving_in_transit && has_tdir && t.kind != ThreatKind::kDamage && bd > 1.0f) {
-                const float tdot = (bdx * tdir_x + bdy * tdir_y) / bd;
-                if (tdot < -0.1736f && (raw_age > 1500 || bd > 500.0f)) {
+            if (in.moving_in_transit && has_tdir && t.kind != ThreatKind::kDamage && rd > 1.0f) {
+                bool whiz_exempt = false;
+#ifndef FORESIGHT_MUTANT_REAR_WHIZ_DROPPED_PAST_500U
+                whiz_exempt = (t.kind == ThreatKind::kWhiz && raw_age <= 1500);
+#endif
+                if (tdot < -0.1736f && (raw_age > 1500 || (!whiz_exempt && rd > 500.0f))) {
                     skip_rear_focus = true;
                 }
             }
@@ -959,6 +1088,37 @@ public:
             if (!skip_rear_focus && rank_sc > focus_eff_score) {
                 focus_eff_score = rank_sc;
                 focus_idx = i;
+            }
+            if (!skip_rear_focus &&
+                (t.kind == ThreatKind::kGunfire || ((t.flags & kFlagAllyHit) != 0u)) &&
+                (t.subject_ent < 0 || t.subject_ent != in.target_ent) &&
+                raw_age <= 1500 && t.score >= 28.0f &&
+                (direct_los || wds <= 15u)) {
+                if ((rdx * rdx + rdy * rdy) <= (720.0f * 720.0f) &&
+                    t.score > best_stale_preempt_score) {
+                    best_stale_preempt_score = t.score;
+                    best_stale_preempt_idx = i;
+                }
+            }
+            if ((!in.has_target || !in.target_visible) && !in.kill_tail_active && raw_age < 1500) {
+                const bool close_step =
+                    (t.kind == ThreatKind::kFootstep || ((t.flags & kFlagAudioRefreshed) != 0u)) &&
+                    t.audio_rel >= 150u && bd <= 2000.0f;
+                const bool fresh_whiz = (t.kind == ThreatKind::kWhiz);
+                const bool combat_audio =
+                    (t.kind == ThreatKind::kGunfire || ((t.flags & kFlagAllyHit) != 0u)) &&
+                    (direct_los || wds <= 15u);
+                const bool forward_cone = (!in.moving_in_transit || !has_tdir || tdot >= -0.1736f);
+#ifdef FORESIGHT_MUTANT_REAR_MID_GUNFIRE_DROPS_SPRINT
+                const bool close_or_mid_combat = combat_audio && (rd <= 650.0f);
+                (void)forward_cone;
+#else
+                const bool close_or_mid_combat =
+                    combat_audio && ((rd <= 450.0f) || (rd <= 650.0f && forward_cone));
+#endif
+                if (close_step || fresh_whiz || close_or_mid_combat) {
+                    out.close_footstep_sprint_drop = true;
+                }
             }
             if ((t.subject_ent < 0 || t.subject_ent != in.target_ent) &&
                 t.score >= kPostKillTransferMinScore && t.score > best_non_target_score) {
@@ -1008,39 +1168,111 @@ public:
         }
 
         // Primary slate feed into AttentionFocus (P0/P1/P4) when not actively shooting a live target,
-        // OR when !target_visible && target_no_trace_ms > 400 and a higher-ranked P0/whiz/flank threat is live.
+        // OR when !target_visible && target_no_trace_ms > 400 and a higher-ranked P0/whiz/audio-refreshed/flank
+        // or stale-lost (>1000 ms) viable mid-range gunfire/ally-hit threat is live.
         if (focus_idx >= 0) {
-            const ThreatTrack& top = bs.tracks[static_cast<std::size_t>(focus_idx)];
-            out.top_score = top.score;
             const bool lost_target_window = in.has_target && !in.target_visible && (in.target_no_trace_ms > 400);
+            auto eval_track_preempt = [&](const ThreatTrack& tr, bool& out_fresh_ref) noexcept -> bool {
+                out_fresh_ref = ((tr.flags & kFlagAudioRefreshed) != 0u) &&
+                                (in.now_ms >= tr.audio_refresh_ms) &&
+                                ((in.now_ms - tr.audio_refresh_ms) <= 2000);
+                const float rel_scale = (in.close_rel_scale > 0.1f) ? in.close_rel_scale : 1.0f;
+                const std::int32_t tr_age_ms = std::max<std::int32_t>(0, in.now_ms - tr.last_seen_ms);
+                const bool footstep_has_rel = (tr.kind == ThreatKind::kFootstep && tr.audio_rel > 0u);
+                const bool loud_footstep_preempt =
+                    footstep_has_rel && (in.target_no_trace_ms > 800) && (tr_age_ms < 1500) &&
+                    (static_cast<float>(tr.audio_rel) >= 200.0f * rel_scale);
+                const bool other_flank_preempt =
+                    !footstep_has_rel &&
+                    ((tr.subject_ent < 0 || tr.subject_ent != in.target_ent) && tr.score >= 65.0f);
+                const std::uint16_t tr_wds = (in.my_zone != kNoZone && tr.zone_id != kNoZone)
+                                                 ? static_cast<std::uint16_t>(walk_time_ds(in.my_zone, tr.zone_id))
+                                                 : kWalkUnreachable;
+                const float tr_vf = (in.my_zone != kNoZone && tr.zone_id != kNoZone)
+                                        ? static_cast<float>(vis_frac(in.my_zone, tr.zone_id))
+                                        : 0.0f;
+                const bool tr_direct_los = ((tr.flags & kFlagDirectLos) != 0u) || (tr_vf >= 0.45f) || (tr_wds == 0u);
+                const float tr_rx = (tr.raw_x != 0.0f || tr.raw_y != 0.0f) ? tr.raw_x : tr.pos.x;
+                const float tr_ry = (tr.raw_x != 0.0f || tr.raw_y != 0.0f) ? tr.raw_y : tr.pos.y;
+                const float tr_rdx = tr_rx - in.origin.x;
+                const float tr_rdy = tr_ry - in.origin.y;
+                const bool tr_in_midrange = (tr_rdx * tr_rdx + tr_rdy * tr_rdy) <= (720.0f * 720.0f);
+                const bool stale_midrange_preempt =
+                    (in.target_no_trace_ms > 1000) &&
+                    (tr.kind == ThreatKind::kGunfire || ((tr.flags & kFlagAllyHit) != 0u)) &&
+                    (tr.subject_ent < 0 || tr.subject_ent != in.target_ent) &&
+                    (tr_age_ms <= 1500) && (tr.score >= 28.0f) &&
+                    (tr_direct_los || tr_wds <= 15u) &&
+                    tr_in_midrange;
+                return (tr.kind == ThreatKind::kDamage) || (tr.kind == ThreatKind::kWhiz) ||
+                       out_fresh_ref || loud_footstep_preempt || other_flank_preempt || stale_midrange_preempt;
+            };
+
+            bool fresh_audio_refresh = false;
 #ifdef FORESIGHT_MUTANT_LOST_WINDOW_IGNORES_P0
             (void)lost_target_window;
+            (void)best_stale_preempt_idx;
+            (void)eval_track_preempt;
             const bool lost_window_preempt = false;
 #else
-            const bool lost_window_preempt =
-                lost_target_window && !in.kill_tail_active &&
-                ((top.kind == ThreatKind::kDamage) || (top.kind == ThreatKind::kWhiz) ||
-                 ((top.subject_ent < 0 || top.subject_ent != in.target_ent) && top.score >= 65.0f));
+            bool lost_window_preempt = false;
+            if (lost_target_window && !in.kill_tail_active) {
+                lost_window_preempt = eval_track_preempt(bs.tracks[static_cast<std::size_t>(focus_idx)],
+                                                         fresh_audio_refresh);
+#ifndef FORESIGHT_MUTANT_VANISHED_DROWNS_STALE_PREEMPT
+                if (!lost_window_preempt && in.target_no_trace_ms > 1000 && best_stale_preempt_idx >= 0) {
+                    focus_idx = best_stale_preempt_idx;
+                    lost_window_preempt = eval_track_preempt(bs.tracks[static_cast<std::size_t>(focus_idx)],
+                                                             fresh_audio_refresh);
+                }
+#else
+                (void)best_stale_preempt_idx;
 #endif
+            } else {
+                const ThreatTrack& cur_top = bs.tracks[static_cast<std::size_t>(focus_idx)];
+                fresh_audio_refresh = ((cur_top.flags & kFlagAudioRefreshed) != 0u) &&
+                                      (in.now_ms >= cur_top.audio_refresh_ms) &&
+                                      ((in.now_ms - cur_top.audio_refresh_ms) <= 2000);
+            }
+#endif
+            const ThreatTrack& top = bs.tracks[static_cast<std::size_t>(focus_idx)];
+            out.top_score = top.score;
             if ((!in.has_target && !in.kill_tail_active) || lost_window_preempt) {
                 out.focus_kind = top.kind;
                 out.focus_zone = top.zone_id;
                 out.focus_pt = V3{top.pos.x, top.pos.y, top.pos.z + 44.0f};
+                out.has_focus_raw_pos = track_has_raw_pos(top);
+                out.focus_raw_pos = track_raw_pos(top);
+                out.focus_age_ms = std::max<std::int32_t>(0, in.now_ms - top.last_seen_ms);
+                out.focus_subject_ent = top.subject_ent;
+                out.focus_audio_refreshed = fresh_audio_refresh;
+                out.focus_is_ally_hit = ((top.flags & kFlagAllyHit) != 0u);
+                out.focus_audio_rel = top.audio_rel;
                 if (lost_window_preempt) out.override_lost_look = true;
                 if (top.kind == ThreatKind::kDamage) {
                     out.attn_channel = AttnChannel::kP0Damage;
                     out.want_pre_ads = false;
+                } else if (fresh_audio_refresh) {
+#ifdef FORESIGHT_MUTANT_VANISHED_STAYS_P4
+                    out.attn_channel = AttnChannel::kP4Corner;
+                    out.want_pre_ads = in.weapon_allows_ads && (top.score >= kNearPreAdsMinScore);
+#else
+                    out.attn_channel = AttnChannel::kP1Ear;
+                    out.want_pre_ads = in.weapon_allows_ads && (top.score >= 60.0f);
+#endif
                 } else if (top.kind == ThreatKind::kVanished) {
                     out.attn_channel = AttnChannel::kP4Corner;
                     out.want_pre_ads = in.weapon_allows_ads && (top.score >= kNearPreAdsMinScore);
                     // Vanished-in-doorway interior pie along last velocity vector
-                    const float vsq = top.vel_x * top.vel_x + top.vel_y * top.vel_y;
+                    const float tvx = static_cast<float>(top.vel_x_i);
+                    const float tvy = static_cast<float>(top.vel_y_i);
+                    const float vsq = tvx * tvx + tvy * tvy;
                     if (vsq > 1600.0f) {  // >= 40 u/s
                         const float vlen = std::sqrt(vsq);
                         const float lead = std::min(80.0f, vlen * 0.45f);
                         out.focus_pt = V3{
-                            top.pos.x + (top.vel_x / vlen) * lead,
-                            top.pos.y + (top.vel_y / vlen) * lead,
+                            top.pos.x + (tvx / vlen) * lead,
+                            top.pos.y + (tvy / vlen) * lead,
                             top.pos.z + 46.0f,
                         };
                     }
@@ -1049,8 +1281,21 @@ public:
                     out.want_pre_ads = in.weapon_allows_ads &&
                                        (top.kind == ThreatKind::kWhiz || top.score >= 60.0f);
                 }
+                const bool focus_changed =
+                    !bs.has_last_focus ||
+                    (focus_idx != bs.last_focus_idx) ||
+                    (top.audio_refresh_ms != bs.last_focus_refresh_ms) ||
+                    (flat_dist_sq(out.focus_pt, bs.last_focus_pt) > (96.0f * 96.0f));
+                if (focus_changed) {
+                    ++bs.focus_change_seq;
+                    bs.has_last_focus = true;
+                    bs.last_focus_idx = focus_idx;
+                    bs.last_focus_refresh_ms = top.audio_refresh_ms;
+                    bs.last_focus_pt = out.focus_pt;
+                }
             }
         }
+        out.focus_change_seq = bs.focus_change_seq;
 
         // 3. — Dual-Distance Immediate Route Foresight (300 u Far + 140 u Near, 0 raycasts!)
         if (!in.horizons.valid || active_n == 0) {
@@ -1207,13 +1452,15 @@ public:
                         out.focus_kind = nt.kind;
                         out.focus_zone = nt.zone_id;
                         if (nt.kind == ThreatKind::kVanished) {
-                            const float vsq = nt.vel_x * nt.vel_x + nt.vel_y * nt.vel_y;
+                            const float nvx = static_cast<float>(nt.vel_x_i);
+                            const float nvy = static_cast<float>(nt.vel_y_i);
+                            const float vsq = nvx * nvx + nvy * nvy;
                             if (vsq > 1600.0f) {
                                 const float vlen = std::sqrt(vsq);
                                 const float lead = std::min(80.0f, vlen * 0.45f);
                                 out.focus_pt = V3{
-                                    nt.pos.x + (nt.vel_x / vlen) * lead,
-                                    nt.pos.y + (nt.vel_y / vlen) * lead,
+                                    nt.pos.x + (nvx / vlen) * lead,
+                                    nt.pos.y + (nvy / vlen) * lead,
                                     nt.pos.z + 46.0f,
                                 };
                             } else {
@@ -1318,6 +1565,11 @@ private:
         std::int32_t sandwich_cd_until_ms = 0;
         std::int32_t readiness_start_ms = 0;
         std::int32_t readiness_cd_until_ms = 0;
+        std::uint32_t focus_change_seq = 0u;
+        int last_focus_idx = -1;
+        std::int32_t last_focus_refresh_ms = -100000;
+        V3 last_focus_pt{};
+        bool has_last_focus = false;
     };
     std::array<BotState, static_cast<std::size_t>(kMaxBots)> bots_{};
 };

@@ -443,9 +443,18 @@ struct HostIniConfig {
     std::string queue_state;
     bool playtest_feedback = false;
     fs::path blackbox_keep_dir;
+    fs::path reports_dir;
 };
 
 inline HostIniConfig parse_host_ini_config(const std::map<std::string, std::string>& kv) {
+    auto unquote_path = [](const std::string& s) -> fs::path {
+        std::string raw = s;
+        if (raw.size() >= 2 &&
+            ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '\'' && raw.back() == '\''))) {
+            raw = raw.substr(1, raw.size() - 2);
+        }
+        return raw.empty() ? fs::path{} : fs::path(raw);
+    };
     HostIniConfig cfg;
     if (auto it = kv.find("queue_state"); it != kv.end()) {
         cfg.queue_state = it->second;
@@ -454,12 +463,10 @@ inline HostIniConfig parse_host_ini_config(const std::map<std::string, std::stri
         cfg.playtest_feedback = parse_ini_truthy(it->second);
     }
     if (auto it = kv.find("blackbox_keep_dir"); it != kv.end() && !it->second.empty()) {
-        std::string raw = it->second;
-        if (raw.size() >= 2 &&
-            ((raw.front() == '"' && raw.back() == '"') || (raw.front() == '\'' && raw.back() == '\''))) {
-            raw = raw.substr(1, raw.size() - 2);
-        }
-        if (!raw.empty()) cfg.blackbox_keep_dir = fs::path(raw);
+        cfg.blackbox_keep_dir = unquote_path(it->second);
+    }
+    if (auto it = kv.find("reports_dir"); it != kv.end() && !it->second.empty()) {
+        cfg.reports_dir = unquote_path(it->second);
     }
     return cfg;
 }
@@ -869,7 +876,8 @@ inline std::string quote_win_arg(const std::string& a) {
 }
 
 inline bool spawn_hidden(const std::vector<std::string>& argv, const fs::path& cwd,
-                         HANDLE job_handle, uint32_t* out_pid, std::string* err) {
+                         HANDLE job_handle, uint32_t* out_pid, std::string* err,
+                         DWORD extra_flags = 0) {
     if (argv.empty()) {
         if (err) *err = "empty argv";
         return false;
@@ -887,7 +895,8 @@ inline bool spawn_hidden(const std::vector<std::string>& argv, const fs::path& c
     si.dwFlags = STARTF_USESHOWWINDOW;
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi = {};
-    const DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | (job_handle ? CREATE_SUSPENDED : 0);
+    const DWORD flags = CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | extra_flags |
+                        (job_handle ? CREATE_SUSPENDED : 0);
     const std::string cwd_s = cwd.string();
     if (!CreateProcessA(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, flags,
                         nullptr, cwd_s.empty() ? nullptr : cwd_s.c_str(), &si, &pi)) {

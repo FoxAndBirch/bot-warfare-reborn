@@ -271,10 +271,11 @@ lobby_team_plan( view, settings )
     plan.path = "none";
     plan.unassignedOnly = false;
     if ( !settings.teambased ) return plan;
-    // Infected owns all allies->axis conversions inside stock infect.gsc; never transfer bots via custom/bias/force.
-    if ( ( isdefined( settings.gametype ) && settings.gametype == "infect" ) ||
-        ( isdefined( level.gametype ) && level.gametype == "infect" ) ||
-        getdvar( "g_gametype" ) == "infect" ) return plan;
+    // Infected and FFA Juggernaut own asymmetric team assignments inside stock infect.gsc / jugg.gsc;
+    // never transfer bots via custom/bias/force (prevents spawning extra friendly Juggernauts on allies).
+    if ( ( isdefined( settings.gametype ) && ( settings.gametype == "infect" || settings.gametype == "jugg" ) ) ||
+        ( isdefined( level.gametype ) && ( level.gametype == "infect" || level.gametype == "jugg" ) ) ||
+        getdvar( "g_gametype" ) == "infect" || getdvar( "g_gametype" ) == "jugg" ) return plan;
     axis = view.axisBots;
     allies = view.alliesBots;
     if ( !settings.botOnly )
@@ -361,12 +362,17 @@ lobby_kick_candidate()
 {
     view = lobby_snapshot();
     team = getdvar( "bots_team" );
+    gt = getdvar( "g_gametype" );
+    if ( isdefined( level.gametype ) ) gt = level.gametype;
     preferred = "axis";
-    if ( team == "axis" || team == "custom" ) preferred = "allies";
-    else if ( team == "autoassign" )
+    if ( gt != "jugg" )
     {
-        preferred = "allies";
-        if ( view.axisBots > view.alliesBots ) preferred = "axis";
+        if ( team == "axis" || team == "custom" ) preferred = "allies";
+        else if ( team == "autoassign" )
+        {
+            preferred = "allies";
+            if ( view.axisBots > view.alliesBots ) preferred = "axis";
+        }
     }
     index = lobby_kick_index( view.records, preferred );
     if ( index >= 0 ) return view.records[ index ].actor;
@@ -806,9 +812,15 @@ lobby_manual_kick( state, view, settings, request )
 {
     // Select from the actual current dispatch snapshot, after the previous ACK.
     // Queuing 'kick all' never captures the same still-connected bot repeatedly.
+    gt = getdvar( "g_gametype" );
+    if ( isdefined( level.gametype ) ) gt = level.gametype;
+    if ( isdefined( settings.gametype ) ) gt = settings.gametype;
     preferred = "axis";
-    if ( settings.team == "axis" || settings.team == "custom" ) preferred = "allies";
-    else if ( settings.team == "autoassign" && view.axisBots <= view.alliesBots ) preferred = "allies";
+    if ( gt != "jugg" )
+    {
+        if ( settings.team == "axis" || settings.team == "custom" ) preferred = "allies";
+        else if ( settings.team == "autoassign" && view.axisBots <= view.alliesBots ) preferred = "allies";
+    }
     index = lobby_kick_index( view.records, preferred );
     if ( index < 0 )
     {

@@ -58,7 +58,16 @@ constexpr float kMaxDistU = 700.0f;
 constexpr float kMovingUps = 35.0f;            // flat; the planner's moving_any
 constexpr float kWalkConeDeg = 80.0f;
 constexpr float kSprintConeDeg = 30.0f;        // Narrower cone while sprinting so glances do not break sprint
-constexpr float kChestZ = 50.0f;               // above the doorway's floor, as query_preaim
+constexpr float kChestZ = 50.0f;               // Legacy fallback (replaced by stance-matched eye_offset_z)
+constexpr float kDefaultEyeOffsetZ = 60.0f;    // Default standing eye height above doorway floor
+
+constexpr float kCrossLaneMinGameSense = 65.0f;
+constexpr float kCrossLaneMinDeg = 35.0f;
+constexpr float kCrossLaneMaxDeg = 75.0f;
+constexpr std::int32_t kCrossLaneGlanceMinMs = 450;
+constexpr std::int32_t kCrossLaneGlanceMaxMs = 700;
+constexpr std::int32_t kCrossLaneCdMinMs = 4000;
+constexpr std::int32_t kCrossLaneCdMaxMs = 8000;
 
 constexpr std::int32_t kGlanceMinMs = 350;
 constexpr std::int32_t kGlanceMaxMs = 600;
@@ -169,6 +178,9 @@ struct In {
     bool style_enabled = false;
     botstyle::TacticalPosStyleSlice style{};
     float habits_0_100 = 50.0f;
+    // Phase B §3.2: stance-matched eye height & T-junction / cross-lane choke check for higher game_sense
+    float eye_offset_z = kDefaultEyeOffsetZ;
+    float game_sense_0_100 = 50.0f;
 };
 
 inline bool effective_checks_rooms(const In& in) noexcept {
@@ -254,7 +266,8 @@ public:
             s.search_ms = in.now_ms + kSearchMs;
             std::uint8_t room = kNoZone;
             V3 pt{};
-            if (!find(g, w, s, in, speed, &room, &pt, c)) return false;
+            bool is_cross_lane = false;
+            if (!find(g, w, s, in, speed, &room, &pt, &is_cross_lane, c)) return false;
 #ifndef ROOMCHECK_MUTANT_NO_WALL_CHECK
             if (on && !clear_of_wall(pt)) {
                 ++c.wall;
@@ -265,7 +278,12 @@ public:
 #endif
             s.looking = true;
             s.pt = pt;
-            s.until_ms = in.now_ms + roll(s, kGlanceMinMs, kGlanceMaxMs);
+            if (is_cross_lane) {
+                s.until_ms = in.now_ms + roll(s, kCrossLaneGlanceMinMs, kCrossLaneGlanceMaxMs);
+                s.cross_lane_next_ms = in.now_ms + roll(s, kCrossLaneCdMinMs, kCrossLaneCdMaxMs);
+            } else {
+                s.until_ms = in.now_ms + roll(s, kGlanceMinMs, kGlanceMaxMs);
+            }
             remember(s, room, in.now_ms);
             ++c.could;
             if (on) ++c.started;
@@ -302,6 +320,7 @@ private:
         std::int32_t until_ms = 0;
         std::int32_t next_ms = -2147483647;   // no new glance before this
         std::int32_t search_ms = -2147483647;
+        std::int32_t cross_lane_next_ms = -2147483647;
         std::array<std::uint8_t, kCheckedSlots> rooms{};
         std::array<std::int32_t, kCheckedSlots> rooms_ms{};
         std::size_t room_at = 0u;
@@ -377,25 +396,79 @@ private:
     }
 
     // The doorway in reach whose room has the most expected enemies, of those worth a look.
+    // Falls back to an open T-junction / cross-lane choke (35-75 deg off travel, hipfire, 4-8 s cooldown)
+    // for higher-game_sense bots while preserving is_safe_room and all doorway guards.
     template <class Graph>
     static bool find(const Graph& g, const World& w, const Slot& s, const In& in, float speed, std::uint8_t* room,
-                     V3* pt, Counters& c) noexcept {
+                     V3* pt, bool* is_cross_lane, Counters& c) noexcept {
+        *is_cross_lane = false;
         if (!w.expected || in.my_zone >= w.zones) return false;
         const auto exits = g.exit_slice(in.my_zone);
+#ifdef ROOMCHECK_MUTANT_HARDCODED_CHEST_50
+        const float eye_off_z = kChestZ;
+#else
+        const float raw_eye = std::isfinite(in.eye_offset_z) ? in.eye_offset_z : kDefaultEyeOffsetZ;
+        const float eye_off_z = (raw_eye < 11.0f) ? 11.0f : (raw_eye > 64.0f ? 64.0f : raw_eye);
+#endif
         bool found = false;
         bool left_out_safe = false;
         float best = 0.0f;
+
+        bool found_cross = false;
+        float best_cross = 0.0f;
+        std::uint8_t cross_room = kNoZone;
+        V3 cross_pt{};
+        const bool allow_cross =
+#ifdef ROOMCHECK_MUTANT_NO_TJUNCTION_CHECK
+            false;
+#else
+            !in.sprinting && (in.game_sense_0_100 >= kCrossLaneMinGameSense) &&
+            (in.now_ms >= s.cross_lane_next_ms) && (speed > 0.0f);
+#endif
+        const float cos_cross_min = std::cos(kCrossLaneMaxDeg * 3.14159265f / 180.0f);  // cos(75 deg)
+        const float cos_cross_max = std::cos(kCrossLaneMinDeg * 3.14159265f / 180.0f);  // cos(35 deg)
+
         for (std::size_t i = 0; i < exits.second; ++i) {
             const auto& ex = exits.first[i];
             const std::uint8_t z = ex.to_zone;
             if (z >= w.zones || z == in.my_zone || ex.link_kind != kWalkLink) continue;
-#ifndef ROOMCHECK_MUTANT_ANY_OPENING
-            if ((ex.flags & kDoorFlag) == 0u) continue;
-#endif
 #ifndef ROOMCHECK_MUTANT_ARTIFICIAL_CUTS
             if ((ex.flags & kArtificialFlag) != 0u) continue;
 #endif
-            const V3 p{ex.center[0], ex.center[1], ex.center[2] + kChestZ};
+            const bool is_door = (ex.flags & kDoorFlag) != 0u;
+#ifndef ROOMCHECK_MUTANT_ANY_OPENING
+            if (!is_door) {
+                if (!allow_cross) continue;
+                const V3 cp{ex.center[0], ex.center[1], ex.center[2] + eye_off_z};
+                if (!finite(cp) || !in_reach(cp, in, speed) || checked(s, z, in.now_ms)) continue;
+                const float dx = cp.x - in.origin.x;
+                const float dy = cp.y - in.origin.y;
+                const float dist = std::sqrt(dx * dx + dy * dy);
+                const float cos_off = (dx * in.vel.x + dy * in.vel.y) / (dist * speed);
+                if (cos_off < cos_cross_min || cos_off > cos_cross_max) continue;
+                const float expected = w.expected[z];
+#ifndef ROOMCHECK_MUTANT_LOOKS_AT_EMPTY_ROOMS
+                if (!(expected >= kMinExpected)) continue;
+#endif
+                if (found_cross && expected <= best_cross) continue;
+                if (is_safe_room(g, w, z)) {
+                    left_out_safe = true;
+                    continue;
+                }
+                found_cross = true;
+                best_cross = expected;
+                cross_room = z;
+                cross_pt = cp;
+                continue;
+            }
+#else
+            (void)is_door;
+            (void)allow_cross;
+            (void)best_cross;
+            (void)cos_cross_min;
+            (void)cos_cross_max;
+#endif
+            const V3 p{ex.center[0], ex.center[1], ex.center[2] + eye_off_z};
             if (!finite(p) || !in_reach(p, in, speed) || checked(s, z, in.now_ms)) continue;
             const float expected = w.expected[z];
 #ifndef ROOMCHECK_MUTANT_LOOKS_AT_EMPTY_ROOMS
@@ -411,8 +484,19 @@ private:
             *room = z;
             *pt = p;
         }
+        if (found) {
+            if (left_out_safe) ++c.safe;
+            return true;
+        }
+        if (found_cross) {
+            *room = cross_room;
+            *pt = cross_pt;
+            *is_cross_lane = true;
+            if (left_out_safe) ++c.safe;
+            return true;
+        }
         if (left_out_safe) ++c.safe;
-        return found;
+        return false;
     }
 
     std::array<Slot, static_cast<std::size_t>(kMaxBots)> slots_{};

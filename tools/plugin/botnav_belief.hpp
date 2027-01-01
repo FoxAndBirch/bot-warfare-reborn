@@ -853,6 +853,10 @@ public:
         }
     }
 
+    std::uint8_t round_spawn_origin(int ctx) const noexcept {
+        return (ctx >= 0 && ctx < 2) ? round_spawn_origin_[static_cast<std::size_t>(ctx)] : kNoZone;
+    }
+
     // Public fixed-spawn round-start opposing-spawn prior.
     // Concentrates 85% initial belief mass on public opposing spawn zones + 15% on 1-hop exits for every
     // tracked living enemy in team_ctx (0=axis, 1=allies), and caches the kernel for ~8 s so staggered
@@ -3811,6 +3815,24 @@ PreaimQuery BeliefEngine::query_preaim(int bot_ent, std::uint8_t my_zone, std::i
         return ((dx * tdir_x + dy * tdir_y) / d) >= min_travel_dot;
 #endif
     };
+    // WS2.2 eye-height overhead reject & <= 30 deg clamp for mid-range 2nd-story windows.
+    auto check_and_clamp_preaim_pitch = [&](Vec3f& aim_pt) noexcept -> bool {
+        const float eye_z = obs.z + 56.0f;
+        const float dx = aim_pt.x - obs.x;
+        const float dy = aim_pt.y - obs.y;
+        const float flat_d = std::sqrt(dx * dx + dy * dy);
+        const float dz = aim_pt.z - eye_z;
+        constexpr float kTan42Deg = 0.90040404f;
+        constexpr float kTan30Deg = 0.57735027f;
+        if ((flat_d < 110.0f && dz > 64.0f) || (flat_d > 1.0f ? (dz > flat_d * kTan42Deg) : (dz > 64.0f))) {
+            return false;
+        }
+        if (flat_d > 1.0f) {
+            const float max_z = eye_z + flat_d * kTan30Deg;
+            if (aim_pt.z > max_z) aim_pt.z = max_z;
+        }
+        return true;
+    };
 
     float best_score = 0.0f;
     std::uint8_t best_z = kNoZone;
@@ -3829,7 +3851,7 @@ PreaimQuery BeliefEngine::query_preaim(int bot_ent, std::uint8_t my_zone, std::i
         bool cand_from_v = false;
         std::uint32_t cand_v_idx = 0u;
         resolve_aim(static_cast<std::uint8_t>(z), false, cand_aim, cand_from_v, cand_v_idx);
-        if (!passes_cone(cand_aim)) continue;
+        if (!passes_cone(cand_aim) || !check_and_clamp_preaim_pitch(cand_aim)) continue;
         best_score = score;
         best_z = static_cast<std::uint8_t>(z);
         best_from_vantage = cand_from_v;
@@ -3850,7 +3872,7 @@ PreaimQuery BeliefEngine::query_preaim(int bot_ent, std::uint8_t my_zone, std::i
             bool cand_from_v = false;
             std::uint32_t cand_v_idx = 0u;
             resolve_aim(static_cast<std::uint8_t>(fz), true, cand_aim, cand_from_v, cand_v_idx);
-            if (!passes_cone(cand_aim)) continue;
+            if (!passes_cone(cand_aim) || !check_and_clamp_preaim_pitch(cand_aim)) continue;
             best_score = score;
             best_z = static_cast<std::uint8_t>(fz);
             best_from_vantage = cand_from_v;

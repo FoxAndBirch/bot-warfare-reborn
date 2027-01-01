@@ -630,11 +630,15 @@ diff_make_spec( name, label, band, r, a, h, g, st, calm, ntilts, sway, unc_ros, 
 	s.whiskey_sway = sway;
 	s.unc_roster = unc_ros;
 	s.unfair_override = unfair_ov;
-	s.ready_react_ms = int( diff_clamp( diff_curve3( r, 415.0, 270.0, 175.0 ), 170.0, 800.0 ) + 0.5 );
+	s.ready_react_ms = int( diff_clamp( diff_curve3( r, 415.0, 270.0, 123.0 ), 123.0, 800.0 ) + 0.5 );
 	if ( unfair_ov ) s.ready_react_ms = 50;
-	// v2.2 reaction-time polish baseline vision fields (mirrors botnav_skill_sheet.hpp; Regular=50 locks at 580/270 ms, 3000, 0.55, 3350, 5000).
-	s.init_react_ms = int( diff_clamp( diff_curve3( r, 910.0, 580.0, 175.0 ), 100.0, 1500.0 ) + 0.5 );
+	// v3.2 tick-aligned baseline vision/aim fields (mirrors botnav_skill_sheet.hpp; Regular=50 locks at 580/270 ms, 0.30/0.50 s, 3000, 0.55, 3350, 5000).
+	s.init_react_ms = int( diff_clamp( diff_curve3( r, 910.0, 580.0, 145.0 ), 100.0, 1500.0 ) + 0.5 );
 	if ( unfair_ov ) s.init_react_ms = 55;
+	s.aim_time_s = diff_clamp( diff_curve3( a, 0.55, 0.30, 0.14 ), 0.05, 1.50 );
+	if ( unfair_ov ) s.aim_time_s = 0.05;
+	s.shoot_after_time_s = diff_clamp( diff_curve3( h, 0.80, 0.50, 0.20 ), 0.0, 2.50 );
+	if ( unfair_ov ) s.shoot_after_time_s = 0.0;
 	s.remember_ms = int( diff_clamp( diff_curve3( g, 1400.0, 3000.0, 6500.0 ), 800.0, 10000.0 ) + 0.5 );
 	s.fov_cos = diff_clamp( diff_curve3( g, 0.65, 0.55, 0.42 ), 0.25, 0.85 );
 	s.dist_start_u = int( diff_clamp( diff_curve3( g, 1400.0, 3350.0, 9000.0 ), 800.0, 15000.0 ) + 0.5 );
@@ -1384,6 +1388,8 @@ diff_stamp_v32_vision()
 	self bot_skill_set( "fov", prof.fov_cos );
 	self bot_skill_set( "dist_start", prof.dist_start_u );
 	self bot_skill_set( "dist_max", prof.dist_max_u );
+	self bot_skill_set( "aim_time", prof.aim_time_s );
+	self bot_skill_set( "shoot_after_time", prof.shoot_after_time_s );
 }
 
 diff_stamp()

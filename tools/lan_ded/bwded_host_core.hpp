@@ -25,7 +25,11 @@ struct SessionRequest {
     bool playtest_feedback = false;
     int owner_name_share_pct = kDefaultOwnerNameSharePct;
     std::map<std::string, std::string> bot_dvars;
-    std::vector<std::string> lobby_bots;  // ordered "name|tier|rank|prestige" entries from lobby
+    std::vector<std::string> lobby_bots;  // ordered 8-field "name|tier|rank|prestige|trow|irow|arch|clan"
+    uint32_t lobby_seed = 0;              // Match-1 seed for both Auto and Locked chemistry Spotlight sync
+    int lobby_chem_roll = -1;             // 0..4 ONLY when Auto (-1) mode; -1 when locked
+    std::string lobby_chem_map;           // map used for Match-1 chemistry/seed preview
+    std::string lobby_chem_gt;            // gametype used for Match-1 chemistry/seed preview
 };
 
 inline constexpr const char* kHoldScriptName = "bwded_hold.gsc";
@@ -70,8 +74,9 @@ struct SessionLayout {
     fs::path logs_keep_root;// storage/iw5/bwded-logs/
     fs::path glog_path;     // storage/iw5/<glog_name>
     fs::path mod_glog_path; // storage/iw5/<fs_game>/<glog_name> (empty when vanilla)
-    fs::path trace_dir;     // storage/iw5/bwded/trace_<port>/ (only created when playtest_feedback=true)
-    std::string glog_name;  // "bwded_<port>.log"
+    fs::path trace_dir;           // storage/iw5/bwded/trace_<port>/ (only created when playtest_feedback=true)
+    fs::path pending_reports_dir; // storage/iw5/bwded/pending_reports/
+    std::string glog_name;        // "bwded_<port>.log"
 };
 
 inline SessionLayout make_layout(const fs::path& root, int port, const std::string& map_name,
@@ -121,6 +126,7 @@ inline SessionLayout make_layout(const fs::path& root, int port, const std::stri
         l.mod_glog_path = l.storage / fs_game / l.glog_name;
     }
     l.trace_dir = l.session_dir / ("trace_" + std::to_string(port));
+    l.pending_reports_dir = l.session_dir / "pending_reports";
     return l;
 }
 
@@ -197,29 +203,71 @@ inline size_t prune_blackbox_sessions(const fs::path& keep_root, size_t max_keep
 
 struct BlackboxArchiveResult {
     bool archived = false;
+    bool all_traces_archived = false;
     fs::path session_dir;
     size_t bbox_count = 0;
+    size_t bbox_expected = 0;
     size_t stuck_count = 0;
+    size_t stuck_expected = 0;
     size_t glog_count = 0;
+    size_t glog_expected = 0;
+    size_t failed_files = 0;
     size_t pruned_dirs = 0;
     std::string error;
 };
 
-// Before take_out() removes trace_<port>/ and bwded_<port>.log, copy closed .bbox.jsonl, .stuck.txt,
-// and bwded_<port>.log into <keep_root>/<YYYYMMDD_HHMMSS>_<map>/ and prune older session folders.
-inline BlackboxArchiveResult archive_blackbox_session(const SessionLayout& l,
-                                                      const fs::path& keep_root,
-                                                      const std::string& map_name,
-                                                      const std::string& timestamp = "",
-                                                      size_t max_keep = kDefaultBlackboxKeepSessions) {
+// Move a file on the same NTFS volume with short retries (for transient AV handles),
+// falling back to copy_file (e.g. cross-drive or locked source) so no trace is lost.
+// When `defer_copy_remove` is true and copy_file is used, the caller removes `src` only
+// after all files in the batch succeed; `*used_move_out` reports whether MoveFileExW moved it.
+inline bool move_or_copy_file_retry(const fs::path& src, const fs::path& dst,
+                                    bool move_source, int attempts = 5, int pause_ms = 50,
+                                    bool defer_copy_remove = false, bool* used_move_out = nullptr) {
+    if (used_move_out) *used_move_out = false;
+    std::error_code ec;
+    if (move_source) {
+        for (int i = 0; i < attempts; ++i) {
+            if (MoveFileExW(src.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                if (used_move_out) *used_move_out = true;
+                return true;
+            }
+            const DWORD err = GetLastError();
+            if (err == ERROR_NOT_SAME_DEVICE) break;
+            if (i + 1 < attempts) std::this_thread::sleep_for(std::chrono::milliseconds(pause_ms));
+        }
+    }
+    if (fs::copy_file(src, dst, fs::copy_options::overwrite_existing, ec) && !ec) {
+        if (move_source && !defer_copy_remove) {
+            std::error_code rm_ec;
+            fs::remove(src, rm_ec);
+        }
+        return true;
+    }
+    return false;
+}
+
+// Archive closed .bbox.jsonl, .stuck.txt, and g_log files from explicit sources into
+// <keep_root>/<YYYYMMDD_HHMMSS>_<map>/ and prune older session folders.
+// All-or-nothing guarantee for trace files: if any expected file fails (e.g. full cross-drive
+// or locked handle), failed_files > 0, error names the failed files, any already-moved traces
+// are rolled back to `trace_dir`, and `archived` / `all_traces_archived` stay false so the
+// caller keeps `trace_dir` intact for report packing and fallback .bbox.jsonl.gz.
+inline BlackboxArchiveResult archive_blackbox_from_sources(
+    const fs::path& trace_dir,
+    const std::vector<std::pair<fs::path, std::string>>& glog_files,
+    const fs::path& keep_root,
+    const std::string& map_name,
+    const std::string& timestamp = "",
+    size_t max_keep = kDefaultBlackboxKeepSessions,
+    bool move_trace_files = false) {
     BlackboxArchiveResult res;
     if (keep_root.empty()) return res;
 
     std::error_code ec;
     std::vector<std::pair<fs::path, std::string>> bbox_files;
     std::vector<std::pair<fs::path, std::string>> stuck_files;
-    if (!l.trace_dir.empty() && fs::is_directory(l.trace_dir, ec)) {
-        for (const auto& e : fs::directory_iterator(l.trace_dir, ec)) {
+    if (!trace_dir.empty() && fs::is_directory(trace_dir, ec)) {
+        for (const auto& e : fs::directory_iterator(trace_dir, ec)) {
             if (!e.is_regular_file(ec)) continue;
             const std::string fn = e.path().filename().string();
             if (fn.size() > 11 && fn.substr(fn.size() - 11) == ".bbox.jsonl") {
@@ -232,16 +280,18 @@ inline BlackboxArchiveResult archive_blackbox_session(const SessionLayout& l,
         std::sort(stuck_files.begin(), stuck_files.end(), [](const auto& a, const auto& b) { return a.second < b.second; });
     }
 
-    std::vector<std::pair<fs::path, std::string>> glog_files;
-    const bool has_base_glog = !l.glog_path.empty() && fs::is_regular_file(l.glog_path, ec);
-    if (has_base_glog) {
-        glog_files.emplace_back(l.glog_path, l.glog_name);
-    }
-    if (!l.mod_glog_path.empty() && l.mod_glog_path != l.glog_path && fs::is_regular_file(l.mod_glog_path, ec)) {
-        glog_files.emplace_back(l.mod_glog_path, has_base_glog ? ("mod_" + l.glog_name) : l.glog_name);
+    std::vector<std::pair<fs::path, std::string>> valid_glogs;
+    for (const auto& [src, dst_name] : glog_files) {
+        if (!src.empty() && !dst_name.empty() && fs::is_regular_file(src, ec)) {
+            valid_glogs.emplace_back(src, dst_name);
+        }
+        ec.clear();
     }
 
-    if (bbox_files.empty() && stuck_files.empty() && glog_files.empty()) {
+    res.bbox_expected = bbox_files.size();
+    res.stuck_expected = stuck_files.size();
+    res.glog_expected = valid_glogs.size();
+    if (bbox_files.empty() && stuck_files.empty() && valid_glogs.empty()) {
         return res;
     }
 
@@ -267,31 +317,91 @@ inline BlackboxArchiveResult archive_blackbox_session(const SessionLayout& l,
         return res;
     }
 
-    for (const auto& [src, dst_name] : bbox_files) {
-        if (fs::copy_file(src, dest_dir / dst_name, fs::copy_options::overwrite_existing, ec) && !ec) {
-            ++res.bbox_count;
+    auto note_fail = [&](const std::string& dst_name) {
+        ++res.failed_files;
+        if (res.error.empty()) res.error = "failed to archive: " + dst_name;
+        else res.error += ", " + dst_name;
+    };
+
+    std::vector<std::pair<fs::path, fs::path>> moved_pairs;
+    std::vector<fs::path> copied_sources_to_remove;
+
+    auto transfer_trace = [&](const fs::path& src, const std::string& dst_name, size_t* counter) {
+        const fs::path dst = dest_dir / dst_name;
+        bool used_move = false;
+        if (move_or_copy_file_retry(src, dst, move_trace_files, 5, 50,
+                                    /*defer_copy_remove=*/true, &used_move)) {
+            ++(*counter);
+            if (used_move) moved_pairs.emplace_back(src, dst);
+            else if (move_trace_files) copied_sources_to_remove.push_back(src);
+        } else {
+            note_fail(dst_name);
         }
-        ec.clear();
+    };
+
+    for (const auto& [src, dst_name] : bbox_files) {
+        transfer_trace(src, dst_name, &res.bbox_count);
     }
     for (const auto& [src, dst_name] : stuck_files) {
-        if (fs::copy_file(src, dest_dir / dst_name, fs::copy_options::overwrite_existing, ec) && !ec) {
-            ++res.stuck_count;
-        }
-        ec.clear();
+        transfer_trace(src, dst_name, &res.stuck_count);
     }
-    for (const auto& [src, dst_name] : glog_files) {
+    for (const auto& [src, dst_name] : valid_glogs) {
         if (fs::copy_file(src, dest_dir / dst_name, fs::copy_options::overwrite_existing, ec) && !ec) {
             ++res.glog_count;
+        } else {
+            note_fail(dst_name);
         }
         ec.clear();
     }
 
+    const bool traces_complete = (res.bbox_count == res.bbox_expected) &&
+                                 (res.stuck_count == res.stuck_expected);
+    if (res.failed_files > 0 || !traces_complete) {
+        // Partial failure: roll back any already-moved trace files into trace_dir so the
+        // staging folder retains 100% of traces for Discord report packing & fallback .gz.
+        for (const auto& [orig_src, moved_dst] : moved_pairs) {
+            MoveFileExW(moved_dst.c_str(), orig_src.c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+        res.session_dir = dest_dir;
+        res.all_traces_archived = false;
+        res.archived = false;
+        return res;
+    }
+
+    // All files succeeded: remove deferred cross-drive copy sources now.
+    for (const auto& src : copied_sources_to_remove) {
+        std::error_code rm_ec;
+        fs::remove(src, rm_ec);
+    }
+
     res.session_dir = dest_dir;
-    res.archived = (res.bbox_count + res.stuck_count + res.glog_count) > 0;
+    res.all_traces_archived = traces_complete;
+    res.archived = traces_complete && (res.bbox_count + res.stuck_count + res.glog_count) > 0;
     if (res.archived) {
         res.pruned_dirs = prune_blackbox_sessions(keep_root, max_keep);
     }
     return res;
+}
+
+// Before take_out() removes trace_<port>/ and bwded_<port>.log, copy (or move when move_trace_files=true)
+// closed .bbox.jsonl, .stuck.txt, and bwded_<port>.log into <keep_root>/<YYYYMMDD_HHMMSS>_<map>/ and prune older session folders.
+inline BlackboxArchiveResult archive_blackbox_session(const SessionLayout& l,
+                                                      const fs::path& keep_root,
+                                                      const std::string& map_name,
+                                                      const std::string& timestamp = "",
+                                                      size_t max_keep = kDefaultBlackboxKeepSessions,
+                                                      bool move_trace_files = false) {
+    std::error_code ec;
+    std::vector<std::pair<fs::path, std::string>> glog_files;
+    const bool has_base_glog = !l.glog_path.empty() && fs::is_regular_file(l.glog_path, ec);
+    if (has_base_glog) {
+        glog_files.emplace_back(l.glog_path, l.glog_name);
+    }
+    if (!l.mod_glog_path.empty() && l.mod_glog_path != l.glog_path && fs::is_regular_file(l.mod_glog_path, ec)) {
+        glog_files.emplace_back(l.mod_glog_path, has_base_glog ? ("mod_" + l.glog_name) : l.glog_name);
+    }
+    return archive_blackbox_from_sources(l.trace_dir, glog_files, keep_root, map_name,
+                                         timestamp, max_keep, move_trace_files);
 }
 
 inline bool queue_holds(const SessionLayout& l, std::string* why) {
@@ -348,6 +458,14 @@ inline bool parse_request_file(const fs::path& p, SessionRequest* out, std::stri
     r.playtest_feedback = j.bool_or("playtest_feedback", false);
     r.owner_name_share_pct = std::clamp(
         static_cast<int>(j.int_or("owner_name_share_pct", kDefaultOwnerNameSharePct)), 0, 100);
+    {
+        const int64_t ls = j.int_or("lobby_seed", 0);
+        r.lobby_seed = (ls > 0 && ls <= 0xFFFFFFFFLL) ? static_cast<uint32_t>(ls) : 0u;
+        const int cr = static_cast<int>(j.int_or("lobby_chem_roll", -1));
+        r.lobby_chem_roll = (cr >= 0 && cr < 5) ? cr : -1;
+        r.lobby_chem_map = sanitize_cfg_value(j.str_or("lobby_chem_map", ""));
+        r.lobby_chem_gt = sanitize_cfg_value(j.str_or("lobby_chem_gt", ""));
+    }
     auto it = j.obj.find("bot_dvars");
     if (it != j.obj.end() && it->second.type == JsonVal::kObj) {
         for (const auto& [k, v] : it->second.obj) {
@@ -552,6 +670,23 @@ inline std::string render_session_cfg(const SessionRequest& req, bool has_tick =
         ss << "set bw_lobby_count \"" << n << "\"\n";
         for (size_t i = 0; i < n; ++i) {
             ss << "set bw_lobby_bot" << (i + 1) << " \"" << sanitize_cfg_value(req.lobby_bots[i]) << "\"\n";
+        }
+    }
+    // Emit Match-1 seed/map/gt whenever lobby_seed != 0 (BOTH Auto -1 AND Locked 0..4,
+    // so Spotlight/Heavy Theme/cast matches the lobby preview 100%).
+    // Emit bw_lobby_chem_roll ONLY when Auto (-1) rolled a chemistry (0..4).
+    if (req.lobby_seed != 0u) {
+        const std::string cmap = !req.lobby_chem_map.empty()
+                                 ? sanitize_cfg_value(req.lobby_chem_map)
+                                 : sanitize_cfg_value(req.map_name);
+        const std::string cgt = !req.lobby_chem_gt.empty()
+                                ? sanitize_cfg_value(req.lobby_chem_gt)
+                                : sanitize_cfg_value(req.gametype);
+        ss << "set bw_lobby_seed \"" << req.lobby_seed << "\"\n";
+        ss << "set bw_lobby_chem_map \"" << cmap << "\"\n";
+        ss << "set bw_lobby_chem_gt \"" << cgt << "\"\n";
+        if (req.lobby_chem_roll >= 0 && req.lobby_chem_roll < 5) {
+            ss << "set bw_lobby_chem_roll \"" << req.lobby_chem_roll << "\"\n";
         }
     }
     ss << "set sv_maprotation \"dsr " << req.recipe_name << " map " << req.map_name << "\"\n";
@@ -1124,10 +1259,10 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
             step("backed up bots.txt");
         }
         std::vector<std::string> final_names;
-        final_names.reserve(kDefaultRosterSize);
+        final_names.reserve(kStagedBotsTxtSize);
         std::set<std::string> used_lower;
         for (const auto& nm : lobby_names) {
-            if (used_lower.insert(ascii_lower(nm)).second) {
+            if (used_lower.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) {
                 final_names.push_back(nm);
             }
         }
@@ -1147,11 +1282,11 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
         const int pad_femboy_pct = lobby_names.empty() ? femboy_pct : 0;
         if (req.random_names) {
             const GeneratedRoster roster = generate_session_roster(
-                kDefaultRosterSize, owner_names, req.owner_name_share_pct,
+                kStagedBotsTxtSize, owner_names, req.owner_name_share_pct,
                 make_session_seed(req.nonce), pad_femboy_pct);
             for (const auto& nm : roster.names) {
-                if (final_names.size() >= kDefaultRosterSize) break;
-                if (used_lower.insert(ascii_lower(nm)).second) {
+                if (final_names.size() >= kStagedBotsTxtSize) break;
+                if (used_lower.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) {
                     final_names.push_back(nm);
                 }
             }
@@ -1163,14 +1298,16 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
                                        (static_cast<int>(pad_rng() % 100ULL) < fpct);
             bool pad_fem_used = false;
             std::vector<std::string> deferred_fem_owner;
+            std::vector<std::string> non_fem_owner;
             for (const auto& nm : owner_names) {
-                if (final_names.size() >= kDefaultRosterSize) break;
                 const bool is_fem = (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam);
+                if (!is_fem) non_fem_owner.push_back(nm);
+                if (final_names.size() >= kStagedBotsTxtSize) continue;
                 if (is_fem && (!allow_pad_fem || pad_fem_used)) {
                     deferred_fem_owner.push_back(nm);
                     continue;
                 }
-                if (used_lower.insert(ascii_lower(nm)).second) {
+                if (used_lower.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) {
                     if (is_fem) pad_fem_used = true;
                     final_names.push_back(nm);
                 }
@@ -1178,19 +1315,40 @@ inline bool stage_session(const SessionLayout& l, const SessionRequest& req,
             if (final_names.size() < 18 && femboy_pct != 0) {
                 for (const auto& nm : deferred_fem_owner) {
                     if (final_names.size() >= 18) break;
-                    if (used_lower.insert(ascii_lower(nm)).second) {
+                    if (used_lower.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) {
                         final_names.push_back(nm);
                     }
                 }
             }
             if (final_names.size() < 18) {
                 const GeneratedRoster fill_roster = generate_session_roster(
-                    kDefaultRosterSize, {}, 0, make_session_seed(req.nonce),
+                    kStagedBotsTxtSize, {}, 0, make_session_seed(req.nonce),
                     (allow_pad_fem && !pad_fem_used) ? 100 : 0);
                 for (const auto& nm : fill_roster.names) {
-                    if (final_names.size() >= kDefaultRosterSize) break;
-                    if (used_lower.insert(ascii_lower(nm)).second) {
+                    if (final_names.size() >= kStagedBotsTxtSize) break;
+                    if (used_lower.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) {
                         final_names.push_back(nm);
+                    }
+                }
+            }
+            // Cycle shuffled non-femboy passes of custom owner_names up to kStagedBotsTxtSize (512)
+            // so marathon sessions with kick/re-add never run off the end into bot0/bot1...
+            if (final_names.size() < kStagedBotsTxtSize) {
+                std::vector<std::string> cycle_pool = non_fem_owner;
+                if (cycle_pool.empty()) {
+                    for (const auto& nm : final_names) {
+                        if (femboy_fam < 0 || classify_name_family(nm) != femboy_fam) {
+                            cycle_pool.push_back(nm);
+                        }
+                    }
+                }
+                if (!cycle_pool.empty()) {
+                    while (final_names.size() < kStagedBotsTxtSize) {
+                        std::shuffle(cycle_pool.begin(), cycle_pool.end(), pad_rng);
+                        for (const auto& nm : cycle_pool) {
+                            if (final_names.size() >= kStagedBotsTxtSize) break;
+                            final_names.push_back(nm);
+                        }
                     }
                 }
             }
@@ -1429,6 +1587,23 @@ struct TakeOutReport {
     bool adapter_removed = true;
 };
 
+// True when request.json now belongs to a different, active (non-stop) session using the same recipe file.
+// Prevents a still-closing older host from deleting the recipe the incoming session just saved.
+inline bool request_has_newer_session_with_recipe(const fs::path& req_path,
+                                                  const std::string& my_nonce,
+                                                  const std::string& recipe_name) {
+    if (recipe_name.empty()) return false;
+    SessionRequest live_req;
+    if (!parse_request_file(req_path, &live_req, nullptr)) return false;
+    if (live_req.stop_requested) return false;
+    if (live_req.nonce.empty()) return false;
+    if (!my_nonce.empty() && live_req.nonce == my_nonce) return false;
+    const std::string live_recipe = live_req.recipe_name.empty()
+        ? ("bw_session_" + std::to_string(live_req.port))
+        : live_req.recipe_name;
+    return live_recipe == recipe_name;
+}
+
 // Reverse-order take-out (port of botplay.py take_out 2507-2628).
 // Adapter is ALWAYS removed first; botnav.dll is NEVER removed if adapter removal fails (I17).
 // Rule for every "not ours any more" case below: leave the file where it is, note it in rep.order, and do NOT count it
@@ -1438,7 +1613,8 @@ struct TakeOutReport {
 // keep_recipe: the incoming session already saved its own rules under the same recipe name; leave that file alone.
 inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
                               const fs::path& keep_dir, int attempts = 10, int pause_ms = 200,
-                              bool keep_recipe = false, bool marker_unreadable = false) {
+                              bool keep_recipe = false, bool marker_unreadable = false,
+                              const std::string& my_nonce = "") {
     TakeOutReport rep;
     std::error_code ec;
 
@@ -1586,7 +1762,10 @@ inline TakeOutReport take_out(const SessionLayout& l, const SessionMarker& mark,
     }
 
     // 6. Remove admin/<recipe>.dsr ONLY if sha256 matches marker.recipe_sha256
-    if (keep_recipe) {
+    const bool keep_recipe_now = keep_recipe ||
+        (!my_nonce.empty() && !mark.recipe_name.empty() &&
+         request_has_newer_session_with_recipe(l.request_file, my_nonce, mark.recipe_name));
+    if (keep_recipe_now) {
         rep.order.push_back("kept admin/" + l.recipe.filename().string() + " (saved by the new session)");
     } else if (!mark.recipe_name.empty() && fs::exists(l.recipe, ec)) {
         const std::string got = sha256_file(l.recipe);
@@ -1766,23 +1945,6 @@ inline bool kill_verified_handle(HANDLE h, uint32_t wait_ms = 5000) {
     return WaitForSingleObject(h, wait_ms) == WAIT_OBJECT_0;
 }
 
-// True when request.json now belongs to a different, active (non-stop) session using the same recipe file.
-// Prevents a still-closing older host from deleting the recipe the incoming session just saved.
-inline bool request_has_newer_session_with_recipe(const fs::path& req_path,
-                                                  const std::string& my_nonce,
-                                                  const std::string& recipe_name) {
-    if (recipe_name.empty()) return false;
-    SessionRequest live_req;
-    if (!parse_request_file(req_path, &live_req, nullptr)) return false;
-    if (live_req.stop_requested) return false;
-    if (live_req.nonce.empty()) return false;
-    if (!my_nonce.empty() && live_req.nonce == my_nonce) return false;
-    const std::string live_recipe = live_req.recipe_name.empty()
-        ? ("bw_session_" + std::to_string(live_req.port))
-        : live_req.recipe_name;
-    return live_recipe == recipe_name;
-}
-
 // keep_recipe_name: the recipe the incoming session saved just before it started this sweep (run_session); a stale
 // marker naming the same recipe must not delete or judge it.
 inline bool sweep_root(const fs::path& root, std::string* summary, int attempts = 10,
@@ -1823,7 +1985,8 @@ inline bool sweep_root(const fs::path& root, std::string* summary, int attempts 
     try {
         const HostIniConfig host_cfg = read_host_ini_config(l.host_ini);
         if (!host_cfg.blackbox_keep_dir.empty()) {
-            archive_blackbox_session(l, host_cfg.blackbox_keep_dir, m.map_name);
+            archive_blackbox_session(l, host_cfg.blackbox_keep_dir, m.map_name,
+                                     "", kDefaultBlackboxKeepSessions, /*move_trace_files=*/true);
         }
     } catch (...) {
         // Never allow blackbox archival to block or brick swept session recovery.

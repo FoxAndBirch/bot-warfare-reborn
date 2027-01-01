@@ -592,6 +592,11 @@ public:
         return slots_[static_cast<std::size_t>(bot)].align_yaw_deg;
     }
 
+    float latched_body_yaw_deg(int bot) const noexcept {
+        if (bot < 0 || bot >= kMaxBots) return 0.0f;
+        return slots_[static_cast<std::size_t>(bot)].latched_body_yaw_deg;
+    }
+
     // Pre-FightLegs check: if currently holding prone, verifies all 5 instant 1-frame wake-ups.
     // Returns true UNCONDITIONALLY (no 1.8 s timer!) while holding and no wake-up fired -> li.at_spot = true.
     bool check_pre_fight(bool on, int bot, const AmbushProneIn& in) noexcept {

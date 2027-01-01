@@ -229,6 +229,9 @@ struct WeapReloadPod {
     std::int32_t dual_reload_end_ms = 400;
     bool can_fast_reload = true;
     bool segmented_reload = false;
+    bool no_prone = false;
+    std::int32_t proj_speed_i = 0;
+    std::int32_t proj_speed_up_i = 0;
 };
 
 float seh_read_perk_reload_mult() {
@@ -286,6 +289,11 @@ bool seh_read_weapon_def(std::uint32_t weapon_id, bool is_alt, int* out_firetype
             out_rel->dual_reload_end_ms = clamp_ms(*reinterpret_cast<const std::int32_t*>(wd_ptr + kWdDualEndMs), rnd_ms);
             out_rel->can_fast_reload = (*reinterpret_cast<const std::uint8_t*>(wd_ptr + kWdAllowFastRel) != 0u);
             out_rel->segmented_reload = (*reinterpret_cast<const std::uint8_t*>(wd_ptr + kWdSegmentedRel) != 0u);
+            out_rel->no_prone = (*reinterpret_cast<const std::uint8_t*>(wd_ptr + kWdNoProne) != 0u);
+            const std::int32_t ps_i = *reinterpret_cast<const std::int32_t*>(wd_ptr + kWdProjSpeedI);
+            const std::int32_t psu_i = *reinterpret_cast<const std::int32_t*>(wd_ptr + kWdProjSpeedUpI);
+            if (ps_i > 50 && ps_i < 10000) out_rel->proj_speed_i = ps_i;
+            if (psu_i >= -500 && psu_i <= 2000) out_rel->proj_speed_up_i = psu_i;
             if (wcd_ptr) {
                 const int cs = *reinterpret_cast<const std::int32_t*>(wcd_ptr + kWcdClipSize);
                 if (cs > 0 && cs <= 500) out_rel->clip_size = cs;
@@ -331,6 +339,7 @@ const WeapMetaCache& resolve_weap_meta(int bot_ent, std::uint32_t weapon_id, boo
         c.dual_reload_end_ms = rpod.dual_reload_end_ms;
         c.can_fast_reload = rpod.can_fast_reload;
         c.segmented_reload = rpod.segmented_reload;
+        c.no_prone = rpod.no_prone;
         c.is_full_auto = (firetype == 0);
         c.is_burst = (firetype >= 2 && firetype <= 4);
         c.is_sniper = (wclass == 1);
@@ -343,8 +352,12 @@ const WeapMetaCache& resolve_weap_meta(int bot_ent, std::uint32_t weapon_id, boo
         c.is_stinger = (std::strstr(name, "stinger") != nullptr);
         c.is_offensive_launcher = c.is_launcher && !c.is_javelin && !c.is_stinger;
         c.is_arcing_gl = is_proj_gl;
+        c.is_xm25 = (std::strstr(name, "xm25") != nullptr);
+        c.proj_speed_i = rpod.proj_speed_i;
+        c.proj_speed_up_i = rpod.proj_speed_up_i;
         if (is_proj_gl) c.is_full_auto = false;
         c.is_riotshield = (std::strstr(name, "riotshield") != nullptr);
+        c.is_jugg_weap = botopen::is_jugg_weapon_name(name);
         c.is_c4death = (std::strstr(name, "c4death") != nullptr);
         c.has_hybrid_optic = (std::strstr(name, "hybrid") != nullptr);
         c.has_varzoom = (std::strstr(name, "vzscope") != nullptr || std::strstr(name, "varzoom") != nullptr);
@@ -568,7 +581,7 @@ float cb_launcher_hit_dist(const botbody::Vec3f& eye, const botbody::Vec3f& targ
     if (!(dist > 1.0f)) return 0.0f;
     const Vec3 a{eye.x, eye.y, eye.z};
     const Vec3 b{target_pt.x, target_pt.y, target_pt.z};
-    const sightg::Bullet tr = sightg::bullet(a, b, bot_ent, sightg::kBulletMask);
+    const sightg::Bullet tr = sightg::bullet(a, b, bot_ent, sightg::kBulletMask | 0x80);
     return tr.fraction * dist;
 }
 

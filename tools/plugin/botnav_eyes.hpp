@@ -195,6 +195,16 @@ inline Vec3f angles_to_forward(const Vec3f& ang_deg) {
     return Vec3f{cp * cy, cp * sy, -sp};
 }
 
+// IW5 angles (pitch, yaw, roll=0 in degrees) -> unit camera-up vector perpendicular to forward.
+inline Vec3f angles_to_up(const Vec3f& ang_deg) {
+    constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+    const float sp = std::sin(ang_deg.x * kDegToRad);
+    const float cp = std::cos(ang_deg.x * kDegToRad);
+    const float sy = std::sin(ang_deg.y * kDegToRad);
+    const float cy = std::cos(ang_deg.y * kDegToRad);
+    return Vec3f{sp * cy, sp * sy, cp};
+}
+
 inline float cone_dot_fwd(const Vec3f& target, const Vec3f& eye, const Vec3f& fwd) {
     const Vec3f d = v3_sub(target, eye);
     const float ls = v3_len_sq(d);
@@ -474,10 +484,13 @@ struct TickParams {
     float v2_busy_inner_rate = 0.55f;
     float v2_busy_edge_rate = 0.20f;
     float v2_ads_idle_edge_tax = 0.48f;
+    std::int32_t v2_commit_ms = 650;
     Vec3f cue_pts[4]{};
     int cue_count = 0;
     // Spec 3 Pillar B.2: 3-tier Eyes LOD (0=OFF bit-identical IW5 default, 1=auto >24p, 2=force ON).
     int scale_lod = 0;
+    // Close-range 16:9 vertical frustum widening radius (120 u default for infantry/MW3; 260 u for elevated Seat-1 cupolas).
+    float vert_near_r = 120.0f;
 };
 
 struct ContactOut {
@@ -1603,8 +1616,16 @@ public:
             bs.kill_tail.active = false;
         }
 
-        // Per-target pass: hoist bot's unit forward vector & magnified-scope state once outside loop.
+        // Per-target pass: hoist bot's unit forward/up vectors, 16:9 vertical frustum & scope state once outside loop.
         const Vec3f me_fwd = angles_to_forward(me.viewangles);
+        const Vec3f me_up  = angles_to_up(me.viewangles);
+        bool v_black_mask = false;
+        const float base_v_half_deg = compute_vertical_half_fov_deg(
+            me.ads_frac, me.ads_zoom_fov_deg, me.ads_overlay_reticle, me.ads_lens_half_deg,
+            p.unfair_override, &v_black_mask);
+        constexpr float kDegToRadV = 3.14159265358979323846f / 180.0f;
+        const float base_tan_half_v = std::tan(base_v_half_deg * kDegToRadV);
+        const float max_v_half_deg = p.unfair_override ? 40.0f : 36.0f;
         const bool bot_mag_scope =
             (me.ads_frac >= 0.80f) &&
             ((me.ads_overlay_reticle != 0u) || (me.ads_zoom_fov_deg > 0.0f && me.ads_zoom_fov_deg <= 32.0f));
@@ -1751,11 +1772,66 @@ public:
                         if (narrowed_cos > eff_fov) eff_fov = narrowed_cos;
                     }
                 }
+                const float head_dz = tgt_prone ? 18.0f : (tgt_crouch ? 44.0f : 56.0f);
+                const float dx_t = tgt.origin.x - me.eye.x;
+                const float dy_t = tgt.origin.y - me.eye.y;
+                const float z_lo_rel = (tgt.origin.z + 8.0f) - me.eye.z;
+                const float z_hi_rel = (tgt.origin.z + head_dz) - me.eye.z;
                 const float dot_orig = cone_dot_fwd(tgt.origin, me.eye, me_fwd);
-                const float dot_head = cone_dot_fwd(Vec3f{tgt.origin.x, tgt.origin.y, tgt.origin.z + 52.0f}, me.eye, me_fwd);
+                const float dot_head = cone_dot_fwd(Vec3f{tgt.origin.x, tgt.origin.y, tgt.origin.z + head_dz}, me.eye, me_fwd);
                 dot = std::max(dot_orig, dot_head);
+                {
+                    // Exact closest point on vertical body span [origin.z+8, origin.z+head_dz] to aim ray
+                    // (fixes close-range scoped sniper aimed at chest when both feet & head poke out of lens).
+                    const float hor_fwd = dx_t * me_fwd.x + dy_t * me_fwd.y;
+                    if (hor_fwd > 1e-4f) {
+                        const float r2_xy = dx_t * dx_t + dy_t * dy_t;
+                        const float z_opt_rel = std::clamp((me_fwd.z * r2_xy) / hor_fwd, z_lo_rel, z_hi_rel);
+                        const float dot_span = cone_dot_fwd(
+                            Vec3f{tgt.origin.x, tgt.origin.y, me.eye.z + z_opt_rel}, me.eye, me_fwd);
+                        if (dot_span > dot) dot = dot_span;
+                    }
+                }
 
-                if (dot >= eff_fov) {
+                bool vertical_ok = true;
+#ifdef EYES_MUTANT_VERTICAL_FOV_CIRCULAR
+                (void)me_up;
+                (void)base_v_half_deg;
+                (void)base_tan_half_v;
+                (void)max_v_half_deg;
+                (void)v_black_mask;
+#else
+                {
+                    float eff_tan_v = base_tan_half_v;
+                    const float v_near_r = (p.vert_near_r > 0.0f) ? p.vert_near_r : 0.0f;
+                    if (!v_black_mask && v_near_r > 0.0f && dist_sq < v_near_r * v_near_r) {
+                        const float d_pb = std::sqrt(std::max(0.0f, dist_sq));
+                        const float pb_t = std::clamp((v_near_r - d_pb) / 60.0f, 0.0f, 1.0f);
+                        const float eff_v_deg = std::min(max_v_half_deg, base_v_half_deg + pb_t * 8.0f);
+                        eff_tan_v = std::tan(eff_v_deg * kDegToRadV);
+                    }
+                    auto pt_in_v_rel = [&](float dz_rel) noexcept -> bool {
+                        const float fp = dx_t * me_fwd.x + dy_t * me_fwd.y + dz_rel * me_fwd.z;
+                        if (!(fp > 0.0f)) return false;
+                        const float up = dx_t * me_up.x + dy_t * me_up.y + dz_rel * me_up.z;
+                        return std::fabs(up) <= fp * eff_tan_v;
+                    };
+                    bool span_in_v = pt_in_v_rel(z_lo_rel) || pt_in_v_rel(z_hi_rel);
+                    if (!span_in_v && std::fabs(me_up.z) > 1e-4f) {
+                        const float z_zero = -(dx_t * me_up.x + dy_t * me_up.y) / me_up.z;
+                        if (z_zero >= z_lo_rel && z_zero <= z_hi_rel) {
+                            span_in_v = pt_in_v_rel(z_zero);
+                        }
+                    }
+#ifdef EYES_MUTANT_VERTICAL_FOV_SKIPS_ADMITTED
+                    vertical_ok = c.admitted || span_in_v;
+#else
+                    vertical_ok = span_in_v;
+#endif
+                }
+#endif
+
+                if (dot >= eff_fov && vertical_ok) {
                     int lod_tier = 0;
                     if (lod_active) {
                         const bool tier_a =
@@ -2259,10 +2335,14 @@ public:
                     }
                 }
                 // Wasteland: stillness & posture concealment past 1000 u (Game-Sense scaled;
-                // magnified scope <= 32 deg halves extra stillness drag).
+                // magnified scope <= 32 deg halves extra stillness drag; attacker actively damaging THIS bot is exempt).
                 float still_mult = 1.0f;
+                bool passive_conceal_dmg_exempt = false;
+#ifndef EYES_MUTANT_SILENCED_DMG_KEEPS_PASSIVE_TAX
+                passive_conceal_dmg_exempt = tgt_damaged_me;
+#endif
                 if (p.long_range_vision_on && !p.unfair_override && dist_sq > 1000.0f * 1000.0f &&
-                    !tgt_sprinting && !tgt_loud) {
+                    !tgt_sprinting && !tgt_loud && !passive_conceal_dmg_exempt) {
                     const float d_u = std::sqrt(dist_sq);
                     const float st_t = std::clamp((d_u - 1000.0f) / 1500.0f, 0.0f, 1.0f);
                     if (tgt_prone && tgt_spd_sq < 40.0f * 40.0f) {
@@ -2307,9 +2387,10 @@ public:
 #endif
                     floor_ms = static_cast<std::int32_t>(static_cast<float>(floor_ms) * combined_mult + 0.5f);
                 }
-                // Smooth long-range recognition ramp past cone_narrow_start_u (non-scoped, non-loud-firing),
+                // Smooth long-range recognition ramp past cone_narrow_start_u (non-scoped, non-loud-firing, not actively damaging ME),
                 // scaled by readiness: 0.25x kFullReady (<=375 ms), 0.55x kAlert (<=825 ms), 1.00x kSurprised.
                 if (p.long_range_vision_on && !p.unfair_override && !bot_mag_scope && !tgt_loud &&
+                    !passive_conceal_dmg_exempt &&
                     dist_sq > lrv.cone_narrow_start_u * lrv.cone_narrow_start_u) {
                     const float d_u = std::sqrt(dist_sq);
                     const float cone_t = std::clamp((d_u - lrv.cone_narrow_start_u) / 1000.0f, 0.0f, 1.0f);
@@ -2615,8 +2696,10 @@ public:
         const std::int32_t commit_win_ms = kTargetCommitHysteresisMs;
         (void)actively_firing_incumbent;
 #else
+        const std::int32_t eff_v2_commit_ms =
+            (p.v2_commit_ms > kTargetCommitHysteresisMs) ? p.v2_commit_ms : kTargetCommitHysteresisMs;
         const std::int32_t commit_win_ms =
-            (v2_on && actively_firing_incumbent) ? 650 : kTargetCommitHysteresisMs;
+            (v2_on && actively_firing_incumbent) ? eff_v2_commit_ms : kTargetCommitHysteresisMs;
 #endif
         const bool incumbent_locked =
             incumbent_fire_vis &&
@@ -2839,6 +2922,36 @@ private:
         for (int i = 0; i < kNumCoreBones; ++i) s.bone_pos[i] = b[i];
         s.bones_valid = true;
         s.bones_frame = now_ms;
+    }
+
+    // Camera-driven 16:9 vertical screen half-FOV (never widened by skill hip_cos; exact round lens on black-mask scopes).
+    static float compute_vertical_half_fov_deg(float ads_frac, float ads_zoom_fov_deg,
+                                               std::uint8_t ads_overlay_reticle,
+                                               float ads_lens_half_deg,
+                                               bool unfair_override,
+                                               bool* out_black_mask = nullptr) noexcept {
+        constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
+        const float ads = (ads_frac < 0.0f) ? 0.0f : (ads_frac > 1.0f ? 1.0f : ads_frac);
+        const bool black_mask = (ads_overlay_reticle != 0u) && (ads >= kScopeOverlayAdsThreshold);
+        if (out_black_mask) *out_black_mask = black_mask;
+        if (black_mask) {
+            float half_deg = 7.5f;
+            if (ads_lens_half_deg > 0.0f) {
+                half_deg = ads_lens_half_deg;
+            } else if (ads_zoom_fov_deg > 0.0f) {
+                half_deg = ads_zoom_fov_deg * 0.5f;
+            }
+            if (half_deg < 2.0f) half_deg = 2.0f;
+            if (half_deg > 35.0f) half_deg = 35.0f;
+            return half_deg;
+        }
+        const float hip_v = unfair_override ? 40.0f : 28.0f;
+        if (ads > 0.0f && ads_zoom_fov_deg > 0.0f) {
+            const float hz = std::clamp(ads_zoom_fov_deg * 0.5f, 2.0f, 89.0f);
+            const float zv = std::max(14.0f, std::atan(std::tan(hz * kDegToRad) * (9.0f / 16.0f)) / kDegToRad);
+            return std::min(hip_v, hip_v + (zv - hip_v) * ads);
+        }
+        return hip_v;
     }
 
     static float compute_effective_fov(float hip_cos, float dist_sq, bool notice_on,

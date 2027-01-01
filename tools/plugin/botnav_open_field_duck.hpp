@@ -34,6 +34,13 @@ inline bool is_gunfire_bullet_mod(const char* mod) noexcept {
            std::strcmp(mod, "MOD_SHOTGUN") == 0;
 }
 
+// True when a weapon name identifies a Juggernaut kit weapon (e.g. iw5_m60jugg_mp, iw5_mp412jugg_mp,
+// iw5_usp45jugg_mp, iw5_riotshieldjugg_mp) whose carrier runs allowprone(false) in stock _juggernaut.gsc.
+inline bool is_jugg_weapon_name(const char* name) noexcept {
+    if (!name || name[0] == '\0') return false;
+    return std::strstr(name, "jugg_mp") != nullptr;
+}
+
 struct FarBulletHitStamp {
     std::int32_t hit_ms = -100000;
     int          attacker_ent = -1;
@@ -110,6 +117,9 @@ struct OpenFieldIn {
     // Lobby Chemistry v2 under-fire lean (0=balanced default, +1=prefer Lateral Crouch-Weave [Blitz],
     // -1=prefer Cover Tuck & Open Prone [Tactical/Siege Fortress]). Strictly ignored when !enabled!
     std::int8_t       lobby_open_field_lean = 0;
+    // False when prone is blocked by the engine/kit (e.g. Juggernaut allowprone(false), bNoProne weapon, bots_prone_use=0).
+    // Falls back cleanly to Lateral Crouch-Weave instead of emitting kOpenProne + fm_off!
+    bool              allow_prone = true;
 };
 
 struct OpenFieldOut {
@@ -136,7 +146,8 @@ inline OpenFieldOut step_open_field_reaction(OpenFieldState& st,
 
     // 1. Continue active reaction until timer expires or crouch step arrives
     if (st.mode != OpenFieldMode::kNone) {
-        bool done = (in.now_ms < st.start_ms) || (in.now_ms >= st.until_ms);
+        bool done = (in.now_ms < st.start_ms) || (in.now_ms >= st.until_ms) ||
+                    (st.mode == OpenFieldMode::kOpenProne && !in.allow_prone);
         if (!done && (st.mode == OpenFieldMode::kCoverTuck || st.mode == OpenFieldMode::kLateralWeave)) {
             const float rem = std::hypot(st.step_to_x - in.origin_x, st.step_to_y - in.origin_y);
             if (rem <= 16.0f) done = true;
@@ -230,7 +241,7 @@ inline OpenFieldOut step_open_field_reaction(OpenFieldState& st,
     }
 
     // Open-Field Hit-the-Dirt Prone (~35% base / ~50% outranged): dual-ray 48 u clearance along -view_fwd AND -to_shooter!
-    if (u_roll < prone_prob) {
+    if (in.allow_prone && u_roll < prone_prob) {
         constexpr float kDegToRad = 3.14159265358979323846f / 180.0f;
         const float yr = in.view_yaw_deg * kDegToRad;
         const float back_view_x = -std::cos(yr);

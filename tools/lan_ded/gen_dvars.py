@@ -24,6 +24,7 @@ EXTRA_FORWARDED_DVARS: tuple[str, ...] = (
     "bots_wait_human_start",
     "bots_wait_human_timeout",
     "bots_match_start_time",
+    "bots_sd_def_offense",
 )
 
 

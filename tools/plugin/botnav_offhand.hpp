@@ -90,6 +90,10 @@ constexpr float    kTacticalFuseMargin = 0.15f;        // Concussion/Flash fligh
 constexpr float    kMaxSelfFlashS      = 0.25f;        // Unconditional self-flash veto >= 0.25 s
 constexpr float    kMaxFlashDurationS  = 5.50f;        // MW3 max flash blind duration
 constexpr float    kSelfBlastPadU      = 64.0f;        // Safety clearance outside own blast radius (+ 0.35s walk proj)
+constexpr float    kC4OpenSelfSafeU    = 245.0f;       // OFFHAND_C4 open-LOS throw-time self-safe floor (no +kSelfBlastPadU!)
+constexpr float    kC4ProtectedSelfSafeU = 185.0f;     // OFFHAND_C4 Blast Shield or solid-occlusion throw-time self-safe floor
+constexpr float    kC4HardcoreOpenSafeU  = 280.0f;     // OFFHAND_C4 Hardcore (30 HP) open-LOS self & ally floor (>272 u lethal splash)
+constexpr float    kC4WallInFaceU      = 64.0f;        // OFFHAND_C4 close wall-in-face veto
 constexpr float    kSelfWalkProjS      = 0.35f;        // Pin-pull forward walk projection window (s)
 constexpr float    kDoorwayHoldPadU    = 24.0f;        // Hold distance margin outside pending blast radius
 constexpr int32_t  kFragEmergencyDumpMs = 550;         // Force Frag release BEFORE ps+0x34 <= 550 ms
@@ -109,6 +113,7 @@ enum OffhandKind : uint8_t {
     OFFHAND_SMOKE      = 5u,  // 1.0 s fuse, 960 u/s, 0 banks, 0 cook
     OFFHAND_EMP        = 6u,  // 1.0 s fuse, 512 u wall-penetrating, 0 banks, 0 cook
     OFFHAND_THROWBACK  = 7u,  // native 0x42dbc0 level-triggered +frag throwback
+    OFFHAND_C4         = 8u,  // remote-detonated C4 throw (no timed fuse, sticks near goal)
 };
 
 enum ArcFamily : uint8_t {
@@ -202,6 +207,28 @@ inline OffhandWeaponDef make_iw5_semtex_def() noexcept {
     d.projectile_speed_fwd_i = 0;
     d.fuse_time_ms = 2000;
     d.pin_pull_ms = 350;
+    d.blast_radius_u = 256.0f;
+    d.glass_shatter_vel = 400.0f;
+    d.cook_off_hold = 0u;
+    d.skip_state18_hold = 0u;
+    d.requires_on_ground = 0u;
+    d.non_cook_cancel = 1u;
+    d.stickiness = 1u;
+    d.detonate_on_ground = 0u;
+    d.is_flash = 0u;
+    d.wall_penetrating = 0u;
+    d.is_secondary_slot = 0u;
+    return d;
+}
+
+inline OffhandWeaponDef make_iw5_c4_def() noexcept {
+    OffhandWeaponDef d{};
+    d.kind = OFFHAND_C4;
+    d.projectile_speed_i = 600;
+    d.projectile_speed_up_i = 0;
+    d.projectile_speed_fwd_i = 0;
+    d.fuse_time_ms = 3500;
+    d.pin_pull_ms = 200;
     d.blast_radius_u = 256.0f;
     d.glass_shatter_vel = 400.0f;
     d.cook_off_hold = 0u;
@@ -402,6 +429,8 @@ struct OffhandSolveIn {
     float              target_sky_exposure = 1.0f; // > 0.30 required on target zone too (default 1.0f = backward compat)
     float              skill_cook_margin_s = 0.55f;  // Frag cook buffer above flight_t (0.35-0.50 Sweat, 0.65-0.90 normal)
     bool               friendly_fire_on = false;  // false = Core (FF 0), true = Hardcore / Reflected FF
+    bool               has_blast_shield = false;  // Blast Shield / Pro (allows 185 u Core C4 throw-time self-safe floor)
+    bool               is_hardcore = false;       // Hardcore 30 HP rules (incl. HC FFA; enforces >=280 u open C4 self/ally safety)
     DoorwayOpening     doorway{};                 // optional .btz doorway opening for Concussion/Flash
     uint32_t           far_wall_count = 0u;       // capped to kMaxFarWallBanks (2) for Frag ONLY
     FarWallBankCandidate far_wall_banks[kMaxFarWallBanks]{};
@@ -436,10 +465,41 @@ inline float effective_sky_exposure(const OffhandSolveIn& in) noexcept {
     return std::fminf(in.sky_exposure, in.target_sky_exposure);
 }
 
-// Shared IW5 + T4 doorway / roof-transition / close-lethal threshold-hold rule (Rev 2 Fix 2):
-// Halts walk-in during putaway + pin-pull so the thrower doesn't walk under a low roof or into own blast.
-// Leaves mid/long open-field Stun/Flash throws and all Smoke/Throwback throws free to move.
-inline bool should_hold_offhand_threshold(const OffhandSolveIn& in) noexcept {
+// WS2.4: AimCurvePlan::plan_flags bit 29 (zero ABI change; matches botbody::kAimPlanFlagCloseCombatDmg).
+// Set by BodyPlanner when the bot took bullet/combat damage within 500 ms so post-release offhand
+// camera recovery immediately yields to combat aim instead of capping downward return speed.
+constexpr uint32_t kOffhandRecoveryDmgFlag = 1u << 29;
+constexpr float    kOffhandRecoveryDegPerS = 200.0f;  // ~0.25-0.35 s smooth return for 50-70 deg high-lob
+
+// WS2.4: Narrow ARC_HIGH_LOB braking strictly to skyward (<-45 deg) OR off-axis/backpedaling
+// (dot(vel_2d, throw_dir_2d) < 0.5 && aim_pitch < -28 deg) lobs; forward jog-lobs stay mobile!
+inline bool should_hold_high_lob_brake(const OffhandSolveIn& in, ArcFamily family,
+                                       float aim_pitch, float aim_yaw) noexcept {
+    if (family != ARC_HIGH_LOB) return false;
+    if (in.def.kind == OFFHAND_NONE || in.def.kind == OFFHAND_SMOKE || in.def.kind == OFFHAND_THROWBACK) {
+        return false;
+    }
+    if (aim_pitch < -45.0f) return true;
+    if (aim_pitch < -28.0f) {
+        const float spd2 = in.vel.x * in.vel.x + in.vel.y * in.vel.y;
+        if (spd2 > 25.0f * 25.0f) {
+            const float inv_spd = 1.0f / std::sqrtf(spd2);
+            const float yr = aim_yaw * fastmove::kDeg2Rad;
+            const float dot = (in.vel.x * inv_spd) * std::cosf(yr) +
+                              (in.vel.y * inv_spd) * std::sinf(yr);
+            if (dot < 0.5f) return true;
+        }
+    }
+    return false;
+}
+
+// Shared IW5 + T4 doorway / roof-transition / close-lethal / high-lob-brake threshold-hold rule:
+// Halts walk-in during putaway + pin-pull so the thrower doesn't walk under a low roof, into own blast,
+// or backpedal while staring skyward. Leaves mobile forward jog-lobs (-28..-45 deg) & Smoke/Throwback free!
+inline bool should_hold_offhand_threshold(const OffhandSolveIn& in,
+                                          ArcFamily family = ARC_NONE,
+                                          float aim_pitch = 0.0f,
+                                          float aim_yaw = 0.0f) noexcept {
     if (in.def.kind == OFFHAND_NONE || in.def.kind == OFFHAND_SMOKE || in.def.kind == OFFHAND_THROWBACK) {
         return false;
     }
@@ -454,6 +514,7 @@ inline bool should_hold_offhand_threshold(const OffhandSolveIn& in) noexcept {
         const float d = std::sqrtf(dx * dx + dy * dy + dz * dz);
         if (d < (in.def.blast_radius_u + 160.0f)) return true;
     }
+    if (should_hold_high_lob_brake(in, family, aim_pitch, aim_yaw)) return true;
     return false;
 }
 
@@ -1035,6 +1096,21 @@ inline void slew_offhand_view_3ms(float cur_pitch, float cur_yaw,
 #endif
 }
 
+// WS2.4: Smooth 0.25-0.35 s post-release camera recovery while weaponState == 19 || 21 (empty-hands raise).
+// Caps downward whip after skyward throws unless actively taking close combat damage!
+inline void slew_offhand_recovery_3ms(float cur_pitch, float cur_yaw,
+                                      float target_pitch, float target_yaw,
+                                      float dt_s, bool taking_close_combat_dmg,
+                                      float& out_pitch, float& out_yaw) noexcept {
+    if (taking_close_combat_dmg) {
+        out_pitch = fastmove::clampf(std::isfinite(target_pitch) ? target_pitch : 0.0f, -85.0f, 85.0f);
+        out_yaw = fastmove::angle_clamp_180(std::isfinite(target_yaw) ? target_yaw : 0.0f);
+        return;
+    }
+    slew_offhand_view_3ms(cur_pitch, cur_yaw, target_pitch, target_yaw,
+                          kOffhandRecoveryDegPerS, dt_s, out_pitch, out_yaw);
+}
+
 namespace detail {
 
 struct ParabolicDumpResult {
@@ -1273,6 +1349,7 @@ public:
         s.def = def;
         s.family = sol.family;
         s.high_arc = (sol.family == ARC_HIGH_LOB);
+        s.hold_until_release = sol.hold_until_release;
         s.anchor_target = sol.anchor_target;
         s.det_pos = sol.det_pos;
         s.release_fuse_ms = sol.release_fuse_ms;
@@ -1283,7 +1360,8 @@ public:
         out_cmd.slot_btn_bit = (def.is_secondary_slot != 0u) ? kOffhandBtnSmoke : kOffhandBtnFrag;
         out_cmd.is_throwback = (def.kind == OFFHAND_THROWBACK) ? 1u : 0u;
         out_cmd.cook_off_hold = def.cook_off_hold;
-        out_cmd.non_cook_cancel = def.non_cook_cancel;
+        // IW5 0x42b6f0 & 0x42da90 ignore 0x200000 cancel in States 17/18 whenever WeaponDef+0x792 (skip_state18_hold) != 0.
+        out_cmd.non_cook_cancel = (def.non_cook_cancel != 0u && def.skip_state18_hold == 0u) ? 1u : 0u;
         out_cmd.cancel_requested = 0u;
         out_cmd.release_fuse_ms = sol.release_fuse_ms;
         out_cmd.aim_pitch = sol.aim_pitch;
@@ -1310,20 +1388,20 @@ public:
             return;
         }
 
-        if constexpr (kOffhandBtnCancel == 0u) {
-            // Once a T4 post-pin emergency dump aim is selected, hold that safe dump aim through release.
-            if (s.emergency_dumped) {
-                if (s.def.cook_off_hold != 0u) io_cmd.cancel_requested = 1u;
-                return;
-            }
+        if ((kOffhandBtnCancel == 0u || s.def.skip_state18_hold != 0u) && s.emergency_dumped) {
+            // Once a non-cancelable post-pin emergency dump aim is selected, hold that safe dump aim through release.
+            if (s.def.cook_off_hold != 0u) io_cmd.cancel_requested = 1u;
+            return;
         }
 
-        // Recompute smooth velocity-compensated aim toward LOCKED anchor (same arc family!)
+        // Recompute smooth velocity-compensated aim toward LOCKED anchor (same arc family!).
+        // WS2.4: When ARC_HIGH_LOB brakes (hold_until_release), keep vel={0,0,0} consistent with solve!
         float pitch = io_cmd.aim_pitch;
         float yaw = io_cmd.aim_yaw;
         Vec3f v_launch{};
         float t_flight = 0.0f;
-        const bool aim_ok = solve_ballistic_aim(eye, s.anchor_target, vel, s.def, s.high_arc,
+        const Vec3f eff_vel = (s.high_arc && s.hold_until_release) ? Vec3f{0.0f, 0.0f, 0.0f} : vel;
+        const bool aim_ok = solve_ballistic_aim(eye, s.anchor_target, eff_vel, s.def, s.high_arc,
                                                 pitch, yaw, v_launch, t_flight);
         bool path_blocked = !aim_ok;
         if (aim_ok && cb.point_trace != nullptr) {
@@ -1340,7 +1418,8 @@ public:
                 ++stats_.traces_issued;
                 const PointTraceHit h = cb.point_trace(p0, p1, kFlightTraceMask, cb.user);
                 const float min_clear_u =
-                    (s.def.kind == OFFHAND_SMOKE) ? 96.0f : (s.def.blast_radius_u + kSelfBlastPadU);
+                    (s.def.kind == OFFHAND_SMOKE) ? 96.0f
+                    : ((s.def.kind == OFFHAND_C4) ? kC4WallInFaceU : (s.def.blast_radius_u + kSelfBlastPadU));
                 if (h.startsolid || h.hit_clipmissile || h.hit_friendly_body ||
                     (h.hit && detail::dist3(eye, h.pos) < min_clear_u)) {
                     path_blocked = true;
@@ -1373,7 +1452,7 @@ public:
         // On games without an offhand cancel button (T4: kOffhandBtnCancel == 0), post-pin throws
         // cannot be pocketed; fall through to commit-and-throw + emergency dump when blocked.
         if constexpr (kOffhandBtnCancel != 0u) {
-            if (s.def.non_cook_cancel != 0u && s.def.cook_off_hold == 0u) {
+            if (s.def.non_cook_cancel != 0u && s.def.cook_off_hold == 0u && s.def.skip_state18_hold == 0u) {
                 io_cmd.cancel_requested = 1u;
                 ++stats_.cancels_issued;
                 return;
@@ -1437,9 +1516,12 @@ public:
                 ++stats_.emergency_dumps_issued;
             }
             io_cmd.cancel_requested = 1u;  // Releases once aligned <= 20 deg or <= 850 ms (hard floor 550 ms)!
-        } else if constexpr (kOffhandBtnCancel == 0u) {
-            // T4 commit-and-throw guard for post-pin throws (State 16/17/18/19):
-            // NEVER emit 0x200000 (+handbrake) or unlock view early. If path_blocked mid-windup,
+        } else {
+            bool cannot_pocket = (s.def.skip_state18_hold != 0u);
+            if constexpr (kOffhandBtnCancel == 0u) cannot_pocket = true;
+            if (cannot_pocket) {
+            // Commit-and-throw guard for post-pin throws that cannot be pocketed via 0x200000 (T4 or
+            // IW5 WeaponDef+0x792 != 0): NEVER unlock view early. If path_blocked mid-windup,
             // steer to a safe parabolic emergency dump angle and sync s.det_pos.
             if (!s.emergency_dumped) {
                 if (path_blocked) {
@@ -1461,6 +1543,7 @@ public:
             }
             if (s.def.cook_off_hold != 0u) {
                 io_cmd.cancel_requested = 1u;
+            }
             }
         }
     }
@@ -1549,6 +1632,7 @@ private:
         OffhandWeaponDef def{};
         ArcFamily        family = ARC_NONE;
         bool             high_arc = false;
+        bool             hold_until_release = false;
         Vec3f            anchor_target{};
         Vec3f            det_pos{};
         int32_t          release_fuse_ms = kFragEmergencyDumpMs;
@@ -1559,7 +1643,8 @@ private:
         (void)bot_ent;
         out.accepted = true;
         out.reject = SOLVE_OK;
-        out.hold_until_release = should_hold_offhand_threshold(in);
+        out.hold_until_release = out.hold_until_release ||
+                                 should_hold_offhand_threshold(in, out.family, out.aim_pitch, out.aim_yaw);
         // Compute Frag State-18 cook target: release when ps+0x34 <= (flight_t + cook_margin_s)
         if (in.def.cook_off_hold != 0u) {
             float cook_margin_s = in.skill_cook_margin_s;
@@ -1613,7 +1698,9 @@ private:
     SolveReject check_detonation_safety(const OffhandSolveIn& in, const Vec3f& det_pos,
                                         const Vec3f& det_normal,
                                         const OffhandTraceCallbacks& cb,
-                                        uint32_t& io_traces) noexcept {
+                                        uint32_t& io_traces,
+                                        bool force_hold = false) noexcept {
+        (void)force_hold;
         const float nlen = detail::len3(det_normal);
         const Vec3f lift_n = (nlen > 0.25f)
                                  ? Vec3f{det_normal.x / nlen, det_normal.y / nlen, det_normal.z / nlen}
@@ -1648,7 +1735,7 @@ private:
         // Rev 2 Fix 2 (Catch #3): coordinate pin-pull forward walk projection with threshold hold.
         // Threshold-held throws brake within 0.15 s (no false SOLVE_REJ_SELF_HARM on 320-443 u doorway Frags),
         // while moving open-field cookable Frags project 0.65 s of walk-in!
-        const bool will_hold = should_hold_offhand_threshold(in);
+        const bool will_hold = force_hold || should_hold_offhand_threshold(in);
         const float pin_pull_proj_s =
             will_hold ? 0.15f : ((in.def.cook_off_hold != 0u) ? 0.65f : kSelfWalkProjS);
         const Vec3f self_proj{
@@ -1665,6 +1752,20 @@ private:
                 (has_blast_los(in.eye) || (moved_closer && has_blast_los(self_proj)))) {
                 return SOLVE_REJ_SELF_FLASH;
             }
+        } else if (in.def.kind == OFFHAND_C4) {
+            // Remote-detonated C4 enforces its own throw-time self-safe floor without timed-frag
+            // +kSelfBlastPadU inflation:
+            // - Core: >= 245 u open LOS, >= 185 u with Blast Shield or solid occlusion.
+            // - Hardcore (30 HP, incl. HC FFA): >= 280 u open LOS (NO 185 u open Blast Shield drop!).
+            const bool self_los = has_blast_los(in.eye) || (moved_closer && has_blast_los(self_proj));
+            const bool hc_c4 = in.is_hardcore || in.friendly_fire_on;
+            const float c4_min_u = !self_los
+                ? kC4ProtectedSelfSafeU
+                : (hc_c4 ? kC4HardcoreOpenSafeU
+                         : (in.has_blast_shield ? kC4ProtectedSelfSafeU : kC4OpenSelfSafeU));
+            if (d_self < c4_min_u) {
+                return SOLVE_REJ_SELF_HARM;
+            }
         } else if (in.def.kind != OFFHAND_SMOKE) {
             // Self-damage > 0 veto (Frag, Semtex, Concussion, EMP)
             if (d_self < (in.def.blast_radius_u + kSelfBlastPadU) &&
@@ -1676,10 +1777,13 @@ private:
 
         // Hardcore / Reflected Friendly Fire veto (Core FF=0 skips teammate veto!)
         if (in.friendly_fire_on && in.def.kind != OFFHAND_SMOKE) {
+            const float ally_min_u = (in.def.kind == OFFHAND_C4)
+                ? ((in.def.blast_radius_u > kC4HardcoreOpenSafeU) ? in.def.blast_radius_u : kC4HardcoreOpenSafeU)
+                : in.def.blast_radius_u;
             const uint32_t na = (in.ally_count < kMaxAlliesCheck) ? in.ally_count : kMaxAlliesCheck;
             for (uint32_t ai = 0; ai < na; ++ai) {
                 const float da = detail::dist3(in.allies[ai], det_pos);
-                if (da < in.def.blast_radius_u && has_blast_los(in.allies[ai])) {
+                if (da < ally_min_u && has_blast_los(in.allies[ai])) {
                     return SOLVE_REJ_FRIENDLY_FIRE;
                 }
             }
@@ -1744,6 +1848,10 @@ private:
                 // Wall-in-face guard: hitting solid geometry right in front of thrower!
 #ifndef OFFHAND_MUTANT_ALLOW_WALL_IN_FACE
                 const float d_from_eye = detail::dist3(in.eye, h.pos);
+                if (in.def.kind == OFFHAND_C4 && d_from_eye < kC4WallInFaceU) {
+                    out_rej = SOLVE_REJ_SELF_HARM;
+                    return false;
+                }
                 if (d_from_eye < 96.0f && detail::dist3(h.pos, goal_pos) > 0.65f * in.def.blast_radius_u) {
                     out_rej = SOLVE_REJ_SELF_HARM;
                     return false;
@@ -1827,6 +1935,18 @@ private:
             return false;
         }
 
+        // WS2.4: If ARC_HIGH_LOB triggers braking (hold_until_release), re-solve trajectory with vel={0,0,0}
+        // and pass force_hold=true (0.15 s brake projection) into detonation safety so tick-1 never shifts apex!
+        const bool lob_brakes = should_hold_high_lob_brake(in, family, pitch, yaw);
+        if (lob_brakes && (in.vel.x * in.vel.x + in.vel.y * in.vel.y) > 1.0f) {
+            const Vec3f zero_vel{0.0f, 0.0f, 0.0f};
+            if (!solve_ballistic_aim(in.eye, aim_target, zero_vel, in.def, high_arc,
+                                     pitch, yaw, v_launch, t_flight)) {
+                update_reject(io_last_rej, SOLVE_REJ_OUT_OF_RANGE);
+                return false;
+            }
+        }
+
         // Concussion (1.0 s) & Flash (1.5 s) strict fuse gate: total_flight_t <= fuse - 0.15 s
         const float fuse_s = static_cast<float>(in.def.fuse_time_ms) * 0.001f;
         if ((in.def.kind == OFFHAND_CONCUSSION || in.def.kind == OFFHAND_FLASH) &&
@@ -1849,7 +1969,8 @@ private:
             return false;
         }
 
-        const SolveReject safe_rej = check_detonation_safety(in, det_pos, det_normal, cb, out.traces_used);
+        const SolveReject safe_rej =
+            check_detonation_safety(in, det_pos, det_normal, cb, out.traces_used, lob_brakes);
         if (safe_rej != SOLVE_OK) {
             update_reject(io_last_rej, safe_rej);
             return false;
@@ -1863,6 +1984,7 @@ private:
         out.anchor_target = aim_target;
         out.det_pos = det_pos;
         out.launch_vel = v_launch;
+        out.hold_until_release = lob_brakes;
         return true;
     }
 

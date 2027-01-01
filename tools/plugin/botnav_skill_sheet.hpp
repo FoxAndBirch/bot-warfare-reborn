@@ -689,9 +689,10 @@ inline Stage1LevelOut eval_profile(const char* name, const BotSkillProfile& prof
     Stage1LevelOut out{};
     out.profile = prof;
     out.row.name = (name != nullptr) ? name : "";
-    // Reflexes: smooth upper staircase (v2.2: Regular=50 locked at 580/270 ms & 265 deg/s; Legend 216/185 ms).
-    out.init_react_ms = detail::iround(detail::clampf(curve3(r, 910.0f, 580.0f, 175.0f), 100.0f, 1500.0f));
-    out.ready_react_ms = detail::iround(detail::clampf(curve3(r, 415.0f, 270.0f, 175.0f), 170.0f, 800.0f));
+    // Reflexes: 50 ms tick-aligned upper staircase (Regular=50 locked at 580/270 ms & 265 deg/s;
+    // Veteran 217 -> 250 ms tick, Elite 176 -> 200 ms tick, Legend 138 -> 150 ms tick even with +wait_spread).
+    out.init_react_ms = detail::iround(detail::clampf(curve3(r, 910.0f, 580.0f, 145.0f), 100.0f, 1500.0f));
+    out.ready_react_ms = detail::iround(detail::clampf(curve3(r, 415.0f, 270.0f, 123.0f), 123.0f, 800.0f));
     out.row.turn_deg_s = detail::clampf(curve3(r, 150.0f, 265.0f, 520.0f), 120.0f, 560.0f);
     out.row.pull_delay_s = detail::clampf(curve3(r, 0.20f, 0.15f, 0.085f), 0.06f, 0.22f);
     out.row.semi_floor_ms = detail::iround(detail::clampf(curve3(r, 400.0f, 295.0f, 165.0f), 120.0f, 500.0f));
@@ -701,8 +702,8 @@ inline Stage1LevelOut eval_profile(const char* name, const BotSkillProfile& prof
     const std::int32_t first_floor = (r >= 90.0f) ? 175 : 200;
     const std::int32_t re_floor = 150;
 #else
-    const std::int32_t first_floor = detail::iround(detail::clampf(curve3(r, 345.0f, 225.0f, 170.0f), 175.0f, 360.0f));
-    const std::int32_t re_floor = detail::iround(detail::clampf(curve3(r, 255.0f, 170.0f, 140.0f), 150.0f, 260.0f));
+    const std::int32_t first_floor = detail::iround(detail::clampf(curve3(r, 345.0f, 225.0f, 130.0f), 135.0f, 360.0f));
+    const std::int32_t re_floor = detail::iround(detail::clampf(curve3(r, 255.0f, 170.0f, 130.0f), 135.0f, 260.0f));
 #endif
     out.row.held_corner_min_ms = first_floor;
     const int hc_pct = (out.init_react_ms > 0) ? detail::iround(static_cast<float>(out.ready_react_ms * 100) /
@@ -712,16 +713,17 @@ inline Stage1LevelOut eval_profile(const char* name, const BotSkillProfile& prof
 
     // Aim: tracking share, comfort box, own-move lag, recoil pull, ranged burst shake_bar, overshoot,
     // aim_time, head_aim_pct (<=22% on Legend, never aimbot), lower_aim_pct, opening lock-in whiffs.
-    out.aim_time_s = detail::clampf(curve3(a, 0.55f, 0.30f, 0.16f), 0.05f, 1.50f);
+    out.aim_time_s = detail::clampf(curve3(a, 0.55f, 0.30f, 0.14f), 0.05f, 1.50f);
     out.row.share = detail::clampf(curve3(a, 0.05f, 0.42857146f, 0.95f), 0.0f, 1.0f);
-    out.row.comfort_deg = detail::clampf(curve3(a, 1.35f, 0.90f, 0.35f), 0.15f, 2.0f);
+    out.row.comfort_deg = detail::clampf(curve3(a, 1.35f, 0.90f, 0.22f), 0.15f, 2.0f);
     out.row.comfort_cap = (a < 25.0f) ? -1.0f : detail::clampf(curve3(a, 0.95f, 0.82f, 0.58f), 0.45f, 1.0f);
     out.row.own_move_tau_s = detail::clampf(curve3(a, 0.11f, 0.09285714f, 0.072f), 0.05f, 0.14f);
-    out.row.pull_gain = detail::clampf(curve3(a, 0.36f, 0.63f, 0.87f), 0.30f, 0.98f);
+    out.row.pull_gain = detail::clampf(curve3(a, 0.36f, 0.63f, 0.94f), 0.30f, 0.98f);
 #ifndef SKILL_MUTANT_SHAKE_BAR_BACKWARDS
     // Higher Aim tolerates more sight shake before pausing ranged bursts (>22 m);
-    // Regular=50 locked at v50 (1.54); Legend raised (~2.22); Unfair fires continuously.
-    out.row.shake_bar = detail::clampf(curve3(a, 1.10f, 1.5428572f, 2.35f), 0.90f, 2.60f);
+    // v0=1.50 anchors Rookie (1.51) & Casual (1.53) after removing duplicate aim_shake_scale;
+    // Regular=50 locked at v50 (1.54); Veteran 1.80 -> Elite 2.03 -> Legend 2.22; Unfair continuous.
+    out.row.shake_bar = detail::clampf(curve3(a, 1.50f, 1.5428572f, 2.35f), 0.90f, 2.60f);
 #else
     out.row.shake_bar = detail::clampf(curve3(a, 2.40f, 1.5428572f, 1.05f), 0.80f, 2.60f);
 #endif
@@ -734,10 +736,10 @@ inline Stage1LevelOut eval_profile(const char* name, const BotSkillProfile& prof
     out.row.head_aim_pct = (a <= 55.0f) ? 0 : detail::iround(detail::clampf((a - 55.0f) * (40.0f / 45.0f), 0.0f, 45.0f));
 #endif
     out.row.lower_aim_pct = (a >= 60.0f) ? 0 : detail::iround(detail::clampf(curve3(a, 75.0f, 10.0f, 0.0f), 0.0f, 80.0f));
-    // Opening Lock-In Whiffs: kept Rookie->Regular (Regular=50 locked at 14 u / 290 ms), trimmed Elite,
-    // stripped completely on Legend (Aim >= 90) and Unfair.
-    out.row.miss_side_u = (a >= 90.0f) ? 0.0f : detail::clampf(curve3(a, 29.0f, 14.0f, 0.0f), 0.0f, 32.0f);
-    out.row.miss_walk_ms = (a >= 90.0f) ? 0 : detail::iround(detail::clampf(curve3(a, 820.0f, 290.0f, 0.0f), 80.0f, 850.0f));
+    // Opening Lock-In Whiffs: kept Rookie->Regular (Regular=50 locked at 14 u / 290 ms), trimmed Veteran,
+    // stripped completely on Elite+ (Aim >= 78) and Unfair.
+    out.row.miss_side_u = (a >= 78.0f) ? 0.0f : detail::clampf(curve3(a, 29.0f, 14.0f, 0.0f), 0.0f, 32.0f);
+    out.row.miss_walk_ms = (a >= 78.0f) ? 0 : detail::iround(detail::clampf(curve3(a, 820.0f, 290.0f, 0.0f), 80.0f, 850.0f));
 
     // Habits: crosshair droop, after-fire tail, gun-up pre-ADS threshold, tactical low-cover & corners.
     out.row.droop_deg = detail::clampf(curve3(h, 8.0f, 0.0f, 0.0f), 0.0f, 10.0f);
@@ -753,8 +755,11 @@ inline Stage1LevelOut eval_profile(const char* name, const BotSkillProfile& prof
     out.dist_start_u = detail::iround(detail::clampf(curve3(g, 1400.0f, 3350.0f, 9000.0f), 800.0f, 15000.0f));
     out.dist_max_u = detail::iround(detail::clampf(curve3(g, 2800.0f, 5000.0f, 13000.0f), 1500.0f, 20000.0f));
     out.row.cook_margin_s = detail::clampf(curve3(a, 0.85f, 0.64f, 0.38f), 0.35f, 0.90f);
-    out.row.dist_slow_ms_per_1000u = detail::iround(detail::clampf(curve3(g, 482.5f, 320.0f, 120.0f), 0.0f, 520.0f));
-    out.row.dist_slow_cap_ms = detail::iround(detail::clampf(curve3(g, 1600.0f, 1100.0f, 378.0f), 0.0f, 1700.0f));
+    // Open-lane distance notice tax: tighten Veteran/Elite/Legend when !calm_feet; Unc (calm_feet) stays locked at 140/450 ms.
+    const float ds_rate_v100 = prof.calm_feet ? 120.0f : 70.0f;
+    const float ds_cap_v100  = prof.calm_feet ? 378.0f : 230.0f;
+    out.row.dist_slow_ms_per_1000u = detail::iround(detail::clampf(curve3(g, 482.5f, 320.0f, ds_rate_v100), 0.0f, 520.0f));
+    out.row.dist_slow_cap_ms = detail::iround(detail::clampf(curve3(g, 1600.0f, 1100.0f, ds_cap_v100), 0.0f, 1700.0f));
     out.row.tact_covpath = detail::iround(detail::clampf(curve3(g, 0.0f, 45.0f, 100.0f), 0.0f, 100.0f));
     out.row.tact_offangle = detail::iround(detail::clampf(curve3(g, 0.0f, 30.0f, 95.0f), 0.0f, 100.0f));
 
@@ -1116,9 +1121,11 @@ inline std::int32_t radar_help_dist_u(float game_sense) noexcept {
     return detail::iround(detail::clampf(curve3(game_sense, 325.0f, 1200.0f, 2530.0f), 300.0f, 2600.0f));
 }
 
-// 3. Noise v2 Real Ears steps_range multiplier (~0.60x Rookie -> 1.00x Regular -> ~1.15x Legend/Unc).
-inline float ear_steps_range_mult(float game_sense) noexcept {
-    return detail::clampf(curve3(game_sense, 0.50f, 1.00f, 1.17f), 0.50f, 1.20f);
+// 3. Noise v2 Real Ears steps_range multiplier (~0.60x Rookie -> 1.00x Regular -> ~1.27x Legend; Unc calm_feet locked at ~1.15x).
+inline float ear_steps_range_mult(float game_sense, bool calm_feet = false) noexcept {
+    const float v100 = calm_feet ? 1.17f : 1.30f;
+    const float hi   = calm_feet ? 1.20f : 1.30f;
+    return detail::clampf(curve3(game_sense, 0.50f, 1.00f, v100), 0.50f, hi);
 }
 
 // 4. Sky Shadow Map & Sky Shelter helpers.
@@ -1205,10 +1212,14 @@ struct QuietApproachParams {
     std::int32_t sd_crouch_max_ms = 1500;
 };
 
-inline QuietApproachParams quiet_approach_params(float habits) noexcept {
+inline QuietApproachParams quiet_approach_params(float habits, bool calm_feet = false) noexcept {
     QuietApproachParams out{};
-    out.adoption_01 = detail::clampf(curve3(habits, 0.00f, 0.55f, 1.00f), 0.00f, 1.00f);
-    out.sprint_drop_dist_u = detail::clampf(curve3(habits, 120.0f, 320.0f, 430.0f), 100.0f, 450.0f);
+    // Non-calm_feet tiers plateau at ~0.72 adoption / ~360 u sprint-drop on Legend so upper-tier lobbies
+    // stay brisk, while Unc (calm_feet == true) keeps full ~0.95 adoption / ~420 u methodical slicing.
+    const float adopt_v100 = calm_feet ? 1.00f : 0.74f;
+    const float drop_v100  = calm_feet ? 430.0f : 365.0f;
+    out.adoption_01 = detail::clampf(curve3(habits, 0.00f, 0.55f, adopt_v100), 0.00f, 1.00f);
+    out.sprint_drop_dist_u = detail::clampf(curve3(habits, 120.0f, 320.0f, drop_v100), 100.0f, 450.0f);
     out.ads_pie_dist_u = detail::clampf(curve3(habits, 0.0f, 100.0f, 155.0f), 0.0f, 160.0f);
     out.sd_crouch_max_ms = detail::iround(detail::clampf(curve3(habits, 0.0f, 1500.0f, 2500.0f), 0.0f, 2500.0f));
     return out;
@@ -1241,9 +1252,10 @@ struct BuddySkillParams {
     float overwatch_rate_01 = 0.55f;
 };
 
-inline BuddySkillParams buddy_skill_params(float game_sense) noexcept {
+inline BuddySkillParams buddy_skill_params(float game_sense, bool calm_feet = false) noexcept {
     BuddySkillParams out{};
-    out.trade_delay_ms = detail::iround(detail::clampf(curve3(game_sense, 1100.0f, 500.0f, 180.0f), 150.0f, 1200.0f));
+    const float delay_v100 = calm_feet ? 180.0f : 120.0f;
+    out.trade_delay_ms = detail::iround(detail::clampf(curve3(game_sense, 1100.0f, 500.0f, delay_v100), 150.0f, 1200.0f));
     out.trade_rate_01 = detail::clampf(curve3(game_sense, 0.10f, 0.60f, 0.95f), 0.05f, 1.00f);
     out.overwatch_rate_01 = detail::clampf(curve3(game_sense, 0.10f, 0.55f, 0.95f), 0.05f, 1.00f);
     return out;
@@ -1328,10 +1340,12 @@ inline float pre_ads_min_prob_for(float habits) noexcept {
     return detail::clampf(curve3(habits, 0.99f, 0.68f, 0.24f), 0.15f, 1.0f);
 }
 
-// 15. Center-to-edge peripheral notice multiplier at outer FOV edge (1.0x on Unfair).
-inline float peripheral_edge_mult(float game_sense, bool unfair_override = false) noexcept {
+// 15. Center-to-edge peripheral notice multiplier at outer FOV edge (1.0x on Unfair; Unc calm_feet locked at 1.52x).
+inline float peripheral_edge_mult(float game_sense, bool unfair_override = false, bool calm_feet = false) noexcept {
     if (unfair_override) return 1.0f;
-    return detail::clampf(curve3(game_sense, 2.70f, 2.20f, 1.45f), 1.0f, 3.0f);
+    const float v100 = calm_feet ? 1.45f : 1.15f;
+    const float lo   = calm_feet ? 1.0f  : 1.15f;
+    return detail::clampf(curve3(game_sense, 2.70f, 2.20f, v100), lo, 3.0f);
 }
 
 // 16. Head-only / tiny silhouette notice multiplier beyond 600 u (1.0x on Unfair).
@@ -1380,7 +1394,7 @@ inline NearMissSkillParams near_miss_params(float game_sense, bool unfair_overri
 }
 
 // 19. Pub-Lobby Comms & gunfire/skull blur/reach for push_clear & Belief filters.
-// callout_ready_level: 0 = no Ready/Alert (Rookie/Casual/Regular), 1 = Alert max (Vet/Elite), 2 = Full Ready (Legend/Unc/Unfair).
+// callout_ready_level: 0 = no Ready/Alert (Rookie/Casual/Regular), 1 = Alert max (Vet), 2 = Full Ready (Elite/Legend/Unc/Unfair).
 struct CommsSkillParams {
     bool allow_team_callouts = true;
     float callout_max_dist_u = 600.0f;
@@ -1393,7 +1407,8 @@ struct CommsSkillParams {
     float shot_blur_max_u = 220.0f;
     float audio_reach_u = 850.0f;
 };
-inline CommsSkillParams comms_skill_params(float game_sense, bool unfair_override = false) noexcept {
+inline CommsSkillParams comms_skill_params(float game_sense, bool unfair_override = false,
+                                           bool calm_feet = false) noexcept {
     CommsSkillParams out{};
     if (unfair_override) {
         out.allow_team_callouts = true;
@@ -1412,11 +1427,12 @@ inline CommsSkillParams comms_skill_params(float game_sense, bool unfair_overrid
     out.callout_max_dist_u = out.allow_team_callouts
         ? detail::clampf(curve3(game_sense, 0.0f, 600.0f, 1600.0f), 0.0f, 1600.0f)
         : 0.0f;
-    out.callout_delay_min_ms = detail::iround(detail::clampf(curve3(game_sense, 1100.0f, 650.0f, 260.0f), 150.0f, 1200.0f));
+    const float delay_min_v100 = calm_feet ? 260.0f : 200.0f;
+    out.callout_delay_min_ms = detail::iround(detail::clampf(curve3(game_sense, 1100.0f, 650.0f, delay_min_v100), 150.0f, 1200.0f));
     out.callout_delay_max_ms = detail::iround(detail::clampf(curve3(game_sense, 1600.0f, 1050.0f, 440.0f), 250.0f, 1800.0f));
     out.callout_blur_min_u = detail::clampf(curve3(game_sense, 160.0f, 100.0f, 28.0f), 16.0f, 200.0f);
     out.callout_blur_max_u = detail::clampf(curve3(game_sense, 240.0f, 160.0f, 43.0f), 32.0f, 260.0f);
-    out.callout_ready_level = (game_sense >= 90.0f) ? 2u : ((game_sense >= 60.0f) ? 1u : 0u);
+    out.callout_ready_level = (game_sense >= 80.0f) ? 2u : ((game_sense >= 60.0f) ? 1u : 0u);
     out.shot_blur_min_u = detail::clampf(curve3(game_sense, 220.0f, 140.0f, 45.0f), 40.0f, 260.0f);
     out.shot_blur_max_u = detail::clampf(curve3(game_sense, 320.0f, 220.0f, 75.0f), 70.0f, 360.0f);
     out.audio_reach_u = detail::clampf(curve3(game_sense, 500.0f, 850.0f, 1650.0f), 450.0f, 1800.0f);
@@ -1455,23 +1471,25 @@ inline EagerTriggerParams eager_trigger_params(float habits, float aim, std::siz
     EagerTriggerParams out{};
     out.enabled = true;
     out.max_dist_u = detail::clampf(curve3(aim, 820.0f, 920.0f, 980.0f), 750.0f, 1000.0f);
-    out.min_ads_frac = detail::clampf(curve3(sk, 0.65f, 0.72f, 0.82f) + ads_adj, 0.60f, 0.88f);
-    out.max_cone_deg = detail::clampf(curve3(sk, 14.0f, 12.0f, 10.0f) + cone_adj, 9.0f, 15.0f);
+    // Rookie->Regular ramps 0.65->0.72, then Veteran/Elite/Legend draw slightly earlier (0.68/0.64/0.62)
+    // with a tighter cone so Regular never fires earlier in ADS than Elite/Legend!
+    out.min_ads_frac = detail::clampf(curve3(sk, 0.65f, 0.72f, 0.60f) + ads_adj, 0.55f, 0.85f);
+    out.max_cone_deg = detail::clampf(curve3(sk, 14.0f, 12.0f, 10.5f) + cone_adj, 9.0f, 15.0f);
     return out;
 }
 
-// 22. Opening Lock-In Whiff probability: Rookie->Regular intact, trimmed on Elite, 0.0 on Legend (Aim >= 90) & Unfair.
+// 22. Opening Lock-In Whiff probability: Rookie->Regular intact, trimmed on Veteran, 0.0 on Elite+ (Aim >= 78) & Unfair.
 // Weighted toward surprise / moving / hard-flick fights; much rarer on Ready held angles.
 inline float opening_whiff_prob(float aim, bool is_ready_angle, bool target_moving, bool hard_flick,
                                 bool unfair_override = false) noexcept {
-    if (unfair_override || aim >= 90.0f) return 0.0f;
+    if (unfair_override || aim >= 78.0f) return 0.0f;
     if (aim <= 33.0f) {
         return is_ready_angle ? 0.65f : 1.0f;
     }
-    float p = detail::clampf(curve3(aim, 1.0f, 0.78f, 0.0f), 0.0f, 1.0f);
+    float p = detail::clampf(curve3(aim, 1.0f, 0.78f, -0.60f), 0.0f, 1.0f);
     if (target_moving || hard_flick) p += 0.12f;
     if (is_ready_angle) {
-        p *= (aim >= 80.0f && !target_moving && !hard_flick) ? 0.15f : 0.30f;
+        p *= 0.30f;
     }
     return detail::clampf(p, 0.0f, 1.0f);
 }
@@ -1730,9 +1748,10 @@ struct HumanGunplayV2Params {
     std::int32_t hasty_turn_bloom_ms = 0;        // 350-450 ms hasty-turn bloom window
     std::uint8_t flinch_tier_bucket = 1u;        // 0=Rookie/Cas, 1=Regular, 2=Vet/Unc, 3=Elite, 4=Legend
     float        p0_dmg_blur_deg = 0.0f;         // deterministic P0_DAMAGE_TURN yaw blur (+-18 Reg, +-10 Legend, 0 Unfair)
-    float        busy_periph_inner_rate = 1.0f;  // partial_seen_ms scale at 15 deg while shooting Target A (0.55 Reg -> 0.65 Leg)
-    float        busy_periph_edge_rate = 1.0f;   // partial_seen_ms scale at outer edge while shooting Target A (0.20 Reg -> 0.35 Leg)
-    float        ads_idle_edge_tax = 0.0f;       // unexpected ADS idle off-axis tax past 12 deg (+0.48 Reg -> +0.22 Leg)
+    float        busy_periph_inner_rate = 1.0f;  // partial_seen_ms scale at 15 deg while shooting Target A (0.55 Reg -> 0.78 Leg; Unc 0.65)
+    float        busy_periph_edge_rate = 1.0f;   // partial_seen_ms scale at outer edge while shooting Target A (0.20 Reg -> 0.52 Leg; Unc 0.35)
+    float        ads_idle_edge_tax = 0.0f;       // unexpected ADS idle off-axis tax past 12 deg (+0.48 Reg -> +0.14 Leg; Unc +0.23)
+    std::int32_t active_commit_ms = 650;         // 1v2 active-fire commit window (650 Reg/Unc -> 544 Vet -> 439 Eli -> 353 Leg)
     float        kick_jitter_scale = 0.0f;       // gun-kick burst jitter scale past 8 m (1.0 Reg -> 0.45 Leg)
 };
 
@@ -1746,20 +1765,20 @@ inline HumanGunplayV2Params human_gunplay_v2_params(float aim, float reflexes, f
     const float sg = detail::clampf(game_sense, 0.0f, 100.0f);
     (void)steadiness;
 
-    out.cqc_lag_max_add_s   = detail::clampf(curve3(sa, 0.110f, 0.075f, 0.010f), 0.018f, 0.110f);
-    out.cqc_bloom_max_deg   = detail::clampf(curve3(sa, 1.75f, 1.20f, 0.20f), 0.30f, 1.75f);
+    out.cqc_lag_max_add_s   = detail::clampf(curve3(sa, 0.110f, 0.075f, 0.002f), 0.010f, 0.110f);
+    out.cqc_bloom_max_deg   = detail::clampf(curve3(sa, 1.75f, 1.20f, 0.05f), 0.18f, 1.75f);
     out.flick_vel_track_01  = detail::clampf(curve3(sa, 0.25f, 0.45f, 0.92f), 0.30f, 0.85f);
-    out.cqc_spatial_floor_u = detail::clampf(curve3(sa, 6.0f, 4.5f, 1.2f), 1.6f, 5.8f);
-    out.long_base_floor_deg = detail::clampf(curve3(sa, 1.76f, 1.05f, 0.21f), 0.38f, 1.65f);
+    out.cqc_spatial_floor_u = detail::clampf(curve3(sa, 6.0f, 4.5f, 0.4f), 0.9f, 5.8f);
+    out.long_base_floor_deg = detail::clampf(curve3(sa, 1.76f, 1.05f, 0.12f), 0.22f, 1.65f);
     out.head_only_aim_mult  = detail::clampf(curve3(sa, 1.45f, 1.35f, 1.12f), 1.15f, 1.45f);
-    if (sa < 88.0f) {
+    if (sa < 78.0f) {
         out.opening_whiff_min_u = detail::clampf(curve3(sa, 18.0f, 15.0f, 9.2f), 11.5f, 18.0f);
     } else {
         out.opening_whiff_min_u = 0.0f;
     }
-    out.hit_bloom_deg = detail::clampf(curve3(sa, 1.12f, 0.85f, 0.32f), 0.40f, 1.10f);
+    out.hit_bloom_deg = detail::clampf(curve3(sa, 1.12f, 0.85f, 0.12f), 0.20f, 1.10f);
     out.hit_bloom_ms  = detail::iround(detail::clampf(curve3(sr, 335.0f, 300.0f, 245.0f), 250.0f, 320.0f));
-    out.hasty_turn_bloom_deg = detail::clampf(curve3(sa, 1.18f, 0.90f, 0.38f), 0.45f, 1.15f);
+    out.hasty_turn_bloom_deg = detail::clampf(curve3(sa, 1.18f, 0.90f, 0.16f), 0.22f, 1.15f);
     out.hasty_turn_bloom_ms  = detail::iround(detail::clampf(curve3(sr, 465.0f, 420.0f, 345.0f), 350.0f, 450.0f));
 
     if (calm_feet) {
@@ -1777,9 +1796,17 @@ inline HumanGunplayV2Params human_gunplay_v2_params(float aim, float reflexes, f
     }
 
     out.p0_dmg_blur_deg        = detail::clampf(curve3(sg, 22.0f, 18.0f, 9.5f), 10.0f, 22.0f);
-    out.busy_periph_inner_rate = detail::clampf(curve3(sg, 0.50f, 0.55f, 0.66f), 0.50f, 0.65f);
-    out.busy_periph_edge_rate  = detail::clampf(curve3(sg, 0.16f, 0.20f, 0.37f), 0.16f, 0.35f);
-    out.ads_idle_edge_tax      = detail::clampf(curve3(sg, 0.55f, 0.48f, 0.20f), 0.22f, 0.55f);
+    if (calm_feet) {
+        out.busy_periph_inner_rate = detail::clampf(curve3(sg, 0.50f, 0.55f, 0.66f), 0.50f, 0.65f);
+        out.busy_periph_edge_rate  = detail::clampf(curve3(sg, 0.16f, 0.20f, 0.37f), 0.16f, 0.35f);
+        out.ads_idle_edge_tax      = detail::clampf(curve3(sg, 0.55f, 0.48f, 0.20f), 0.22f, 0.55f);
+        out.active_commit_ms       = 650;
+    } else {
+        out.busy_periph_inner_rate = detail::clampf(curve3(sg, 0.50f, 0.55f, 0.80f), 0.50f, 0.80f);
+        out.busy_periph_edge_rate  = detail::clampf(curve3(sg, 0.16f, 0.20f, 0.55f), 0.16f, 0.55f);
+        out.ads_idle_edge_tax      = detail::clampf(curve3(sg, 0.55f, 0.48f, 0.10f), 0.10f, 0.55f);
+        out.active_commit_ms       = detail::iround(detail::clampf(curve3(sg, 650.0f, 650.0f, 320.0f), 320.0f, 650.0f));
+    }
     out.kick_jitter_scale      = detail::clampf(curve3(sa, 1.25f, 1.00f, 0.40f), 0.45f, 1.25f);
     return out;
 }

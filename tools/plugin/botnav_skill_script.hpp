@@ -281,7 +281,7 @@ inline ScriptV32Block script_values_v32(const BotSkillProfile& prof, std::size_t
     out.script.complete = true;
 
     out.help_dist_u = radar_help_dist_u(prof.game_sense);
-    out.steps_range_mult = ear_steps_range_mult(prof.game_sense);
+    out.steps_range_mult = ear_steps_range_mult(prof.game_sense, prof.calm_feet);
     out.ride = ride_skill_params(prof.reflexes, prof.aim, prof.unfair_override);
     out.laptop = laptop_cover_params(prof.habits);
     out.equip = equipment_skill_params(prof.reflexes, prof.habits, prof.game_sense, prof.unfair_override);
@@ -336,9 +336,44 @@ constexpr std::uint32_t kPersonaFlagUncRoster          = 1u << 1;
 constexpr std::uint32_t kPersonaFlagDisableFemboy      = 1u << 2;
 constexpr std::uint32_t kPersonaFlagPreserveIfAssigned = 1u << 3;
 
+inline constexpr bool is_ascii_alpha_char(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// Boundary-aware matcher for short femboy fragments ("fox", "cat", "nya") matching bwded_botnames.hpp:
+// avoids false positives on ordinary/WW2 handles (Hellcat, Wildcat, Tomcat, Catapult, Foxhole,
+// Foxtrot, Foxhound, Tanya, Anya) while preserving all intended femboy handles.
+inline bool match_short_femboy_frag(std::string_view low, std::string_view frag) noexcept {
+    const std::size_t flen = frag.size();
+    std::size_t pos = 0u;
+    while ((pos = low.find(frag, pos)) != std::string_view::npos) {
+        const bool left_ok = (pos == 0u) || !is_ascii_alpha_char(low[pos - 1u]);
+        if (left_ok) {
+            if (frag == "nya") return true;
+            const std::size_t end = pos + flen;
+            const bool right_end = (end >= low.size()) || !is_ascii_alpha_char(low[end]);
+            if (right_end) return true;
+            const std::string_view tail = low.substr(end);
+            if (tail.starts_with("boy") || tail.starts_with("girl")) return true;
+            if (frag == "cat" && (tail[0] == 's' || tail[0] == 'z') &&
+                (tail.size() == 1u || !is_ascii_alpha_char(tail[1]))) {
+                return true;
+            }
+            if (frag == "fox") {
+                if (tail[0] == 'y' && (tail.size() == 1u || !is_ascii_alpha_char(tail[1]))) return true;
+                if ((tail.starts_with("ie") || tail.starts_with("es")) &&
+                    (tail.size() == 2u || !is_ascii_alpha_char(tail[2]))) {
+                    return true;
+                }
+            }
+        }
+        pos += 1u;
+    }
+    return false;
+}
+
 // Canonical MW3 _bot_personality.gsc roster predicates (shared by MW3 & WaW).
 inline bool is_femboy_name(std::string_view bot_name) noexcept {
-    // Exact parity with MW3 _bot_personality.gsc::bot_is_femboy_name()
     if (bot_name.empty()) return false;
     char low[64]{};
     const std::size_t n = (bot_name.size() < 63u) ? bot_name.size() : 63u;
@@ -346,13 +381,15 @@ inline bool is_femboy_name(std::string_view bot_name) noexcept {
         low[i] = static_cast<char>(std::tolower(static_cast<unsigned char>(bot_name[i])));
     }
     const std::string_view s(low, n);
-    return s.find("uwu") != std::string_view::npos ||
-           s.find("owo") != std::string_view::npos ||
-           s.find("nya") != std::string_view::npos ||
-           s.find("fox") != std::string_view::npos ||
-           s.find("cat") != std::string_view::npos ||
-           s.find("_boy") != std::string_view::npos ||
-           s.find("nasenbluten") != std::string_view::npos;
+    if (s.find("uwu") != std::string_view::npos ||
+        s.find("owo") != std::string_view::npos ||
+        s.find("_boy") != std::string_view::npos ||
+        s.find("nasenbluten") != std::string_view::npos) {
+        return true;
+    }
+    return match_short_femboy_frag(s, "fox") ||
+           match_short_femboy_frag(s, "cat") ||
+           match_short_femboy_frag(s, "nya");
 }
 
 inline constexpr bool is_tdm_hard_camper(std::size_t arch_id) noexcept {
@@ -506,7 +543,12 @@ inline std::array<float, kArchetypeCount> eval_name_leans(std::string_view bot_n
     for (std::size_t r = 0u; r < kNameLeanCount; ++r) {
         const NameLeanRow& row = kNameLeans[r];
         if (!row.frag || !*row.frag || !row.ids_csv) continue;
-        if (low.find(row.frag) == std::string::npos) continue;
+        const std::string_view fv(row.frag);
+        if (fv == "fox" || fv == "cat" || fv == "nya") {
+            if (!match_short_femboy_frag(low, fv)) continue;
+        } else if (low.find(row.frag) == std::string::npos) {
+            continue;
+        }
 
         const std::string_view csv(row.ids_csv);
         std::size_t pos = 0u;
@@ -702,7 +744,14 @@ public:
             std::array<float, kArchetypeCount> weights{};
             float total = 0.0f;
             const bool femboy_name_ok = is_femboy_name(in.bot_name);
-            for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
+            // Deterministically bind a non-Unc femboy-named bot onto ARCH_FEMBOY (19) when the
+            // single match femboy coin hit and no femboy is assigned yet, so effective match rate
+            // matches bots_personality_femboy (default 10%) instead of diluting to ~2% against 18 other roles.
+            if (use_leans && coin_femboy_ && !hard_ban_femboy && !out.skill_profile.unc_roster &&
+                femboy_name_ok && arch_counts_[19] == 0u && in_persona_pool(in.persona_pool_mode, 19u)) {
+                picked = 19;
+            }
+            if (picked < 0) for (std::size_t i = 0u; i < kArchetypeCount; ++i) {
                 if (i == 19u && (hard_ban_femboy || !coin_femboy_ || (require_femboy_name_ && !femboy_name_ok))) {
                     continue;
                 }

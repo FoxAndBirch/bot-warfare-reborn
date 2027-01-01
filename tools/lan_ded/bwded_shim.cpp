@@ -79,6 +79,9 @@ std::string g_last_popup_status;
 ReturnSnapshot g_return_snap;
 int g_active_port = 0;
 std::vector<LobbyBotEntry> g_lobby_roster;
+LobbyRollResult g_lobby_roll_result;
+std::string g_lobby_roll_sig;
+int g_last_auto_chem = -1;
 uint32_t g_lobby_gen = 0;
 bool g_usermaps_published = false;
 std::string g_last_usermaps_csv;
@@ -199,10 +202,12 @@ void report_arm_error(const std::string& reason) {
 }
 
 int pick_free_udp_port() {
-    for (int port = kMinSessionPort; port <= kMaxSessionPort; ++port) {
-        if (is_udp_port_free(port)) return port;
+    int last_port = 0;
+    {
+        std::lock_guard<std::mutex> lk(g_session_mu);
+        last_port = g_active_port;
     }
-    return 0;
+    return select_next_udp_port(last_port, is_udp_port_free);
 }
 
 void signal_host_stop() {
@@ -226,7 +231,8 @@ void signal_host_stop() {
 }
 
 // Wait up to `wait_ms` for bwded-host.exe to finish take_out() and exit cleanly.
-void wait_for_host_exit(uint32_t host_pid, uint32_t wait_ms) {
+// When `respect_poll_stop` is true, aborts in <=50 ms if Start Game sets g_poll_stop.
+void wait_for_host_exit(uint32_t host_pid, uint32_t wait_ms, bool respect_poll_stop = false) {
     HANDLE wait_h = nullptr;
     {
         std::lock_guard<std::mutex> lk(g_session_mu);
@@ -247,14 +253,13 @@ void wait_for_host_exit(uint32_t host_pid, uint32_t wait_ms) {
         }
     }
     if (!wait_h) return;
-    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
-    DWORD w = WAIT_TIMEOUT;
-    while (std::chrono::steady_clock::now() < dl) {
-        w = WaitForSingleObject(wait_h, 100);
-        if (w == WAIT_OBJECT_0) break;
-    }
-    log_line("wait_for_host_exit(" + std::to_string(wait_ms) + " ms): wait=" +
-             (w == WAIT_OBJECT_0 ? "exited" : "timeout"));
+    const bool exited = wait_handle_interruptible(
+        wait_ms, &g_poll_stop, respect_poll_stop,
+        [&](uint32_t slice_ms) { return WaitForSingleObject(wait_h, slice_ms) == WAIT_OBJECT_0; });
+    const char* outcome = exited ? "exited"
+                        : (respect_poll_stop && g_poll_stop.load()) ? "interrupted"
+                        : "timeout";
+    log_line("wait_for_host_exit(" + std::to_string(wait_ms) + " ms): wait=" + outcome);
     CloseHandle(wait_h);
 }
 
@@ -348,44 +353,70 @@ int parse_dvar_int_default(const char* raw, int def_val) {
     }
 }
 
-std::vector<LobbyBotEntry> roll_and_publish_lobby_roster_from_cfg(LobbyRollConfig cfg) {
+double parse_dvar_double_default(const char* raw, double def_val) {
+    if (!raw || raw[0] == '\0') return def_val;
+    try {
+        return std::stod(raw);
+    } catch (...) {
+        return def_val;
+    }
+}
+
+std::vector<LobbyBotEntry> roll_and_publish_lobby_roster_from_cfg(LobbyRollConfig cfg,
+                                                                  bool pace_chunks = false) {
     if (!g_armed.load() || !g_launch.lan || g_launch.dedicated) return {};
     if (!g_plutonium_root.empty()) {
         std::string raw_bots;
-        if (read_file_text(g_plutonium_root / "storage" / "iw5" / "bots.txt", &raw_bots)) {
+        if (read_file_text(resolve_owner_bots_txt_path(g_plutonium_root), &raw_bots)) {
             cfg.owner_names = parse_bots_txt_lines(raw_bots);
         }
     }
 
     uint32_t next_gen = 0;
+    int prev_auto = -1;
     {
         std::lock_guard<std::mutex> lk(g_session_mu);
         next_gen = g_lobby_gen + 1;
+        prev_auto = g_last_auto_chem;
     }
     cfg.seed = make_session_seed("lobby-" + std::to_string(next_gen));
+    if (cfg.prev_auto_chem < 0) cfg.prev_auto_chem = prev_auto;
 
-    std::vector<LobbyBotEntry> roster = roll_lobby_roster(cfg);
+    const std::string cfg_sig = lobby_roll_config_signature(cfg);
+    LobbyRollResult rolled = roll_lobby_roster_full(cfg);
     {
         std::lock_guard<std::mutex> lk(g_session_mu);
-        g_lobby_roster = roster;
+        g_lobby_roster = rolled.roster;
+        g_lobby_roll_result = rolled;
+        g_lobby_roll_sig = cfg_sig;
+        if (rolled.chem_is_auto) g_last_auto_chem = rolled.chem_id;
         g_lobby_gen = next_gen;
     }
-    queue_cmd(build_lobby_roster_dvars_cmd(roster, next_gen));
+    const std::string cmd = build_lobby_roster_dvars_cmd(rolled, next_gen);
+    const auto chunks = split_cbuf_cmd_chunks(cmd, 2048);
+    for (size_t ci = 0; ci < chunks.size(); ++ci) {
+        if (ci > 0 && pace_chunks) std::this_thread::sleep_for(std::chrono::milliseconds(15));
+        queue_cmd(chunks[ci]);
+    }
     log_line("lobby_roll: gen=" + std::to_string(next_gen) +
-             " bots=" + std::to_string(roster.size()) +
+             " bots=" + std::to_string(rolled.roster.size()) +
              " humans=" + std::to_string(cfg.human_count) +
              " fill=" + std::to_string(cfg.fill) +
              " mode=" + std::to_string(cfg.fill_mode) +
+             " map=" + rolled.resolved_map +
+             " gt=" + rolled.gametype +
+             " chem=" + std::to_string(rolled.chem_id) + "(" + rolled.chem_label + "," +
+             (rolled.chem_is_auto ? "auto" : "locked") + ")" +
+             " seed=" + std::to_string(rolled.lobby_seed) +
+             " chunks=" + std::to_string(chunks.size()) +
              " skill=" + cfg.skill +
              " own=" + cfg.skill_own_team +
              " rank_mode=" + std::to_string(cfg.loadout_rank_mode));
-    return roster;
+    return rolled.roster;
 }
 
 // Main-thread only (uses Dvar_GetVariantString via get_str_copy, safe with 2-slot va() ring).
-std::vector<LobbyBotEntry> roll_and_publish_lobby_roster() {
-    if (!g_armed.load() || !g_launch.lan || g_launch.dedicated) return {};
-
+LobbyRollConfig read_live_lobby_roll_config_main_thread() {
     LobbyRollConfig cfg;
     cfg.fill = parse_dvar_int_default(get_str_copy("bots_manage_fill").c_str(), 0);
     cfg.fill_mode = parse_dvar_int_default(get_str_copy("bots_manage_fill_mode").c_str(), 0);
@@ -393,10 +424,15 @@ std::vector<LobbyBotEntry> roll_and_publish_lobby_roster() {
     const std::string raw_skill = get_str_copy("bots_skill");
     const std::string raw_own = get_str_copy("bots_skill_own_team");
     const std::string raw_gt = get_str_copy("ui_gametype");
+    const std::string raw_map = get_str_copy("ui_mapname");
     cfg.skill = !raw_skill.empty() ? raw_skill : "regular";
     cfg.skill_own_team = !raw_own.empty() ? raw_own : "same";
     cfg.gametype = !raw_gt.empty() ? raw_gt : "war";
+    cfg.ui_mapname = !raw_map.empty() ? raw_map : "mp_dome";
+    cfg.custom_map = get_str_copy("bw_custom_map");
+    cfg.custom_map_stock = get_str_copy("bw_custom_map_stock");
     cfg.loadout_rank_mode = parse_dvar_int_default(get_str_copy("bots_loadout_rank").c_str(), -3);
+    cfg.loadout_rank_spread = parse_dvar_double_default(get_str_copy("bots_loadout_rank_spread").c_str(), 8.0);
     cfg.loadout_prestige_mode = parse_dvar_int_default(get_str_copy("bots_loadout_prestige").c_str(), -2);
     cfg.random_names = parse_dvar_default_on(get_str_copy("bw_ded_random_names").c_str());
     cfg.owner_name_share_pct = std::clamp(
@@ -410,8 +446,30 @@ std::vector<LobbyBotEntry> roll_and_publish_lobby_roster() {
         if (!raw_unc.empty()) {
             cfg.unc_cameo_pct = std::clamp(parse_dvar_int_default(raw_unc.c_str(), 50), 0, 100);
         }
+        const std::string raw_chem = get_str_copy("bots_brain_chemistry");
+        if (!raw_chem.empty()) {
+            const int bc = parse_dvar_int_default(raw_chem.c_str(), -1);
+            cfg.brain_chemistry = (bc >= 0 && bc < static_cast<int>(botlobby::kChemCount)) ? bc : -1;
+        }
+        const std::string raw_pmode = get_str_copy("bots_personality");
+        if (!raw_pmode.empty()) {
+            cfg.personality_mode = std::clamp(parse_dvar_int_default(raw_pmode.c_str(), 1), 0, 2);
+        }
+        const std::string raw_pforce = get_str_copy("bots_personality_force");
+        if (!raw_pforce.empty()) cfg.personality_force = raw_pforce;
+        const std::string raw_pnames = get_str_copy("bots_personality_names");
+        if (!raw_pnames.empty()) cfg.personality_names = parse_dvar_default_on(raw_pnames.c_str());
+        const std::string raw_str = get_str_copy("bots_personality_streamer");
+        if (!raw_str.empty()) cfg.streamer_pct = std::clamp(parse_dvar_int_default(raw_str.c_str(), 50), 0, 100);
+        const std::string raw_ab = get_str_copy("bots_personality_actualbot");
+        if (!raw_ab.empty()) cfg.actualbot_pct = std::clamp(parse_dvar_int_default(raw_ab.c_str(), 50), 0, 100);
     }
-    return roll_and_publish_lobby_roster_from_cfg(std::move(cfg));
+    return cfg;
+}
+
+std::vector<LobbyBotEntry> roll_and_publish_lobby_roster() {
+    if (!g_armed.load() || !g_launch.lan || g_launch.dedicated) return {};
+    return roll_and_publish_lobby_roster_from_cfg(read_live_lobby_roll_config_main_thread(), /*pace_chunks=*/false);
 }
 
 // Thread-safe map scanner: uses only g_plutonium_root / g_plugins_dir + SEH-copied type-7 fs_basepath
@@ -950,7 +1008,16 @@ void lobby_roll_poll_loop() {
                             if (fv > 0) cfg.femboy_chance_pct = std::clamp(fv, 0, 100);
                         }
                     }
-                    roll_and_publish_lobby_roster_from_cfg(std::move(cfg));
+                    {
+                        const std::string raw_sp = seh_read_string_dvar("bots_loadout_rank_spread");
+                        if (!raw_sp.empty()) {
+                            cfg.loadout_rank_spread = std::fabs(parse_dvar_double_default(raw_sp.c_str(), 8.0));
+                        } else {
+                            const int sp_i = get_int("bots_loadout_rank_spread");
+                            if (sp_i != 0) cfg.loadout_rank_spread = std::fabs(static_cast<double>(sp_i));
+                        }
+                    }
+                    roll_and_publish_lobby_roster_from_cfg(std::move(cfg), /*pace_chunks=*/true);
                     refresh_usermaps_dvar(/*force=*/false, /*pace_chunks=*/true);
                     refresh_map_data_missing_dvar(/*force=*/false);
                     refresh_installed_versions_dvar(/*force=*/false);
@@ -1200,7 +1267,7 @@ void poll_host_worker(fs::path status_path, int port, uint32_t host_pid,
         std::this_thread::sleep_for(std::chrono::milliseconds(connected ? 100 : 200));
     }
     if (need_wait_host_exit && host_pid != 0 && pid_alive(host_pid)) {
-        wait_for_host_exit(host_pid, 6000);
+        wait_for_host_exit(host_pid, 6000, /*respect_poll_stop=*/true);
     }
     g_session_connected.store(false);
     g_session_stopping.store(false);
@@ -1259,19 +1326,22 @@ void __cdecl hooked_xpartygo() {
                                                 cur_ingame,
                                                 conn_state_valid,
                                                 cur_conn_state)) {
-            log_line("START GAME: draining prior " +
+            log_line("START GAME: non-blocking handoff of prior " +
                      std::string(g_session_stopping.load() ? "stopping" : "disconnected") +
                      " session before launch (conn_state=" +
                      (conn_state_valid ? std::to_string(cur_conn_state) : std::string("n/a")) + ")");
             g_poll_stop.store(true);
-            stop_and_wait_host(6000);
+            g_session_stopping.store(true);
+            signal_host_stop();
             if (g_poll_thread.joinable()) {
                 g_poll_thread.join();
             }
+            // Brief <=500 ms grace for the fast-exiting host to release its marker; any remaining
+            // wait/sweep runs off the main thread inside the newly spawned bwded-host.exe.
+            wait_for_host_exit(0, 500, /*respect_poll_stop=*/false);
             g_session_connected.store(false);
             g_session_stopping.store(false);
             g_session_active.store(false);
-            sweep_stale_session_if_needed();
         }
     }
 
@@ -1437,24 +1507,32 @@ void __cdecl hooked_xpartygo() {
         }
     }
 
-    // Include pre-rolled lobby roster so in-match names, tiers, levels & prestiges match 1-for-1.
-    std::vector<LobbyBotEntry> lobby_roster;
+    // Include pre-rolled lobby roster + Match-1 seed/chemistry so in-match names, tags,
+    // calling cards, emblems, tiers, levels, archetypes, and Spotlight chemistry match 1-for-1.
+    // Re-roll if seed is missing, map/gametype drifted, bot count changed, or any setting changed;
+    // clear completely when want_bots == 0 so stale lobby_bots/lobby_seed/lobby_chem_* never ship.
+    LobbyRollResult lobby_roll;
+    std::string lobby_sig;
     {
         std::lock_guard<std::mutex> lk(g_session_mu);
-        lobby_roster = g_lobby_roster;
+        lobby_roll = g_lobby_roll_result;
+        lobby_sig = g_lobby_roll_sig;
     }
-    const int want_bots = compute_lobby_bot_count(
-        parse_dvar_int_default(get_str_copy("bots_manage_fill").c_str(), 0),
-        parse_dvar_int_default(get_str_copy("bots_manage_fill_mode").c_str(), 0),
-        std::clamp(parse_dvar_int_default(get_str_copy("party_partyPlayerCountNum").c_str(), 1), 1, kMaxLobbyPlayers));
-    if (want_bots > 0 && lobby_roster.empty()) {
-        lobby_roster = roll_and_publish_lobby_roster();
-    } else if (want_bots == 0) {
-        lobby_roster.clear();
+    LobbyRollConfig live_cfg = read_live_lobby_roll_config_main_thread();
+    const int want_bots = compute_lobby_bot_count(live_cfg.fill, live_cfg.fill_mode, live_cfg.human_count);
+    if (want_bots == 0) {
+        lobby_roll = LobbyRollResult{};
+    } else if (should_reroll_lobby_on_start(lobby_roll, lobby_sig, live_cfg, in.map_name, in.gametype, want_bots)) {
+        roll_and_publish_lobby_roster_from_cfg(std::move(live_cfg), /*pace_chunks=*/false);
+        std::lock_guard<std::mutex> lk(g_session_mu);
+        lobby_roll = g_lobby_roll_result;
+    }
+    if (want_bots > 0) {
+        dvars_obj.obj["bw_lobby_rank_mode"] = JsonVal::make_str(std::to_string(lobby_roll.rank_mode));
     }
     JsonVal lobby_arr = JsonVal::make_arr();
-    for (size_t i = 0; i < lobby_roster.size() && i < static_cast<size_t>(kMaxLobbyBots); ++i) {
-        lobby_arr.arr.push_back(JsonVal::make_str(format_lobby_bot_dvar(lobby_roster[i])));
+    for (size_t i = 0; i < lobby_roll.roster.size() && i < static_cast<size_t>(kMaxLobbyBots); ++i) {
+        lobby_arr.arr.push_back(JsonVal::make_str(format_lobby_bot_dvar(lobby_roll.roster[i])));
     }
 
     JsonVal req = JsonVal::make_obj();
@@ -1470,6 +1548,10 @@ void __cdecl hooked_xpartygo() {
     req.obj["random_names"] = JsonVal::make_bool(random_names);
     req.obj["playtest_feedback"] = JsonVal::make_bool(playtest_feedback);
     req.obj["owner_name_share_pct"] = JsonVal::make_int(owner_name_pct);
+    req.obj["lobby_seed"] = JsonVal::make_int(static_cast<int64_t>(lobby_roll.lobby_seed));
+    req.obj["lobby_chem_roll"] = JsonVal::make_int(lobby_roll.chem_is_auto ? lobby_roll.chem_id : -1);
+    req.obj["lobby_chem_map"] = JsonVal::make_str(lobby_roll.resolved_map);
+    req.obj["lobby_chem_gt"] = JsonVal::make_str(lobby_roll.gametype);
     req.obj["bot_dvars"] = std::move(dvars_obj);
     req.obj["lobby_bots"] = std::move(lobby_arr);
 

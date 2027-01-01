@@ -170,6 +170,58 @@ inline std::vector<std::pair<std::string, Cell>> diff_section(
     return out;
 }
 
+inline bool is_ascii_lower_alpha(char c) noexcept {
+    return c >= 'a' && c <= 'z';
+}
+
+// Mirrors _bot_personality.gsc::bot_match_short_femboy_frag(): requires a non-letter left
+// boundary and clean word/suffix right boundary for short fragments ("fox", "cat", "nya") so
+// ordinary words like "caterpillar", "foxtrot", and "kenya" never false-match.
+inline bool match_short_femboy_frag(const std::string& low, const std::string& frag) noexcept {
+    const std::size_t flen = frag.size();
+    const std::size_t nlen = low.size();
+    if (flen == 0u || nlen < flen) return false;
+    for (std::size_t pos = 0u; pos + flen <= nlen; ++pos) {
+        if (low.compare(pos, flen, frag) != 0) continue;
+        if (pos > 0u && is_ascii_lower_alpha(low[pos - 1u])) continue;
+        if (frag == "nya") return true;
+        const std::size_t end = pos + flen;
+        if (end >= nlen || !is_ascii_lower_alpha(low[end])) return true;
+        const std::size_t rem = nlen - end;
+        if ((rem >= 3u && low.compare(end, 3u, "boy") == 0) ||
+            (rem >= 4u && low.compare(end, 4u, "girl") == 0)) {
+            return true;
+        }
+        if (frag == "cat") {
+            const char c0 = low[end];
+            if ((c0 == 's' || c0 == 'z') && (rem == 1u || !is_ascii_lower_alpha(low[end + 1u]))) {
+                return true;
+            }
+        }
+        if (frag == "fox") {
+            const char c0 = low[end];
+            if (c0 == 'y' && (rem == 1u || !is_ascii_lower_alpha(low[end + 1u]))) {
+                return true;
+            }
+            if (rem >= 2u) {
+                const bool is_ie_or_es =
+                    (low.compare(end, 2u, "ie") == 0 || low.compare(end, 2u, "es") == 0);
+                if (is_ie_or_es && (rem == 2u || !is_ascii_lower_alpha(low[end + 2u]))) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
+inline bool contains_lean_frag(const std::string& low, const std::string& frag) noexcept {
+    if (frag == "fox" || frag == "cat" || frag == "nya") {
+        return match_short_femboy_frag(low, frag);
+    }
+    return low.find(frag) != std::string::npos;
+}
+
 // Matches _bot_personality.gsc::bot_name_multi_table() (lines 2092-2142) with exact float32 multiplication.
 inline std::vector<float> name_leans_mult(
     const db::Table& table,
@@ -193,7 +245,7 @@ inline std::vector<float> name_leans_mult(
         if (!deny && (kind != "lean" || r.fields.size() < 4)) continue;
 
         const std::string& frag = r.fields[1].s;
-        if (lower_name.find(frag) == std::string::npos) continue;
+        if (!contains_lean_frag(lower_name, frag)) continue;
 
         const float factor = deny
             ? 0.0f

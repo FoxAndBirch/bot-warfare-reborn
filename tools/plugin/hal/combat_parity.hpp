@@ -111,7 +111,7 @@ inline bool fill_eyes_tick_params(const EyesTickInput& in, botnav::eyes::TickPar
     p.ready_calm_feet        = lv.calm_feet;
     p.unfair_override        = lv.unfair_override;
     p.speed_limits           = lv.limits;
-    p.peripheral_edge_mult   = botskill::peripheral_edge_mult(sk.game_sense, lv.unfair_override);
+    p.peripheral_edge_mult   = botskill::peripheral_edge_mult(sk.game_sense, lv.unfair_override, lv.calm_feet);
     p.head_only_notice_mult  = botskill::head_only_notice_mult(lv.unfair_override);
     p.orient_turn_frac       = botskill::orient_turn_frac_v2(
         sk.reflexes, sk.steadiness, sk.habits, in.arch_id, lv.calm_feet, lv.unfair_override);
@@ -126,6 +126,7 @@ inline bool fill_eyes_tick_params(const EyesTickInput& in, botnav::eyes::TickPar
         p.v2_busy_inner_rate   = hg.busy_periph_inner_rate;
         p.v2_busy_edge_rate    = hg.busy_periph_edge_rate;
         p.v2_ads_idle_edge_tax = hg.ads_idle_edge_tax;
+        p.v2_commit_ms         = hg.active_commit_ms;
     }
 
     if (in.apply_vision_baselines) {
@@ -308,6 +309,17 @@ struct CombatPlannerInput {
     float                    ambush_initial_err_deg    = 0.0f;
     float                    ambush_initial_dir_yaw    = 0.0f;
     bool                     allow_melee_lunge         = false;
+    bool                     small_point_target        = false;
+
+    // Low-ammo trigger discipline, dry-primary swap & sprint-cancel ADS suppression (default false = 0-diff)
+    bool                     apply_reload_discipline        = false;
+    std::int32_t             clip_size                      = 0;
+    std::int32_t             stock_ammo                     = -1;
+    std::int32_t             akimbo_max_hand_ammo           = 0;
+    bool                     target_hit_recently            = false;
+    bool                     low_ammo_discipline_enabled    = false;
+    bool                     dry_swap_enabled               = false;
+    bool                     suppress_ads_for_sprint_cancel = false;
 };
 
 // Populate CombatPlannerInput's target + ambush fields directly from an Eyes ContactOut
@@ -426,6 +438,17 @@ inline void populate_combat_planner_in(const CombatPlannerInput& in, botbody::Pl
         out.ambush_initial_err_deg  = in.ambush_initial_err_deg;
         out.ambush_initial_dir_yaw  = in.ambush_initial_dir_yaw;
         out.allow_melee_lunge       = in.allow_melee_lunge;
+        out.small_point_target      = in.small_point_target;
+    }
+
+    if (in.apply_reload_discipline) {
+        out.clip_size                      = in.clip_size;
+        out.stock_ammo                     = in.stock_ammo;
+        out.akimbo_max_hand_ammo           = in.akimbo_max_hand_ammo;
+        out.target_hit_recently            = in.target_hit_recently;
+        out.low_ammo_discipline_enabled    = in.low_ammo_discipline_enabled;
+        out.dry_swap_enabled               = in.dry_swap_enabled;
+        out.suppress_ads_for_sprint_cancel = in.suppress_ads_for_sprint_cancel;
     }
 }
 

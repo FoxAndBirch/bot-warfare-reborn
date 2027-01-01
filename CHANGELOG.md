@@ -4,6 +4,46 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 
 ---
 
+## v1.3.0: Human Gaze, Dynamic S&D Offense, Recalibrated Tiers, Launchers/C4 & Fast LAN Shutdown
+
+### Highlights
+- **Rockets, Launchers, C4 & Mines:** looser launcher/tube play, reliable C4 throws, smarter mine handling & menu controls.
+- **Human Gaze & Natural Scanning:** calm look-around habits, smooth corner glances & zero robotic wall-staring.
+- **Lobby Player Cards & Chemistry Preview:** real clan tags, clean card alignment & upcoming Lobby Chemistry preview.
+- **S&D Playbook & Dropped-Bomb Squads:** defending teams run dynamic offensive plays & attackers organize bomb retrieval.
+- **Sharper Senses & Recalibrated Tiers:** fair silenced-fire/teammate-death reactions, cleaner difficulty steps & menu polish.
+- **Fast Shutdown & Betty Aim Fix:** instant match teardown, background report packing & accurate Bouncing Betty shooting.
+
+### Detailed Changes
+- **Looser Rockets & Grenade Launchers, Working C4 Throws, Active Mines & Menu Controls:**
+  - Relaxed RPG-7, SMAW, M320, XM25, and underbarrel grenade-launcher engagement gates so bots fire explosive launchers naturally into contested lanes and enemy clusters instead of holding onto them all match.
+  - Fixed bot C4 throw physics and remote detonation timing so C4 lands cleanly and detonates reliably during live fights and objective pushes.
+  - Improved active Claymore and Bouncing Betty handling and added dedicated menu toggles so you can configure rockets, launchers, C4, and mines directly from the Private Match and In-Game Bot Menus.
+- **Human Gaze & Natural Looking-Around:**
+  - Added a unified Human Gaze arbiter with natural idle horizon glances, smooth view sweeps, arrival-zone look-around, and anti-wall-stare protection while suppressing idle look-away within close range of planted bombs, dropped bombs, and contested objectives.
+  - Tuned movement Pre-ADS behavior so bots keep weapons ready around active corners without sprint-stutter.
+- **Lobby Bot Player Cards, Real Clan Tags, Alignment Fix & Upcoming Chemistry Preview:**
+  - Upgraded Private Match lobby bot rows with player cards, authentic clan tags, and fixed text/icon alignment across full lobbies.
+  - Added an **Upcoming Lobby Chemistry** preview directly in the Private Match lobby so you can see the rolled match personality style before pressing **START GAME**.
+- **Fast LAN Dedicated Shutdown & Non-Blocking Post-Match Report Packing:**
+  - Sped up local LAN dedicated server teardown so session locks release almost immediately after a match ends instead of stalling lobby restarts.
+  - Moved `!bug` post-match report compression to a non-blocking background streaming packer with low memory overhead so closing or switching matches stays instant.
+- **Difficulty Ladder Recalibration, Active Awareness & Actual Bot % Menu Polish:**
+  - Recalibrated the full difficulty ladder (*Rookie*, *Casual*, *Regular*, *Veteran*, *Elite*, *Legend*, and *Unc*) for clearer tier-to-tier separation across reaction timing, tracking, active awareness, and footstep hearing without artificial snap-aim.
+  - Reordered **Actual Bot %** cleanly under Personalities in the Private Match and In-Game Bot Menus alongside Streamer and Femboy cameo settings.
+- **Mine-Shooting Tunnel Vision Fix, S&D Dropped-Bomb Squad & Favela Roof Jump:**
+  - Fixed bots getting tunnel-visioned when clearing enemy Claymores and Bouncing Betties; bots now immediately yield to visible live enemies instead of ignoring gunfights, and use crisp burst pulses to destroy mines cleanly.
+  - Upgraded Search & Destroy attackers to break out of passive holdouts when the bomb is dropped, assigning the closest healthy attacker to retrieve it with spread escorts while respecting urgent round timers and keeping defending teams strictly zero-cheat.
+  - Hardened Favela and narrow-ledge roof jumps so bots commit smoothly across elevated gaps without hesitating or falling short.
+- **Silenced Fire & Teammate-Death Awareness:**
+  - Refined silenced gunfire detection, teammate-death awareness, and near-miss snap tuning (default `bots_senses_nearmiss` raised to `250` with a new `Off (0)` menu option) so bots respond credibly to suppressed fire and nearby teammate deaths without unfair wallhacks.
+- **Dynamic S&D Defending-Team Offense & Coordinated Pushes:**
+  - Search & Destroy defending teams now run coordinated pre-plant offensive playbooks including forward site contests, quiet flanks, wing-first flash entries, and site-crunch rotations balanced across rounds (controlled by `bots_sd_def_offense`, enabled by default).
+- **Bouncing Betty & Flat-Mine Aim Fix:**
+  - Fixed bots shooting over low-profile Bouncing Betties and flat floor mines by calibrating downward floor-mine aim offsets and clear sightline checks, while preventing launchers and panic evades from misfiring at close mines.
+
+---
+
 ## v1.2.0: Tactical Holds & Prone Overhaul, Proactive Reloads, Lobby Chemistry v2 & Map Data v3
 
 ### Highlights
@@ -47,7 +87,7 @@ All notable player-facing changes to **Bot Warfare Reborn** for Call of Duty: Mo
 - **Smarter HQ & Objective Play (`bots_obj_tactics`):**
   - Improved Headquarters attack and defense scaling, bunker forward-defense positioning, flank guards, tactical stance/sector scanning around active objectives, and accurate neutral/overtime objective state handling across **HQ**, **Demolition**, **Global Thermonuclear War**, and **Arena**.
 - **Indoor Grenade, Throwback & Doorway Polish:**
-  - Fixed bots throwing emergency-dumped and thrown-back Frag grenades upward into low indoor ceilings — dumps and throwbacks now follow ceiling-aware flat/downward arcs and finish turning away from walls before release.
+  - Fixed bots throwing emergency-dumped and thrown-back Frag grenades upward into low indoor ceilings - dumps and throwbacks now follow ceiling-aware flat/downward arcs and finish turning away from walls before release.
   - Bots now pause briefly outside doorways and close-range lethal throws instead of walking under roofs mid-pin-pull, while keeping open-field tactical throws mobile and preserving prone/crouch ambush holds.
 - **Foliage Vision Depth & Posture Polish:**
   - Bots no longer get one-way X-ray vision from inside thick bushes or tall grass; deep stacked foliage conceals quiet targets, unsuppressed bolt-action shots reveal shooters cleanly, and bots blinded in thick grass rise just high enough to see over it instead of staring blindly into blades.

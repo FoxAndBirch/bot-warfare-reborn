@@ -1650,7 +1650,7 @@ struct Session {
     }
 
     // Per-category lobby cooldown timestamps (12-30 s anti-spam)
-    std::array<int, 11> brain_chat_cd_ms{};
+    std::array<int, static_cast<std::size_t>(botbrain::CHAT_COUNT)> brain_chat_cd_ms{};
 
     void drain_brain_chat_events(const ActorViews& views, bool team_mode) {
         if (queue.closing() || !trace_brain_has_chat_events()) return;
@@ -1704,6 +1704,16 @@ struct Session {
                     msg = "buddy"; phase = "covered_human"; lobby_cd = 30000; tuned_chance = 35;
                     force_team_chat = true;
                     break;
+                case botbrain::CHAT_SD_DEF_WRAP:
+                    if (!team_mode) continue;
+                    msg = "charge"; phase = "start"; lobby_cd = 25000; tuned_chance = 35;
+                    force_team_chat = true;
+                    break;
+                case botbrain::CHAT_SD_DEF_NUMBERS:
+                    if (!team_mode) continue;
+                    msg = "charge"; phase = "start"; lobby_cd = 25000; tuned_chance = 35;
+                    force_team_chat = true;
+                    break;
                 default: continue;
             }
             if (brain_chat_cd_ms[ev.kind] > 0 && now >= brain_chat_cd_ms[ev.kind] &&
@@ -1712,6 +1722,11 @@ struct Session {
             }
             auto offer = banter::event_choice(msg, phase, detail, flags, chatglue::has_pool, chatglue::draw_float);
             if (offer.event.empty()) continue;
+            if (ev.kind == botbrain::CHAT_SD_DEF_WRAP && chatglue::has_pool("generic_sd_def_wrap")) {
+                offer.event = "sd_def_wrap";
+            } else if (ev.kind == botbrain::CHAT_SD_DEF_NUMBERS && chatglue::has_pool("generic_sd_def_numbers")) {
+                offer.event = "sd_def_numbers";
+            }
             offer.chance = tuned_chance;
             if (force_team_chat && team_mode) offer.team = 1;
             if (offer.fill == banter::EventFill::subject && named) fill = subject->name;

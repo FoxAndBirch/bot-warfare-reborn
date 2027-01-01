@@ -114,6 +114,8 @@ config_schema( phase, context )
         config_entry( "bots_play_nade", true, "bool", "boot", "_bot_episode", "none", context );
         config_entry( "bots_play_rocket", true, "bool", "boot", "_bot_episode", "none", context );
         config_entry( "bots_offensive_launcher_play", 1, "int", "boot", "_bot_episode", "none", context );
+        config_entry( "bots_launcher_tempo", 2, "int", "boot", "_menu", "none", context );
+        config_entry( "bots_mine_tempo", 2, "int", "boot", "_menu", "none", context );
         config_entry( "bots_sky_uav", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_nade_probe", 0, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_throw_debug", 0, "int", "boot", "_bot_episode", "none", context );
@@ -241,6 +243,7 @@ config_schema( phase, context )
         config_entry( "bots_walk_stall_avoid", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_viewkick_fix", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_sd_fix", 1, "int", "boot", "_bot_modes", "none", context );
+        config_entry( "bots_sd_def_offense", 1, "int", "boot", "_bot_modes", "none", context );
         config_entry( "bots_tact_lowcover", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_tact_covpath", 1, "int", "boot", "_bot_episode", "none", context );
         config_entry( "bots_tact_corners", 1, "int", "boot", "_bot_episode", "none", context );
@@ -256,6 +259,7 @@ config_schema( phase, context )
         config_entry( "bots_jumpshot_use", 2, "int", "boot", "_menu", "none", context );
         config_entry( "bots_crouch_weave", 2, "int", "boot", "_menu", "none", context );
         config_entry( "bots_hold_patience", 2, "int", "boot", "_menu", "none", context );
+        config_entry( "bots_pre_ads_move", 2, "int", "boot", "_menu", "none", context );
         config_entry( "bots_foresight", 1, "int", "boot", "_bot_episode", "none", context );
         // Mode strategies, tactical utility, corner clearing, and team-size-aware hunt spread enabled by default.
         config_entry( "bots_mode_strategy", 1, "int", "boot", "_bot_modes", "none", context );
@@ -303,7 +307,7 @@ config_schema( phase, context )
         config_entry( "bots_senses_cover", true, "bool", "boot", "_menu", "none", context );
         config_entry( "bots_senses_gunfire", 2200, "int", "boot", "_menu", "none", context );
         config_entry( "bots_senses_investigate", true, "bool", "boot", "_menu", "none", context );
-        config_entry( "bots_senses_nearmiss", 150, "int", "boot", "_menu", "none", context );
+        config_entry( "bots_senses_nearmiss", 250, "int", "boot", "_menu", "none", context );
         config_entry( "bots_senses_react_wait", 0, "int", "boot", "_menu", "none", context );
         config_entry( "bots_senses_silenced", 800, "int", "boot", "_menu", "none", context );
         config_entry( "bots_senses_steps_level", 100, "int", "boot", "_menu", "none", context );
@@ -362,10 +366,10 @@ config_schema( phase, context )
         config_entry( "bots_intel_cooldown", 8000, "int", "final", "_bot_episode", "none", context );
         config_entry( "bots_intel_debug", 0, "int", "final", "_bot_episode", "none", context );
         config_entry( "bots_rocket_flight_debug", 0, "int", "final", "_bot_episode", "none", context );
-        config_entry( "bots_launcher_settle", 350, "int", "final", "_bot_episode", "none", context );
+        config_entry( "bots_launcher_settle", 120, "int", "final", "_bot_episode", "none", context );
         config_entry( "bots_launcher_settle_near", 800, "int", "final", "_bot_episode", "none", context );
         config_entry( "bots_launcher_settle_far", 1400, "int", "final", "_bot_episode", "none", context );
-        config_entry( "bots_launcher_safe", 256, "int", "final", "_bot_episode", "none", context );
+        config_entry( "bots_launcher_safe", 230, "int", "final", "_bot_episode", "none", context );
         config_entry( "bots_rocket_ring_radius", 4, "int", "final", "_bot_episode", "none", context );
         config_entry( "bots_launcher_splash", 0, "int", "final", "_bot_internal", "none", context );
         config_entry( "bots_launcher_splash_gain", 10, "int", "final", "_bot_internal", "none", context );

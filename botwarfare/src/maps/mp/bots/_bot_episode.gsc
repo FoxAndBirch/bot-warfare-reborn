@@ -174,6 +174,7 @@ episode_open( connection, physical )
     life = level.bot_episode_seq;
     self.bot_episode = life; self.bot_episode_context = connection.context; self.bot_episode_open = true;
     self.bot_episode_closed = undefined; self.bot_episode_bootstrap = undefined;
+    self.bot_last_enemy_vis_t = undefined;
     connection.opened_at = gettime(); connection.opened_life = life;
     self thread episode_death_watch( connection, life );
     if ( self is_bot() )
@@ -1277,8 +1278,11 @@ brain_action_clear()
         else if ( a.held_key == "reload" ) self maps\mp\bots\_bot_engine::engine_brain_key( "-reload" );
     }
     if ( isdefined( a.held_ads ) && a.held_ads ) self maps\mp\bots\_bot_engine::engine_brain_key( "-ads" );
+    was_place_mine = isdefined( a.kind ) && a.kind == 3;
     self brain_sky_gun_back( a );
     self.bot_brain_act = undefined;
+    if ( was_place_mine && isalive( self ) )
+        self brain_push_equip();
 }
 
 /* Anti-air launcher logic (bots_sky_guns 1 or 2).
@@ -1714,51 +1718,73 @@ equip_friendly_trophy_near( rad )
     return false;
 }
 
-/* Detonate own placed C4 when an enemy enters blast range with a fair cue (LOS / objective / audio).
-   Stock _weapons.gsc:1680 listens for self notify("alt_detonate") whenever current weapon != "c4_mp". */
+/* Detonate own placed or freshly-thrown combat C4 when an enemy enters blast range with a fair cue.
+   Stock _weapons.gsc:1680 listens for self notify("alt_detonate") whenever current weapon != "c4_mp",
+   detonating every c4 in self.c4array that stock watchC4Usage has marked c4.activated = true.
+   Decoupled from bots_play_nade: gated on bots_mine_tempo > 0 and !utility_mode_disabled(). */
 equip_c4_detonate_step( now )
 {
-    if ( !getdvarint( "bots_play_nade" ) ) return false;
+    if ( ( getdvar( "bots_mine_tempo" ) != "" && getdvarint( "bots_mine_tempo" ) <= 0 ) || utility_mode_disabled() ) return false;
     if ( !isdefined( self.c4array ) || !self.c4array.size ) return false;
     if ( isdefined( self.bot_c4_chk_t ) && now < self.bot_c4_chk_t ) return false;
-    self.bot_c4_chk_t = now + 250;
+
+    // Poll at 100 ms cadence whenever any own C4 is < 3.0 s old (fresh combat C4), else 250 ms idle.
+    has_fresh = false;
+    for ( i = 0; i < self.c4array.size; i++ )
+    {
+        c4f = self.c4array[ i ];
+        if ( !isdefined( c4f ) ) continue;
+        if ( !isdefined( c4f.bot_c4_t0 ) ) c4f.bot_c4_t0 = now;
+        if ( now - c4f.bot_c4_t0 < 3000 ) has_fresh = true;
+    }
+    if ( has_fresh ) self.bot_c4_chk_t = now + 100;
+    else self.bot_c4_chk_t = now + 250;
+
     if ( self getcurrentweapon() == "c4_mp" ) return false;
     if ( !isdefined( level.players ) ) return false;
 
     ff_on = isdefined( level.teambased ) && level.teambased && isdefined( level.friendlyfire ) && level.friendlyfire != 0;
+    is_hc = ( isdefined( level.hardcoremode ) && level.hardcoremode ) || getdvarint( "g_hardcore" ) == 1;
+    has_blast = self maps\mp\_utility::_hasperk( "_specialty_blastshield" ) ||
+                self maps\mp\_utility::_hasperk( "specialty_blastshield" );
     eye = self geteye();
     sighted = self brain_sky_sighted();
-    c4_delay = 0;
+    c4_delay_trap = 0;
+    c4_delay_combat = 0;
     if ( getdvarint( "bots_skill_sheet" ) >= 1 )
     {
         prof = self maps\mp\bots\_bot_difficulty::diff_profile();
-        if ( prof.unfair_override ) c4_delay = 100;
-        else c4_delay = int( maps\mp\bots\_bot_difficulty::diff_clamp( maps\mp\bots\_bot_difficulty::diff_curve3( prof.reflexes, 750.0, 350.0, 180.0 ), 150.0, 800.0 ) + 0.5 );
+        if ( prof.unfair_override )
+        {
+            c4_delay_trap = 100;
+            c4_delay_combat = 100;
+        }
+        else
+        {
+            c4_delay_trap = int( maps\mp\bots\_bot_difficulty::diff_clamp( maps\mp\bots\_bot_difficulty::diff_curve3( prof.reflexes, 750.0, 350.0, 180.0 ), 150.0, 800.0 ) + 0.5 );
+            c4_delay_combat = int( maps\mp\bots\_bot_difficulty::diff_clamp( maps\mp\bots\_bot_difficulty::diff_curve3( prof.reflexes, 400.0, 240.0, 150.0 ), 150.0, 400.0 ) + 0.5 );
+        }
     }
 
     for ( i = 0; i < self.c4array.size; i++ )
     {
         c4 = self.c4array[ i ];
         if ( !isdefined( c4 ) || !isdefined( c4.origin ) ) continue;
-        if ( !( isdefined( c4.activated ) && c4.activated ) ) continue;
         if ( isdefined( c4.disabled ) && c4.disabled ) continue;
-        if ( distancesquared( self.origin, c4.origin ) <= 220 * 220 ) continue;
 
-        if ( ff_on )
-        {
-            mate_near = false;
-            for ( m = 0; m < level.players.size; m++ )
-            {
-                mp = level.players[ m ];
-                if ( !isdefined( mp ) || mp == self || !isalive( mp ) ) continue;
-                if ( isdefined( mp.team ) && mp.team == self.team && distancesquared( mp.origin, c4.origin ) <= 230 * 230 )
-                {
-                    mate_near = true;
-                    break;
-                }
-            }
-            if ( mate_near ) continue;
-        }
+        // Verified against stock MW3 _weapons.gsc:1680-1706 & 1813-1819: watchc4altdetonation() calls
+        // waitanddetonate(0.1) -> waittillenabled() -> detonate() WITHOUT requiring c4.activated (missile_stuck).
+        // Allow fresh combat C4 (< 3 s old, >= 150 ms in flight) to airburst cleanly; require c4.activated for older traps.
+        c4_age = 3000;
+        if ( isdefined( c4.bot_c4_t0 ) ) c4_age = now - c4.bot_c4_t0;
+        is_combat_c4 = ( c4_age < 3000 );
+        is_act = ( isdefined( c4.activated ) && c4.activated );
+        if ( !is_act && !( is_combat_c4 && c4_age >= 150 ) ) continue;
+
+        if ( !self equip_c4_one_safe( c4, eye, ff_on, has_blast, is_hc ) ) continue;
+
+        c4_delay = c4_delay_trap;
+        if ( is_combat_c4 ) c4_delay = c4_delay_combat;
 
         near_obj = equip_near_objective( c4.origin, 260 );
         for ( j = 0; j < level.players.size; j++ )
@@ -1768,8 +1794,8 @@ equip_c4_detonate_step( now )
             if ( distancesquared( e.origin, c4.origin ) > 210 * 210 ) continue;
             if ( !bullettracepassed( c4.origin + ( 0, 0, 8 ), e.origin + ( 0, 0, 32 ), false, c4 ) ) continue;
 
-            // Fair awareness gate (zero telepathy): direct sight, guarding objective, or audible/close combat.
-            aware = near_obj;
+            // Fair awareness gate (zero telepathy): direct sight, guarding objective, fresh combat throw, or audible/close combat.
+            aware = near_obj || is_combat_c4;
             if ( !aware && distancesquared( eye, e geteye() ) <= 900 * 900 &&
                  bullettracepassed( eye, e geteye(), false, self ) )
                 aware = true;
@@ -1779,6 +1805,9 @@ equip_c4_detonate_step( now )
 
             if ( aware )
             {
+                // alt_detonate blows EVERY armed own C4 simultaneously: verify ALL own C4s pass self & ally safety.
+                if ( !self equip_c4_all_safe( eye, ff_on, has_blast, is_hc ) )
+                    return false;
                 if ( c4_delay > 0 )
                 {
                     if ( !isdefined( c4.bot_det_seen_t ) || now - c4.bot_det_seen_t > 2000 )
@@ -1790,12 +1819,59 @@ equip_c4_detonate_step( now )
                         return false;
                 }
                 self notify( "alt_detonate" );
-                self.bot_c4_chk_t = now + 500;
+                self.bot_c4_chk_t = now + 400;
                 return true;
             }
         }
     }
     return false;
+}
+
+equip_c4_one_safe( c4, eye, ff_on, has_blast, is_hc )
+{
+    // Self-blast safety:
+    //   - Core: >= 245 u open LOS; allow 185..245 u ONLY with Blast Shield or solid world occlusion.
+    //   - Hardcore: strictly >= 280 u open LOS (NO 185 u open-LOS Blast Shield drop in Hardcore!).
+    d2_self = distancesquared( self.origin, c4.origin );
+    if ( d2_self < 185 * 185 ) return false;
+    if ( is_hc )
+    {
+        if ( d2_self < 280 * 280 && bullettracepassed( eye, c4.origin + ( 0, 0, 8 ), false, c4 ) )
+            return false;
+    }
+    else if ( d2_self < 245 * 245 )
+    {
+        if ( !has_blast && bullettracepassed( eye, c4.origin + ( 0, 0, 8 ), false, c4 ) )
+            return false;
+    }
+
+    if ( ff_on )
+    {
+        ally_r2 = 245 * 245;
+        if ( is_hc ) ally_r2 = 280 * 280;
+        for ( m = 0; m < level.players.size; m++ )
+        {
+            mp = level.players[ m ];
+            if ( !isdefined( mp ) || mp == self || !isalive( mp ) ) continue;
+            if ( isdefined( mp.team ) && mp.team == self.team && distancesquared( mp.origin, c4.origin ) <= ally_r2 )
+                return false;
+        }
+    }
+    return true;
+}
+
+equip_c4_all_safe( eye, ff_on, has_blast, is_hc )
+{
+    if ( !isdefined( self.c4array ) ) return true;
+    for ( k = 0; k < self.c4array.size; k++ )
+    {
+        c = self.c4array[ k ];
+        if ( !isdefined( c ) || !isdefined( c.origin ) ) continue;
+        if ( isdefined( c.disabled ) && c.disabled ) continue;
+        if ( !self equip_c4_one_safe( c, eye, ff_on, has_blast, is_hc ) )
+            return false;
+    }
+    return true;
 }
 
 // Tactical Utility v2.0 Sec 6: hard-OFF utility gate for Gun Game (gun) and One in the Chamber (oic).
@@ -2136,6 +2212,17 @@ brain_action_step( life )
         self.bot_spawn_t = now;
         self.bot_inf_goal = undefined;
         self.bot_inf_t = undefined;
+        self.bot_ol_last_tgt_pt = undefined;
+        self.bot_ol_last_tgt_t = undefined;
+        self.bot_ol_hurt_t = undefined;
+        self.bot_ol_hp_prev = self.health;
+        self.bot_ol_cd_until = undefined;
+        self.bot_ol_predraw = undefined;
+        self.bot_ol_predraw_contact = undefined;
+        self.bot_ol_ammo0 = undefined;
+        self.bot_ol_draw_t = undefined;
+        self.bot_ub_cd_until = undefined;
+        self.bot_ub_ammo0 = undefined;
     }
 
     // Check own placed C4 detonation continuously (even while moving/fighting).
@@ -2398,18 +2485,70 @@ brain_action_step( life )
 
     if ( k == 3 )
     {
-        if ( !getdvarint( "bots_play_nade" ) || utility_mode_disabled() ) return;
+        if ( utility_mode_disabled() ) return;
+        pkind = 0;
+        pyaw = 0;
+        if ( isdefined( param ) )
+        {
+            if ( param >= 0 )
+            {
+                pkind = ( int( param ) >> 12 ) & 15;
+                pyaw = int( param ) & 4095;
+                if ( pyaw > 180 ) pyaw -= 360;
+            }
+            else
+            {
+                pyaw = param;
+            }
+        }
+        mine_on = ( getdvar( "bots_mine_tempo" ) == "" || getdvarint( "bots_mine_tempo" ) > 0 );
         use_key = "frag";
-        item = self brain_pick_weapon( [ "claymore_mp", "bouncingbetty_mp", "c4_mp" ] );
-        if ( !isdefined( item ) )
+        item = undefined;
+        if ( pkind == 1 )
+        {
+            if ( !mine_on ) return;
+            item = self brain_pick_weapon( [ "claymore_mp", "bouncingbetty_mp" ] );
+        }
+        else if ( pkind == 2 )
+        {
+            if ( !mine_on ) return;
+            item = self brain_pick_weapon( [ "c4_mp" ] );
+        }
+        else if ( pkind == 4 )
         {
             use_key = "smoke";
-            item = self brain_pick_weapon( [ "trophy_mp", "portable_radar_mp", "scrambler_mp", "flare_mp" ] );
-            if ( isdefined( item ) && item == "flare_mp" && !self equip_ti_allowed() ) item = undefined;
+            item = self brain_pick_weapon( [ "trophy_mp" ] );
+        }
+        else if ( pkind == 5 )
+        {
+            use_key = "smoke";
+            item = self brain_pick_weapon( [ "portable_radar_mp" ] );
+        }
+        else if ( pkind == 6 )
+        {
+            use_key = "smoke";
+            item = self brain_pick_weapon( [ "scrambler_mp" ] );
+        }
+        else if ( pkind == 7 )
+        {
+            use_key = "smoke";
+            item = self brain_pick_weapon( [ "flare_mp" ] );
+            if ( isdefined( item ) && !self equip_ti_allowed() ) item = undefined;
+        }
+        else
+        {
+            if ( mine_on )
+                item = self brain_pick_weapon( [ "claymore_mp", "bouncingbetty_mp", "c4_mp" ] );
+            if ( !isdefined( item ) )
+            {
+                use_key = "smoke";
+                item = self brain_pick_weapon( [ "trophy_mp", "portable_radar_mp", "scrambler_mp", "flare_mp" ] );
+                if ( isdefined( item ) && item == "flare_mp" && !self equip_ti_allowed() ) item = undefined;
+            }
         }
         if ( !isdefined( item ) ) return;
         a = spawnstruct(); a.kind = 3; a.t0 = now; a.stage = 0; a.item = item; a.use_key = use_key;
-        a.aim_pt = self geteye() + anglestoforward( ( 20, param, 0 ) ) * 96;
+        a.aim_pt = self geteye() + anglestoforward( ( 20, pyaw, 0 ) ) * 96;
         self.bot_brain_act = a;
         return;
     }
@@ -2645,18 +2784,42 @@ body_tick_step( life )
         self.bot_body[ 6 ] = st[ 7 ];
         self.bot_body[ 8 ] = ( st[ 5 ] >= 0 );
         self.bot_body_vis_ent = st[ 5 ];
-        if ( !remote && isalive( self ) && !isdefined( self.bot_brain_act ) )
+        if ( self.bot_body[ 8 ] ) self.bot_last_enemy_vis_t = gettime();
+        if ( !remote && isalive( self ) )
         {
             in_ls = self inLastStand();
-            swapped = false;
-            if ( st.size >= 10 && st[ 8 ] == 1 && ( !in_ls || self getcurrentweapon() != "c4death_mp" ) )
-                swapped = self maps\mp\bots\_bot_streaks::t2d_exec_secondary_swap( st[ 9 ], gettime() );
-            if ( !in_ls )
+            is_reload_act = isdefined( self.bot_brain_act ) && isdefined( self.bot_brain_act.kind ) && self.bot_brain_act.kind == 8;
+            if ( is_reload_act && !in_ls && st.size >= 10 && st[ 8 ] == 1 && st[ 9 ] == 9 )
+                self brain_action_clear();
+            if ( !isdefined( self.bot_brain_act ) )
             {
-                if ( !swapped )
-                    swapped = self maps\mp\bots\_bot_streaks::t2d_underbarrel_step( gettime(), st[ 5 ] );
-                if ( !swapped && getdvarint( "bots_offensive_launcher_play" ) >= 1 )
-                    self maps\mp\bots\_bot_streaks::t2d_offensive_launcher_step( gettime(), st[ 5 ] );
+                swapped = false;
+                if ( st.size >= 10 && st[ 8 ] == 1 && ( !in_ls || self getcurrentweapon() != "c4death_mp" ) )
+                    swapped = self maps\mp\bots\_bot_streaks::t2d_exec_secondary_swap( st[ 9 ], gettime() );
+                if ( !in_ls )
+                {
+                    if ( !swapped && st.size >= 11 && st[ 10 ] == 1 &&
+                         ( getdvar( "bots_low_clip_reload" ) == "" || getdvarint( "bots_low_clip_reload" ) != 0 ) )
+                    {
+                        a = spawnstruct();
+                        a.kind = 8;
+                        a.t0 = gettime();
+                        a.stage = 0;
+                        self maps\mp\bots\_bot_engine::engine_brain_key( "+reload" );
+                        a.held_key = "reload";
+                        self.bot_brain_act = a;
+                    }
+                    else
+                    {
+                        if ( !swapped )
+                            swapped = self maps\mp\bots\_bot_streaks::t2d_underbarrel_step( gettime(), st[ 5 ] );
+                        if ( !swapped )
+                        {
+                            hot_room = ( st.size >= 12 && st[ 11 ] == 1 );
+                            self maps\mp\bots\_bot_streaks::t2d_offensive_launcher_step( gettime(), st[ 5 ], hot_room );
+                        }
+                    }
+                }
             }
         }
     }

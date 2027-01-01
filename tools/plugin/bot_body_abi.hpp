@@ -135,6 +135,7 @@ constexpr uint32_t kSpecialFlagLastStand      = 1u << 4;
 constexpr uint32_t kSpecialFlagFlashed        = 1u << 5;
 constexpr uint32_t kSpecialFlagFriendlyFireOn = 1u << 6;
 constexpr uint32_t kSpecialFlagThermalSmoke   = 1u << 7;
+constexpr uint32_t kSpecialFlagHardcore       = 1u << 8;  // Hardcore 30 HP rules (incl. FFA dm where FF=0)
 
 constexpr uint32_t kGoalStatusIdle       = 0u;
 constexpr uint32_t kGoalStatusMoving     = 1u;

@@ -272,6 +272,125 @@ def verify_report_packer_zip() -> bool:
     return True
 
 
+def verify_multimember_gzip_and_multimap() -> bool:
+    """Cross-verify multi-member 4 MB chunked .bbox.jsonl.gz, multi-map isolation, and 256 MB cap."""
+    with tempfile.TemporaryDirectory(prefix="bwded_mm_check_") as td:
+        rc, out = run_cmd([str(HERE / "bwded-host.exe"), "--selftest-report-multimember", td], REPO)
+        if rc != 0:
+            print("FAIL: --selftest-report-multimember exited non-zero:", out)
+            return False
+        kv = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+        zpath = Path(kv.get("REPORT_ZIP", "").strip())
+        gpath = Path(kv.get("REPORT_GZ", "").strip())
+        exp_lines = int(kv.get("EXPECTED_LINES", "0").strip())
+        if not zpath.is_file() or not gpath.is_file() or exp_lines < 1000:
+            print("FAIL: multimember report artifacts missing:", out)
+            return False
+        leftover_tmps = list(gpath.parent.glob("*.tmp"))
+        if leftover_tmps:
+            print("FAIL: leftover .tmp files in reports_out:", leftover_tmps)
+            return False
+        raw_gz = gpath.read_bytes()
+        # Verify >=2 concatenated RFC 1952 gzip members (magic 1f 8b 08)
+        member_magic_count = raw_gz.count(b"\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03")
+        if member_magic_count < 2:
+            print(f"FAIL: expected >=2 RFC 1952 gzip members for >5 MB trace, saw {member_magic_count}")
+            return False
+        gz_text = gzip.decompress(raw_gz).decode("utf-8")
+        got_lines = gz_text.splitlines()
+        if len(got_lines) != exp_lines:
+            print(f"FAIL: multimember gzip line count mismatch: got={len(got_lines)} expected={exp_lines}")
+            return False
+        for secret in ("BoundarySecret99", "192.168.7.55"):
+            if secret in gz_text:
+                print(f"FAIL: PII leak {secret!r} across 4 MB gzip chunk boundary")
+                return False
+        with zipfile.ZipFile(zpath, "r") as zf:
+            if zf.testzip() is not None or zpath.stat().st_size >= 10 * 1024 * 1024:
+                print("FAIL: multimember report zip invalid or >= 10 MB")
+                return False
+        print(f"PASS multimember gzip cross-check ({member_magic_count} RFC 1952 members, "
+              f"{len(got_lines)} lines, {gpath.stat().st_size} B gz, 0 PII leaks)")
+
+    with tempfile.TemporaryDirectory(prefix="bwded_mmap_check_") as td:
+        rc, out = run_cmd([str(HERE / "bwded-host.exe"), "--selftest-report-multimap", td], REPO)
+        if rc != 0:
+            print("FAIL: --selftest-report-multimap exited non-zero:", out)
+            return False
+        kv = dict(ln.split("=", 1) for ln in out.splitlines() if "=" in ln)
+        z_bug = Path(kv.get("ZIP_BUG", "").strip())
+        z_nobm = Path(kv.get("ZIP_NOBM", "").strip())
+        z_cap = Path(kv.get("ZIP_CAP", "").strip())
+        z_v2 = Path(kv.get("ZIP_V2", "").strip())
+        cap_gz = kv.get("CAP_GZ", "").strip()
+        if not z_bug.is_file() or not z_nobm.is_file() or not z_cap.is_file() or not z_v2.is_file() or cap_gz:
+            print("FAIL: multimap report artifacts unexpected:", out)
+            return False
+
+        with zipfile.ZipFile(z_bug, "r") as zf:
+            if zf.testzip() is not None:
+                print("FAIL: ZIP_BUG corrupt")
+                return False
+            sl = zf.read("trace_sliced.bbox.jsonl").decode("utf-8")
+            if "MAP_ALPHA_HIT" not in sl or '"k":"BOOKMARK"' not in sl:
+                print("FAIL: ZIP_BUG missing mp_alpha slice or BOOKMARK")
+                return False
+            if "MAP_TERM_ONLY" in sl or "MAP_DOME_P1" in sl or "MAP_DOME_P2" in sl:
+                print("FAIL: ZIP_BUG leaked body lines from non-bookmark maps")
+                return False
+
+        with zipfile.ZipFile(z_nobm, "r") as zf:
+            if zf.testzip() is not None:
+                print("FAIL: ZIP_NOBM corrupt")
+                return False
+            sl = zf.read("trace_sliced.bbox.jsonl").decode("utf-8")
+            if "MAP_DOME_P2" not in sl or "MAP_DOME_P1" not in sl or '"seed":777' not in sl:
+                print("FAIL: ZIP_NOBM missing chronological tail (mp_dome p1+p2) or k:lobby seed")
+                return False
+            # Verify chronological series order (series 1 terminal -> 2 alpha -> 3 dome p1 -> 3 dome p2)
+            p_term = sl.rfind("MAP_TERM_ONLY")
+            p_alpha = sl.rfind("MAP_ALPHA_HIT")
+            p_dp1 = sl.rfind("MAP_DOME_P1")
+            p_dp2 = sl.rfind("MAP_DOME_P2")
+            if not (p_term < p_alpha < p_dp1 < p_dp2):
+                print(f"FAIL: ZIP_NOBM not in chronological series order: {p_term}, {p_alpha}, {p_dp1}, {p_dp2}")
+                return False
+
+        with zipfile.ZipFile(z_cap, "r") as zf:
+            if zf.testzip() is not None:
+                print("FAIL: ZIP_CAP corrupt")
+                return False
+            meta = json.loads(zf.read("match_meta.json").decode("utf-8"))
+            bms = zf.read("bookmarks.txt").decode("utf-8")
+            if meta.get("full_trace_gz_written") is not False or not meta.get("full_trace_gz_skipped_reason"):
+                print("FAIL: ZIP_CAP match_meta.json missing cap skip metadata:", meta)
+                return False
+            if "Full-match .bbox.jsonl.gz was skipped" not in bms:
+                print("FAIL: ZIP_CAP bookmarks.txt missing cap skip note")
+                return False
+
+        with zipfile.ZipFile(z_v2, "r") as zf:
+            if zf.testzip() is not None:
+                print("FAIL: ZIP_V2 corrupt")
+                return False
+            v2_win = int(kv.get("V2_WIN", "45").strip())
+            if v2_win >= 45:
+                print(f"FAIL: ZIP_V2 did not step down window as expected (V2_WIN={v2_win})")
+                return False
+            sl = zf.read("trace_sliced.bbox.jsonl").decode("utf-8")
+            for must in ('"type":"head"', '"type":"rules"', '"type":"phase"', '"type":"lobby"', '"seed":888',
+                         '"type":"end"', '"V2P_100"', '"V2R_100"', '"V2P_320"', '"V2R_320"', '"note":"bm1"', '"note":"bm2"'):
+                if must not in sl:
+                    print(f"FAIL: ZIP_V2 missing {must} (Blackbox v2 inherited ms or multi-bookmark fairness broken)")
+                    return False
+            for forbid in ('"V2R_10"', '"V2R_210"', '"V2R_395"'):
+                if forbid in sl:
+                    print(f"FAIL: ZIP_V2 leaked out-of-window row {forbid}")
+                    return False
+        print(f"PASS multimap chronological sort, !bug map isolation, Blackbox v2 multi-bookmark fairness (step-down win={v2_win}s), and 256 MB cap cross-check")
+    return True
+
+
 def verify_updater_cross_sign() -> bool:
     """Cross-verify ECDSA-P256 signature generated by tools/sign_release.py inside C++ BCryptVerifySignature."""
     tools_dir = str(REPO / "tools")
@@ -348,6 +467,9 @@ def run_tests() -> bool:
             ok = False
     print("--- python zipfile/gzip cross-check ---")
     if not verify_report_packer_zip():
+        ok = False
+    print("--- python multimember gzip + multimap + cap cross-check ---")
+    if not verify_multimember_gzip_and_multimap():
         ok = False
     print("--- python sign_release <-> C++ CNG cross-check ---")
     if not verify_updater_cross_sign():

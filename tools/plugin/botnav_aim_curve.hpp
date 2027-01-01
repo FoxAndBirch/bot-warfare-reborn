@@ -44,16 +44,19 @@ constexpr uint32_t kAimPlanPanicMinErrShift  = 8u;       // 5-bit [0..30] deg pa
 constexpr uint32_t kAimPlanPanicMinErrMask   = 0x1Fu << kAimPlanPanicMinErrShift;
 constexpr uint32_t kAimPlanFlagPanicCap16    = 1u << 13; // 0 = 24 deg Rookie cap, 1 = 16 deg Casual cap
 constexpr uint32_t kAimPlanFlagHastyOvershoot = 1u << 14; // >45 deg micro-overshoot (excl. PanicFlail; bits 8..12 = ov_deg/0.25)
-constexpr uint32_t kAimPlanFlagTurretMount    = 1u << 15; // WS-C: Seat-1 tank cupola MG (no mousepad lift, 90/30 deg/s cap, live view resync)
+constexpr uint32_t kAimPlanFlagTurretMount    = 1u << 15; // WS-C: Seat-1 tank cupola MG (no mousepad lift, 260/180 deg/s skill-scaled cap, live view resync)
+constexpr float    kTurretPitchCapDps         = 180.0f;   // Player-occupied Seat-1 cupola pitch ceiling (deg/s)
+constexpr float    kTurretYawCapDps           = 260.0f;   // Player-occupied Seat-1 cupola yaw ceiling (deg/s)
 constexpr uint32_t kAimPlanSensShift          = 16u;
 constexpr uint32_t kAimPlanSensMask           = 0xFFu << kAimPlanSensShift;
 constexpr uint32_t kAimPlanFlickVelShift      = 24u;      // 5-bit [0=legacy 1.0, 1..20 = q*0.05] ballistic vel track
 constexpr uint32_t kAimPlanFlickVelMask       = 0x1Fu << kAimPlanFlickVelShift;
 
-// WS-D: T4 Satchel 3 ms button flags in CombatBtnCmd::combat_flags (zero ABI size change!)
+// WS-D / WS1: T4 Satchel & Bouncing Betty 3 ms button flags in CombatBtnCmd::combat_flags (zero ABI size change!)
 constexpr uint32_t kCombatFlagSatchelThrowHold = 1u << 1; // OR kThrow|kAds (0x400800), strip kAttack|kSprint
 constexpr uint32_t kCombatFlagSatchelAltDet    = 1u << 2; // OR kActivate (0x000008) when !PM_LASTSTAND (timed double-tap)
 constexpr uint32_t kCombatFlagSatchelClacker   = 1u << 3; // OR kAttack (0x000001), strip kThrow|kAds (works in any view tier)
+constexpr uint32_t kCombatFlagBettyPlantTap    = 1u << 4; // T4 Bouncing Betty: OR kAttack (0x1), strip kAds|kSprint|kThrow
 
 inline uint32_t pack_flick_vel_track_flag(float frac_01) noexcept {
     const float c = fastmove::clampf(frac_01, 0.05f, 1.00f);
@@ -355,9 +358,12 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
         }
         float dur = (plan.flick_dur_s > 0.05f) ? plan.flick_dur_s : 0.22f;
         if (is_turret_mount) {
-            // WaW cupola physical slew limits: maxHorTurnSpeed = 90 deg/s, maxVertTurnSpeed = 30 deg/s.
-            const float dur_p = (std::fabs(cur_ep) * (1.0f + std::fabs(ov))) / (0.65f * 30.0f);
-            const float dur_y = (std::fabs(cur_ey) * (1.0f + std::fabs(ov))) / (0.65f * 90.0f);
+            // Skill-scaled player-occupied Seat-1 cupola limits (180/260 deg/s Veteran+, scaled down via wmax for Rookie/Reg).
+            const float turret_scale = (plan.spring_params.wmax > 0.0f)
+                ? fastmove::clampf(plan.spring_params.wmax / kTurretYawCapDps, 0.55f, 1.0f)
+                : 1.0f;
+            const float dur_p = (std::fabs(cur_ep) * (1.0f + std::fabs(ov))) / (0.65f * kTurretPitchCapDps * turret_scale);
+            const float dur_y = (std::fabs(cur_ey) * (1.0f + std::fabs(ov))) / (0.65f * kTurretYawCapDps * turret_scale);
             const float min_turret_dur = (dur_p > dur_y) ? dur_p : dur_y;
             if (dur < min_turret_dur) dur = fastmove::clampf(min_turret_dur, 0.08f, 2.50f);
         }
@@ -507,12 +513,11 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
         float wp = wrap_180(next_p - prev_p) * inv_dt;
         float wy = wrap_180(next_y - prev_y) * inv_dt;
         if (is_turret_mount) {
-            constexpr float kTurretPitchCapDps = 30.0f;
-            constexpr float kTurretYawCapDps   = 90.0f;
-            const float wlim_p = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretPitchCapDps)
-                ? plan.spring_params.wmax : kTurretPitchCapDps;
-            const float wlim_y = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretYawCapDps)
-                ? plan.spring_params.wmax : kTurretYawCapDps;
+            const float turret_scale = (plan.spring_params.wmax > 0.0f)
+                ? fastmove::clampf(plan.spring_params.wmax / kTurretYawCapDps, 0.55f, 1.0f)
+                : 1.0f;
+            const float wlim_p = kTurretPitchCapDps * turret_scale;
+            const float wlim_y = kTurretYawCapDps * turret_scale;
             if (std::fabs(wp) > wlim_p || std::fabs(wy) > wlim_y) {
                 wp = fastmove::clampf(wp, -wlim_p, wlim_p);
                 wy = fastmove::clampf(wy, -wlim_y, wlim_y);
@@ -620,12 +625,11 @@ inline void step_abcurve_motor(AimCurveState& st, const AimCurvePlan& plan,
     st.live_view.wp += (k * ep + d * (st.pursuit_vp - st.live_view.wp)) * dt_s;
     st.live_view.wy += (k * ey + d * (st.pursuit_vy - st.live_view.wy)) * dt_s;
     if (is_turret_mount) {
-        constexpr float kTurretPitchCapDps = 30.0f;
-        constexpr float kTurretYawCapDps   = 90.0f;
-        const float wlim_p = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretPitchCapDps)
-            ? plan.spring_params.wmax : kTurretPitchCapDps;
-        const float wlim_y = (plan.spring_params.wmax > 0.0f && plan.spring_params.wmax < kTurretYawCapDps)
-            ? plan.spring_params.wmax : kTurretYawCapDps;
+        const float turret_scale = (plan.spring_params.wmax > 0.0f)
+            ? fastmove::clampf(plan.spring_params.wmax / kTurretYawCapDps, 0.55f, 1.0f)
+            : 1.0f;
+        const float wlim_p = kTurretPitchCapDps * turret_scale;
+        const float wlim_y = kTurretYawCapDps * turret_scale;
         st.live_view.wp = fastmove::clampf(st.live_view.wp, -wlim_p, wlim_p);
         st.live_view.wy = fastmove::clampf(st.live_view.wy, -wlim_y, wlim_y);
     } else if (plan.spring_params.wmax > 0.0f) {
@@ -1056,14 +1060,17 @@ inline AimPieceOut step_body_piece(BotBodySlot& slot, const AimPieceIn& in) noex
         const float sp_prev_y = st.live_view.yaw;
         fastmove::step_spring(st.live_view, want_p, want_y, in.dt_s, plan.spring_params);
         if (is_turret_mount) {
-            constexpr float kTurretPitchCapDps = 30.0f;
-            constexpr float kTurretYawCapDps   = 90.0f;
+            const float turret_scale = (plan.spring_params.wmax > 0.0f)
+                ? fastmove::clampf(plan.spring_params.wmax / kTurretYawCapDps, 0.55f, 1.0f)
+                : 1.0f;
+            const float wlim_p = kTurretPitchCapDps * turret_scale;
+            const float wlim_y = kTurretYawCapDps * turret_scale;
             const float inv_dt = (in.dt_s > 1e-4f) ? (1.0f / in.dt_s) : 333.3333f;
             float wp = detail::wrap_180(st.live_view.pitch - sp_prev_p) * inv_dt;
             float wy = detail::wrap_180(st.live_view.yaw - sp_prev_y) * inv_dt;
-            if (std::fabs(wp) > kTurretPitchCapDps || std::fabs(wy) > kTurretYawCapDps) {
-                wp = fastmove::clampf(wp, -kTurretPitchCapDps, kTurretPitchCapDps);
-                wy = fastmove::clampf(wy, -kTurretYawCapDps, kTurretYawCapDps);
+            if (std::fabs(wp) > wlim_p || std::fabs(wy) > wlim_y) {
+                wp = fastmove::clampf(wp, -wlim_p, wlim_p);
+                wy = fastmove::clampf(wy, -wlim_y, wlim_y);
                 st.live_view.wp = wp;
                 st.live_view.wy = wy;
                 st.live_view.pitch = detail::clamp_pitch(sp_prev_p + wp * in.dt_s);

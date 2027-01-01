@@ -747,7 +747,8 @@ inline CarrierOut eval_carrier_survival(const CarrierInput& in) noexcept {
 #ifndef MODE_STRAT_MUTANT_ACTIVE_WHEN_OFF
     if (!in.enabled) return out;
 #endif
-    const bool is_hold_mode = (in.mode == MODE_TDEF || in.mode == MODE_JUGG || in.mode == MODE_TJUGG);
+    const bool is_tdef_mode = (in.mode == MODE_TDEF);
+    const bool is_jugg_mode = (in.mode == MODE_JUGG || in.mode == MODE_TJUGG);
     const bool is_ctf_mode  = (in.mode == MODE_CTF || in.mode == MODE_ONEFLAG);
 
     // Human-player priority: yield pickup when human is right beside flag/bomb sprinting at it
@@ -769,14 +770,22 @@ inline CarrierOut eval_carrier_survival(const CarrierInput& in) noexcept {
     }
 
     if (in.is_carrier) {
+        // Juggernaut / Team Juggernaut carriers hunt actively (stock jugg.gsc awards points ONLY for
+        // kills as Juggernaut, never passive shelter survival).
+        if (is_jugg_mode) {
+            out.action = CARRIER_NONE;
+            out.suppress_solo_rush = false;
+            out.covered_route_bias = 0.0f;
+            return out;
+        }
+
         out.covered_route_bias = curve3(in.skill.game_sense, 0.10f, 0.55f, 0.95f);
 
-        // Hold-to-survive modes (Team Defender / Juggernaut / Team Juggernaut):
-        // Competence Floor: even Rookie NEVER suicide-rushes enemy spawn as carrier!
-        if (is_hold_mode) {
+        // Team Defender carrier holds defensible indoor/cover fortress (NEVER suicide-rushes enemy spawn!):
+        if (is_tdef_mode) {
             out.action = CARRIER_FORTRESS_HOLD;
             out.suppress_solo_rush = true;
-            out.use_friendly_portable_radar = (in.mode == MODE_TDEF);
+            out.use_friendly_portable_radar = true;
             return out;
         }
 
@@ -801,9 +810,9 @@ inline CarrierOut eval_carrier_survival(const CarrierInput& in) noexcept {
 
     // Non-carrier teammate roles
     if (in.friendly_has_carrier || in.human.carrying_objective) {
-        if (is_hold_mode) {
+        if (is_tdef_mode || is_jugg_mode) {
             out.action = CARRIER_ESCORT_SHELL;
-            out.use_friendly_portable_radar = (in.mode == MODE_TDEF);
+            out.use_friendly_portable_radar = is_tdef_mode;
             return out;
         }
         if (is_ctf_mode && !in.own_flag_home) {
@@ -1242,6 +1251,425 @@ inline MultiSiteOut eval_multisite_split(const MultiSiteInput& in) noexcept {
             out.assigned_lane = LANE_SITE_B;
             out.defender_flex_rotate = true;
         }
+    }
+    return out;
+}
+
+// ---------------------------------------------------------------------------
+// Primitive 5b: Dynamic S&D Defending-Team Offense & Coordinated Pushes
+// ---------------------------------------------------------------------------
+enum SdDefPlaybook : uint8_t {
+    SD_DEF_STANDARD_HOLD   = 0u,
+    SD_DEF_FORWARD_CONTEST = 1u,
+    SD_DEF_LANE_CRUNCH_A   = 2u,
+    SD_DEF_LANE_CRUNCH_B   = 3u,
+    SD_DEF_LURK_FLANK      = 4u,
+    SD_DEF_AGGRO_BLITZ     = 5u,
+    SD_DEF_PLAYBOOK_COUNT  = 6u,
+};
+
+enum SdDefRole : uint8_t {
+    SD_DEF_ROLE_ANCHOR          = 0u,
+    SD_DEF_ROLE_FORWARD_CONTEST = 1u,
+    SD_DEF_ROLE_PUSH_POINT      = 2u,
+    SD_DEF_ROLE_PUSH_WING       = 3u,
+    SD_DEF_ROLE_LURK_FLANK      = 4u,
+    SD_DEF_ROLE_WRAP            = 5u,
+    SD_DEF_ROLE_NUMBERS_HUNT    = 6u,
+    SD_DEF_ROLE_STALE_PROBE     = 7u,
+    SD_DEF_ROLE_HUMAN_WING      = 8u,
+};
+
+inline int32_t sd_def_offense_fit(uint8_t arch, bool holding_close_gun,
+                                  bool has_dead_silence, SdDefPlaybook pb) noexcept {
+    if (pb == SD_DEF_LANE_CRUNCH_A || pb == SD_DEF_LANE_CRUNCH_B || pb == SD_DEF_AGGRO_BLITZ) {
+        int32_t base = 40;
+        switch (arch) {
+            case ARCH_RUSHER:        base = 95; break;
+            case ARCH_POINTMAN:      base = 90; break;
+            case ARCH_SWEAT:         base = 88; break;
+            case ARCH_RAMBO:         base = 86; break;
+            case ARCH_FEMBOY:        base = 84; break;
+            case ARCH_DEMOLITIONIST: base = 80; break;
+            case ARCH_QUICKSCOPER:   base = 74; break;
+            case ARCH_LURKER:        base = 70; break;
+            case ARCH_LOUDMOUTH:     base = 65; break;
+            case ARCH_STREAMER:      base = 65; break;
+            case ARCH_RIFLEMAN:      base = 60; break;
+            case ARCH_GREMLIN:       base = 58; break;
+            case ARCH_TEAMPLAYER:    base = 56; break;
+            case ARCH_RAT:           base = 42; break;
+            case ARCH_ACTUAL_BOT:    base = 40; break;
+            case ARCH_MARKSMAN:      return 10;  // hard-excluded from CQC rush
+            case ARCH_HEAVY:         return 8;
+            case ARCH_CAMPER:        return 5;
+            case ARCH_SNIPER:        return 5;
+            case ARCH_COWARD:        return 5;
+            default:                 base = 40; break;
+        }
+        return base + (holding_close_gun ? 8 : 0);
+    }
+
+    if (pb == SD_DEF_LURK_FLANK) {
+        int32_t base = 35;
+        switch (arch) {
+            case ARCH_LURKER:        base = 98; break;
+            case ARCH_SWEAT:         base = 86; break;
+            case ARCH_RUSHER:        base = 82; break;
+            case ARCH_RAT:           base = 78; break;
+            case ARCH_POINTMAN:      base = 72; break;
+            case ARCH_FEMBOY:        base = 64; break;
+            case ARCH_RIFLEMAN:      base = 60; break;
+            case ARCH_QUICKSCOPER:   base = 56; break;
+            case ARCH_GREMLIN:       base = 54; break;
+            case ARCH_TEAMPLAYER:    base = 52; break;
+            case ARCH_DEMOLITIONIST: base = 50; break;
+            case ARCH_RAMBO:         base = 48; break;
+            case ARCH_LOUDMOUTH:     base = 45; break;
+            case ARCH_STREAMER:      base = 45; break;
+            case ARCH_ACTUAL_BOT:    base = 35; break;
+            case ARCH_MARKSMAN:      return 24;
+            case ARCH_HEAVY:         return 15;
+            case ARCH_SNIPER:        return 14;
+            case ARCH_CAMPER:        return 12;
+            case ARCH_COWARD:        return 10;
+            default:                 base = 35; break;
+        }
+        return base + ((has_dead_silence && base >= 45) ? 15 : 0);
+    }
+
+    if (pb == SD_DEF_FORWARD_CONTEST) {
+        int32_t base = 40;
+        switch (arch) {
+            case ARCH_RIFLEMAN:      base = 85; break;
+            case ARCH_MARKSMAN:      base = 85; break;
+            case ARCH_TEAMPLAYER:    base = 80; break;
+            case ARCH_POINTMAN:      base = 78; break;
+            case ARCH_SWEAT:         base = 78; break;
+            case ARCH_SNIPER:        base = 72; break;
+            case ARCH_QUICKSCOPER:   base = 70; break;
+            case ARCH_RUSHER:        base = 68; break;
+            case ARCH_DEMOLITIONIST: base = 66; break;
+            case ARCH_LURKER:        base = 66; break;
+            case ARCH_FEMBOY:        base = 66; break;
+            case ARCH_HEAVY:         base = 64; break;
+            case ARCH_RAMBO:         base = 62; break;
+            case ARCH_LOUDMOUTH:     base = 60; break;
+            case ARCH_STREAMER:      base = 60; break;
+            case ARCH_GREMLIN:       base = 58; break;
+            case ARCH_RAT:           base = 48; break;
+            case ARCH_ACTUAL_BOT:    base = 40; break;
+            case ARCH_CAMPER:        return 30;
+            case ARCH_COWARD:        return 10;
+            default:                 base = 40; break;
+        }
+        return base + ((holding_close_gun && base >= 45) ? 4 : 0);
+    }
+
+    // SD_DEF_STANDARD_HOLD (general mid-round mobile collapse / probe ranking)
+    int32_t base = 45;
+    switch (arch) {
+        case ARCH_RUSHER:        base = 90; break;
+        case ARCH_POINTMAN:      base = 88; break;
+        case ARCH_SWEAT:         base = 86; break;
+        case ARCH_LURKER:        base = 84; break;
+        case ARCH_RAMBO:         base = 80; break;
+        case ARCH_FEMBOY:        base = 78; break;
+        case ARCH_RIFLEMAN:      base = 70; break;
+        case ARCH_TEAMPLAYER:    base = 66; break;
+        case ARCH_DEMOLITIONIST: base = 66; break;
+        case ARCH_QUICKSCOPER:   base = 64; break;
+        case ARCH_GREMLIN:       base = 62; break;
+        case ARCH_LOUDMOUTH:     base = 58; break;
+        case ARCH_STREAMER:      base = 58; break;
+        case ARCH_MARKSMAN:      base = 55; break;
+        case ARCH_RAT:           base = 52; break;
+        case ARCH_ACTUAL_BOT:    base = 42; break;
+        case ARCH_HEAVY:         return 25;
+        case ARCH_SNIPER:        return 20;
+        case ARCH_CAMPER:        return 15;
+        case ARCH_COWARD:        return 10;
+        default:                 base = 45; break;
+    }
+    return base + (holding_close_gun ? 8 : 0);
+}
+
+struct SdDefPlanInput {
+    bool           enabled             = false;
+    uint32_t       round_seed          = 0u;
+    LobbyChemistry chemistry           = CHEM_BALANCED;
+    uint8_t        tempo_lean          = 1u;     // 0=SLOW, 1=NORMAL, 2=FAST
+    bool           asym_split          = false;
+    bool           asym_aggro_side     = false;  // true=aggro side, false=anchor side (when asym_split)
+    int32_t        score_diff          = 0;      // own_score - enemy_score (<= -2 boosts offense 1.35x)
+    uint8_t        team_size           = 6u;     // living bot defenders
+    uint8_t        mobile_bot_count    = 6u;     // living bot defenders with CQC push fit >= 45
+    uint8_t        forward_fit_count   = 6u;     // living bot defenders with forward/lurk fit >= 45
+    uint8_t        last_playbook       = static_cast<uint8_t>(SD_DEF_STANDARD_HOLD);
+    bool           has_last_playbook   = false;
+    uint8_t        prev_round_hot_site = 0u;     // 0=none, 1=A, 2=B (honest cross-round memory)
+    bool           unc_lobby           = false;
+    SkillProfile   skill{};
+};
+
+struct SdDefPlanOut {
+    SdDefPlaybook  playbook              = SD_DEF_STANDARD_HOLD;
+    uint8_t        target_site           = 0u;      // 0=A, 1=B
+    uint8_t        forward_lane          = 0u;      // 0=A, 1=B, 2=Mid
+    uint8_t        pusher_quota          = 0u;      // max offensive bots
+    uint32_t       sync_wait_ms          = 900u;    // 0 Rookie -> 900 Reg -> 1800 Leg/Unc
+    uint32_t       stale_probe_delay_ms  = 50000u;  // 35s Blitz/PK, 50s Bal, 60s Tac/Siege
+    uint8_t        stale_probe_quota     = 1u;
+    float          entry_flash_prob      = 0.45f;   // 0.10 Rookie -> 0.45 Reg -> 0.85 Leg -> 0.90 Unc
+    float          wrap_iq_prob          = 0.65f;   // 0.20 Rookie -> 0.65 Reg -> 0.95 Leg/Unc
+    float          got_one_fallback_prob = 0.42f;   // 0.08 Rookie -> 0.42 Reg -> 0.85 Leg -> 0.92 Unc
+};
+
+inline uint32_t sd_def_mix32(uint32_t x) noexcept {
+    x += 0x9E3779B9u;
+    x = (x ^ (x >> 16u)) * 0x85EBCA6Bu;
+    x = (x ^ (x >> 13u)) * 0xC2B2AE35u;
+    return x ^ (x >> 16u);
+}
+
+inline SdDefPlanOut eval_sd_defense_plan(const SdDefPlanInput& in) noexcept {
+    SdDefPlanOut out{};
+#ifndef MODE_STRAT_MUTANT_ACTIVE_WHEN_OFF
+    if (!in.enabled) return out;
+#endif
+    const bool is_unc = in.unc_lobby || in.skill.is_unc;
+    const float gs = clampf(in.skill.game_sense, 0.0f, 100.0f);
+
+    // Difficulty v3.2 curves (Rookie GS 10 -> Regular GS 50 -> Legend/Unc GS 95)
+    out.sync_wait_ms = static_cast<uint32_t>(
+        std::lround(clampf(curve3(gs, -225.0f, 900.0f, 1900.0f), 0.0f, 1800.0f)));
+    out.entry_flash_prob = is_unc
+        ? 0.90f
+        : clampf(curve3(gs, 0.01f, 0.45f, 0.89f), 0.05f, 0.90f);
+    out.wrap_iq_prob = clampf(curve3(gs, 0.09f, 0.65f, 0.98f), 0.15f, 0.95f);
+
+    float fb = clampf(curve3(gs, 0.00f, 0.42f, 0.90f), 0.05f, 0.95f);
+    if (in.chemistry == CHEM_TACTICAL || in.chemistry == CHEM_SIEGE) fb += 0.15f;
+    else if (in.chemistry == CHEM_BLITZ || in.chemistry == CHEM_POWDER_KEG) fb -= 0.25f;
+    if (is_unc && fb < 0.92f) fb = 0.92f;
+    out.got_one_fallback_prob = clampf(fb, 0.05f, 0.95f);
+
+    if (in.chemistry == CHEM_BLITZ) {
+        out.stale_probe_delay_ms = 35000u;
+        out.stale_probe_quota = 2u;
+    } else if (in.chemistry == CHEM_POWDER_KEG) {
+        out.stale_probe_delay_ms = 35000u;
+        out.stale_probe_quota = 2u;
+    } else if (in.chemistry == CHEM_TACTICAL || in.chemistry == CHEM_SIEGE) {
+        out.stale_probe_delay_ms = 60000u;
+        out.stale_probe_quota = 1u;
+    } else {
+        out.stale_probe_delay_ms = 50000u;
+        out.stale_probe_quota = 1u;
+    }
+
+    if (in.team_size < 2u) {
+        out.playbook = SD_DEF_STANDARD_HOLD;
+        out.pusher_quota = 0u;
+        return out;
+    }
+
+    // Layer 1 chemistry base weights: [HOLD, FWD, CRUNCH_TOTAL, LURK, BLITZ]
+    float w_hold   = 45.0f;
+    float w_fwd    = 20.0f;
+    float w_crunch = 18.0f;
+    float w_lurk   = 14.0f;
+    float w_blitz  = 3.0f;
+    switch (in.chemistry) {
+        case CHEM_BLITZ:
+            w_hold = 15.0f; w_fwd = 15.0f; w_crunch = 35.0f; w_lurk = 10.0f; w_blitz = 25.0f;
+            break;
+        case CHEM_TACTICAL:
+            w_hold = 45.0f; w_fwd = 30.0f; w_crunch = 13.0f; w_lurk = 12.0f; w_blitz = 0.0f;
+            break;
+        case CHEM_POWDER_KEG:
+            w_hold = 20.0f; w_fwd = 15.0f; w_crunch = 25.0f; w_lurk = 20.0f; w_blitz = 20.0f;
+            break;
+        case CHEM_SIEGE:
+            w_hold = 65.0f; w_fwd = 25.0f; w_crunch = 5.0f;  w_lurk = 5.0f;  w_blitz = 0.0f;
+            break;
+        case CHEM_BALANCED:
+        default:
+            break;
+    }
+
+    // Layer 2 tempo & team-asymmetry modifiers
+    if (in.tempo_lean == 2u) {
+        w_hold *= 0.75f;
+        w_fwd *= 1.35f; w_crunch *= 1.35f; w_lurk *= 1.35f; w_blitz *= 1.35f;
+    } else if (in.tempo_lean == 0u) {
+        w_hold *= 1.35f;
+        w_blitz *= 0.50f;
+    }
+    if (in.asym_split) {
+        if (in.asym_aggro_side) {
+            w_fwd *= 1.30f; w_crunch *= 1.30f; w_lurk *= 1.30f; w_blitz *= 1.30f;
+        } else {
+            w_hold *= 1.30f; w_fwd *= 1.30f;
+        }
+    }
+    if (in.score_diff <= -2) {
+        w_fwd *= 1.35f; w_crunch *= 1.35f; w_lurk *= 1.35f; w_blitz *= 1.35f;
+    }
+
+    // Difficulty frequency scale (0.55x Rookie -> 1.00x Regular -> 1.05x Legend; Unc 1.00x, 0% Blitz)
+    const float freq = is_unc ? 1.00f : clampf(curve3(gs, 0.44f, 1.00f, 1.055f), 0.45f, 1.10f);
+    w_fwd *= freq;
+    w_crunch *= freq;
+    w_lurk *= freq;
+    w_blitz *= freq;
+    if (gs < 30.0f) w_blitz *= 0.50f;
+    if (is_unc || in.chemistry == CHEM_TACTICAL || in.chemistry == CHEM_SIEGE) {
+        w_blitz = 0.0f;
+    }
+
+    // Honest cross-round lane memory splits LANE_CRUNCH 65%/35% toward the neglected flank
+    float w_crunch_a = w_crunch * 0.50f;
+    float w_crunch_b = w_crunch * 0.50f;
+#ifndef MODE_STRAT_MUTANT_SD_DEF_IGNORES_HOT_SITE
+    if (in.prev_round_hot_site == 1u) {
+        w_crunch_a = w_crunch * 0.35f;
+        w_crunch_b = w_crunch * 0.65f;
+    } else if (in.prev_round_hot_site == 2u) {
+        w_crunch_a = w_crunch * 0.65f;
+        w_crunch_b = w_crunch * 0.35f;
+    }
+#endif
+
+    // Anti-repeat across rounds (never back-to-back AGGRO_BLITZ; halve immediate repeat)
+#ifndef MODE_STRAT_MUTANT_SD_DEF_ALLOWS_REPEAT_BLITZ
+    if (in.has_last_playbook) {
+        switch (static_cast<SdDefPlaybook>(in.last_playbook)) {
+            case SD_DEF_STANDARD_HOLD:   w_hold *= 0.50f; break;
+            case SD_DEF_FORWARD_CONTEST: w_fwd *= 0.50f; break;
+            case SD_DEF_LANE_CRUNCH_A:   w_crunch_a *= 0.50f; break;
+            case SD_DEF_LANE_CRUNCH_B:   w_crunch_b *= 0.50f; break;
+            case SD_DEF_LURK_FLANK:      w_lurk *= 0.50f; break;
+            case SD_DEF_AGGRO_BLITZ:     w_blitz = 0.0f; break;
+            default: break;
+        }
+    }
+#endif
+
+    // Roster & team-size safety gates (4v4 downgrades LANE_CRUNCH -> FWD/LURK; <2 mobile bots -> no CRUNCH/BLITZ)
+#ifndef MODE_STRAT_MUTANT_SD_DEF_IGNORES_ROSTER_GATE
+    if (in.team_size <= 4u) {
+        const float shift = w_crunch_a + w_crunch_b;
+        w_crunch_a = 0.0f;
+        w_crunch_b = 0.0f;
+        w_fwd += shift * 0.50f;
+        w_lurk += shift * 0.50f;
+        if (in.team_size <= 3u) {
+            w_blitz = 0.0f;
+        }
+    }
+    if (in.mobile_bot_count < 2u) {
+        const float shift = w_crunch_a + w_crunch_b + w_blitz;
+        w_crunch_a = 0.0f;
+        w_crunch_b = 0.0f;
+        w_blitz = 0.0f;
+        if (in.forward_fit_count >= 1u) {
+            w_fwd += shift * 0.55f;
+            w_lurk += shift * 0.45f;
+        } else {
+            w_hold += shift;
+        }
+    }
+    if (in.forward_fit_count == 0u) {
+        w_fwd = 0.0f;
+        w_lurk = 0.0f;
+        w_crunch_a = 0.0f;
+        w_crunch_b = 0.0f;
+        w_blitz = 0.0f;
+        if (w_hold <= 0.0f) w_hold = 1.0f;
+    }
+#endif
+
+    const float total_w = w_hold + w_fwd + w_crunch_a + w_crunch_b + w_lurk + w_blitz;
+    if (total_w <= 0.0f) {
+        out.playbook = SD_DEF_STANDARD_HOLD;
+        out.pusher_quota = 0u;
+        return out;
+    }
+
+    const uint32_t h0 = sd_def_mix32(in.round_seed ^ 0x53444446u);
+    const uint32_t h1 = sd_def_mix32(h0 ^ 0xA5A55A5Au);
+    const float u0 = static_cast<float>(h0 & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    const float u1 = static_cast<float>(h1 & 0x00FFFFFFu) * (1.0f / 16777216.0f);
+    const float pick = u0 * total_w;
+
+    float acc = w_hold;
+    if (pick < acc) {
+        out.playbook = SD_DEF_STANDARD_HOLD;
+    } else if (pick < (acc += w_fwd)) {
+        out.playbook = SD_DEF_FORWARD_CONTEST;
+    } else if (pick < (acc += w_crunch_a)) {
+        out.playbook = SD_DEF_LANE_CRUNCH_A;
+    } else if (pick < (acc += w_crunch_b)) {
+        out.playbook = SD_DEF_LANE_CRUNCH_B;
+    } else if (pick < (acc += w_lurk)) {
+        out.playbook = SD_DEF_LURK_FLANK;
+    } else {
+        out.playbook = SD_DEF_AGGRO_BLITZ;
+    }
+
+    // Assign target_site, forward_lane, and safe pusher_quota
+    const uint8_t max_non_anchor_2 = (in.team_size > 2u) ? static_cast<uint8_t>(in.team_size - 2u) : 0u;
+    const uint8_t max_non_anchor_1 = (in.team_size > 1u) ? static_cast<uint8_t>(in.team_size - 1u) : 0u;
+
+    switch (out.playbook) {
+        case SD_DEF_STANDARD_HOLD:
+            out.pusher_quota = 0u;
+            break;
+        case SD_DEF_FORWARD_CONTEST: {
+            // Bias FORWARD_CONTEST 65% toward the hammered site to contest attackers' favorite route
+#ifndef MODE_STRAT_MUTANT_SD_DEF_IGNORES_HOT_SITE
+            if (in.prev_round_hot_site == 1u) {
+                out.forward_lane = (u1 < 0.65f) ? 0u : ((u1 < 0.85f) ? 2u : 1u);
+            } else if (in.prev_round_hot_site == 2u) {
+                out.forward_lane = (u1 < 0.65f) ? 1u : ((u1 < 0.85f) ? 2u : 0u);
+            } else
+#endif
+            {
+                out.forward_lane = (u1 < 0.34f) ? 0u : ((u1 < 0.67f) ? 1u : 2u);
+            }
+            out.target_site = (out.forward_lane == 1u) ? 1u : 0u;
+            const uint8_t want = (in.team_size <= 4u) ? 1u : 2u;
+            const uint8_t cap = (in.team_size >= 4u) ? max_non_anchor_2 : max_non_anchor_1;
+            out.pusher_quota = std::min<uint8_t>(want, std::min<uint8_t>(cap, in.forward_fit_count));
+            break;
+        }
+        case SD_DEF_LANE_CRUNCH_A:
+        case SD_DEF_LANE_CRUNCH_B: {
+            out.target_site = (out.playbook == SD_DEF_LANE_CRUNCH_A) ? 0u : 1u;
+            out.forward_lane = out.target_site;
+            // Tighter quota: <= 2 pushers for team_size <= 6; up to 3 for 7v7+
+            const uint8_t want = (in.team_size <= 6u) ? 2u : 3u;
+            out.pusher_quota = std::min<uint8_t>(want, std::min<uint8_t>(max_non_anchor_2, in.mobile_bot_count));
+            break;
+        }
+        case SD_DEF_LURK_FLANK:
+            out.forward_lane = 2u;
+            out.target_site = (u1 < 0.50f) ? 0u : 1u;
+            out.pusher_quota = (max_non_anchor_1 >= 1u && in.forward_fit_count >= 1u) ? 1u : 0u;
+            break;
+        case SD_DEF_AGGRO_BLITZ: {
+            out.target_site = (u1 < 0.50f) ? 0u : 1u;
+            out.forward_lane = out.target_site;
+            const uint8_t want = (in.team_size >= 6u) ? 4u : 3u;
+            const uint8_t cap = (in.team_size >= 6u) ? max_non_anchor_2 : max_non_anchor_1;
+            out.pusher_quota = std::min<uint8_t>(want, std::min<uint8_t>(cap, in.mobile_bot_count));
+            break;
+        }
+        default:
+            out.playbook = SD_DEF_STANDARD_HOLD;
+            out.pusher_quota = 0u;
+            break;
     }
     return out;
 }

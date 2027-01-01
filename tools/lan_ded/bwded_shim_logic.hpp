@@ -4,11 +4,16 @@
 
 #include "bwded_common.hpp"
 #include "bwded_botnames.hpp"
+#include "bot_lobby_cast.hpp"
 
 #include <array>
+#include <atomic>
+#include <chrono>
 #include <functional>
 
 namespace bwded {
+
+#include "bwded_card_tables.inc"
 
 // ------------------------------------------------------------------ DB3 addresses
 
@@ -624,6 +629,55 @@ inline bool should_drain_stale_session_on_start(bool session_active, bool sessio
     return false;
 }
 
+// Round-robin UDP port selection across [min_port..max_port]: scans starting right after
+// `last_port` (wrapping around) so back-to-back sessions never collide on port/recipe/cfg/log/trace.
+template <typename ProbeFn>
+inline int select_next_udp_port(int last_port, ProbeFn&& is_free,
+                                int min_port = kMinSessionPort,
+                                int max_port = kMaxSessionPort) {
+    if (min_port > max_port) return 0;
+    const int span = max_port - min_port + 1;
+    const int start = (last_port >= min_port && last_port < max_port)
+                          ? (last_port + 1)
+                          : min_port;
+    for (int offset = 0; offset < span; ++offset) {
+        const int port = min_port + ((start - min_port + offset) % span);
+        if (is_free(port)) return port;
+    }
+    return 0;
+}
+
+// While a prior session's marker (plugins/bwded.session.json) is still on disk and
+// storage/iw5/bots.txt.bwded-bak exists, read the owner's real bots.txt backup instead of
+// the still-staged generated bots.txt.
+inline fs::path resolve_owner_bots_txt_path(const fs::path& plutonium_root) {
+    std::error_code ec;
+    const fs::path storage = plutonium_root / "storage" / "iw5";
+    const fs::path marker = plutonium_root / "plugins" / kMarkerName;
+    const fs::path bak = storage / "bots.txt.bwded-bak";
+    if (fs::exists(marker, ec) && fs::is_regular_file(bak, ec)) {
+        return bak;
+    }
+    return storage / "bots.txt";
+}
+
+// Wait helper that polls in <=50 ms slices and aborts immediately when `respect_stop` is true
+// and `*stop_flag` becomes set. Returns true if `wait_step` signalled completion before timeout/stop.
+template <typename WaitStepFn>
+inline bool wait_handle_interruptible(uint32_t wait_ms, const std::atomic<bool>* stop_flag,
+                                      bool respect_stop, WaitStepFn&& wait_step) {
+    const auto dl = std::chrono::steady_clock::now() + std::chrono::milliseconds(wait_ms);
+    while (std::chrono::steady_clock::now() < dl) {
+        if (respect_stop && stop_flag && stop_flag->load()) return false;
+        const auto rem_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            dl - std::chrono::steady_clock::now()).count();
+        if (rem_ms <= 0) break;
+        const uint32_t slice = static_cast<uint32_t>(std::min<int64_t>(rem_ms, 50));
+        if (wait_step(slice)) return true;
+    }
+    return false;
+}
+
 // Watches server-driven bw_nm_open integer counter while connected && cl_ingame:
 // resets *last_nm_open = 0 on disconnect, map reload (!cl_ingame), or bw_nm_open <= 0;
 // triggers once whenever nm_open_val > 0 && nm_open_val != *last_nm_open.
@@ -694,10 +748,22 @@ struct RankBracket {
 };
 
 struct LobbyBotEntry {
-    std::string name;       // <=15 chars valid IW5 name
-    std::string tier;       // canonical lowercase tier name (rookie..legend, unc, unfair, aim_only)
-    int rank = 34;          // internal IW5 rank 0..79
-    int prestige = 0;       // 0..20
+    std::string name;            // <=15 chars valid IW5 base name (stripped of leading [TAG])
+    std::string raw_name;        // Pre-strip full handle (in-memory for femboy/lean checks)
+    std::string tier;            // canonical lowercase tier name (rookie..legend, unc, unfair, aim_only)
+    int rank = 34;               // internal IW5 rank 0..79
+    int prestige = 0;            // 0..20
+    int title_row = 1;           // mp/cardTitleTable.csv row index
+    int icon_row = 42;           // mp/cardIconTable.csv row index
+    std::string archetype;       // canonical id ("rusher".."femboy") or "" when off
+    std::string archetype_title; // display title ("Rusher", "Actual Bot", ...) or "" when off
+    std::string clantag;         // 1..4 ASCII alnum tag or "" when none
+
+    std::string effective_raw_name() const {
+        if (!raw_name.empty()) return raw_name;
+        if (!clantag.empty()) return "[" + clantag + "] " + name;
+        return name;
+    }
 };
 
 struct LobbyRollConfig {
@@ -708,6 +774,7 @@ struct LobbyRollConfig {
     std::string skill_own_team = "same";
     std::string gametype = "war";
     int loadout_rank_mode = -3;     // -3=match difficulty, -2=random high, -1=match player, 0=random wide, >0=fixed
+    double loadout_rank_spread = 8.0; // mirrors bots_loadout_rank_spread (default 8)
     int loadout_prestige_mode = -2; // -2=bracket/auto, -1=match player, 0..20=fixed
     int human_rank = 44;
     int human_prestige = 0;
@@ -715,9 +782,86 @@ struct LobbyRollConfig {
     int owner_name_share_pct = kDefaultOwnerNameSharePct;
     int femboy_chance_pct = -1;     // mirrors bots_personality_femboy (0..100, -1 = default)
     int unc_cameo_pct = 50;         // mirrors bots_skill_unc_cameo (0..100, default 50)
+    // Stage 1-3 Lobby Player Cards + Chemistry Preview fields (parts[12..20])
+    std::string ui_mapname = "mp_dome";
+    std::string custom_map;
+    std::string custom_map_stock;
+    int brain_chemistry = -1;       // mirrors bots_brain_chemistry (-1=Auto, 0..4=Locked)
+    int personality_mode = 1;       // mirrors bots_personality (0=Off, 1=Random, 2=Forced)
+    std::string personality_force = "rusher";
+    bool personality_names = true;  // mirrors bots_personality_names
+    int streamer_pct = 50;          // mirrors bots_personality_streamer
+    int actualbot_pct = 50;         // mirrors bots_personality_actualbot
+    int prev_auto_chem = -1;        // previous lobby Auto chemistry for SHUFFLE no-repeat
     std::vector<std::string> owner_names;
     uint64_t seed = 0;
 };
+
+struct LobbyRollResult {
+    std::vector<LobbyBotEntry> roster;
+    uint32_t lobby_seed = 0;        // Positive 31-bit seed for Match 1 (both Auto and Locked)
+    int rank_mode = -3;             // Records cfg.loadout_rank_mode for bw_lobby_rank_mode
+    int chem_id = 0;                // 0..4
+    bool chem_is_auto = true;       // true iff bots_brain_chemistry == -1
+    std::string chem_label = "Balanced";
+    std::string resolved_map = "mp_dome";
+    std::string gametype = "war";
+    botlobby::LobbySignature sig{};
+};
+
+inline const CardTitleEntry* find_card_title_by_row(int row_idx) {
+    for (size_t i = 0; i < kCardTitleCount; ++i) {
+        if (kCardTitles[i].row_idx == row_idx) return &kCardTitles[i];
+    }
+    return &kCardTitles[0];
+}
+
+inline const CardIconEntry* find_card_icon_by_row(int row_idx) {
+    const CardIconEntry* fallback = &kCardIcons[0];
+    for (size_t i = 0; i < kCardIconCount; ++i) {
+        if (kCardIcons[i].row_idx == row_idx) return &kCardIcons[i];
+        if (kCardIcons[i].row_idx == 42) fallback = &kCardIcons[i];
+    }
+    return fallback;
+}
+
+inline int roll_card_title_row(std::mt19937_64& rng, bool allow_prestige) {
+    size_t count = 0;
+    for (size_t i = 0; i < kCardTitleCount; ++i) {
+        if (allow_prestige || !kCardTitles[i].is_prestige) ++count;
+    }
+    if (count == 0) return kCardTitles[0].row_idx;
+    size_t pick = static_cast<size_t>(rng() % static_cast<uint64_t>(count));
+    for (size_t i = 0; i < kCardTitleCount; ++i) {
+        if (!allow_prestige && kCardTitles[i].is_prestige) continue;
+        if (pick == 0) return kCardTitles[i].row_idx;
+        --pick;
+    }
+    return kCardTitles[0].row_idx;
+}
+
+inline int roll_card_icon_row(std::mt19937_64& rng, bool allow_prestige) {
+    size_t count = 0;
+    for (size_t i = 0; i < kCardIconCount; ++i) {
+        if (allow_prestige || !kCardIcons[i].is_prestige) ++count;
+    }
+    if (count == 0) return 42;
+    size_t pick = static_cast<size_t>(rng() % static_cast<uint64_t>(count));
+    for (size_t i = 0; i < kCardIconCount; ++i) {
+        if (!allow_prestige && kCardIcons[i].is_prestige) continue;
+        if (pick == 0) return kCardIcons[i].row_idx;
+        --pick;
+    }
+    return 42;
+}
+
+inline bool is_valid_cod_clantag(const std::string& tag) {
+    if (tag.empty() || tag.size() > 4) return false;
+    for (unsigned char c : tag) {
+        if (!std::isalnum(c)) return false;
+    }
+    return true;
+}
 
 inline std::string trim_ascii_lower(const std::string& raw) {
     size_t a = 0;
@@ -818,7 +962,14 @@ inline std::string format_lobby_bot_dvar(const LobbyBotEntry& e) {
     const std::string tier = sanitize_lobby_token(e.tier.empty() ? "regular" : e.tier);
     const int rank = std::clamp(e.rank, 0, kMaxIw5Rank);
     const int prestige = std::clamp(e.prestige, 0, kMaxIw5Prestige);
-    return name + "|" + tier + "|" + std::to_string(rank) + "|" + std::to_string(prestige);
+    const int trow = (e.title_row > 0) ? e.title_row : 1;
+    const int irow = (e.icon_row > 0) ? e.icon_row : 42;
+    const std::string arch_clean = sanitize_lobby_token(e.archetype);
+    const std::string arch_tok = arch_clean.empty() ? "-" : arch_clean;
+    const std::string clan_clean = is_valid_cod_clantag(e.clantag) ? e.clantag : std::string();
+    const std::string clan_tok = clan_clean.empty() ? "-" : clan_clean;
+    return name + "|" + tier + "|" + std::to_string(rank) + "|" + std::to_string(prestige) + "|" +
+           std::to_string(trow) + "|" + std::to_string(irow) + "|" + arch_tok + "|" + clan_tok;
 }
 
 inline bool parse_lobby_bot_dvar(const std::string& raw, LobbyBotEntry* out) {
@@ -834,13 +985,19 @@ inline bool parse_lobby_bot_dvar(const std::string& raw, LobbyBotEntry* out) {
         parts.push_back(raw.substr(start, sep - start));
         start = sep + 1;
     }
-    if (parts.size() != 4) return false;
+    if (parts.size() != 4 && parts.size() != 8) return false;
     if (!is_valid_bot_name(parts[0]) || parts[1].empty()) return false;
     int r = 0;
     int p = 0;
+    int trow = 1;
+    int irow = 42;
     try {
         r = std::stoi(parts[2]);
         p = std::stoi(parts[3]);
+        if (parts.size() == 8) {
+            trow = std::stoi(parts[4]);
+            irow = std::stoi(parts[5]);
+        }
     } catch (...) {
         return false;
     }
@@ -849,6 +1006,21 @@ inline bool parse_lobby_bot_dvar(const std::string& raw, LobbyBotEntry* out) {
     e.tier = normalize_difficulty_tier(parts[1]);
     e.rank = std::clamp(r, 0, kMaxIw5Rank);
     e.prestige = std::clamp(p, 0, kMaxIw5Prestige);
+    e.title_row = (trow > 0) ? trow : 1;
+    e.icon_row = (irow > 0) ? irow : 42;
+    if (parts.size() == 8) {
+        if (!parts[6].empty() && parts[6] != "-") {
+            const int aidx = botlobby::find_archetype_index(parts[6]);
+            if (aidx >= 0) {
+                e.archetype = botlobby::kArchetypes[aidx].key;
+                e.archetype_title = botlobby::kArchetypes[aidx].title;
+            }
+        }
+        if (!parts[7].empty() && parts[7] != "-" && is_valid_cod_clantag(parts[7])) {
+            e.clantag = parts[7];
+        }
+    }
+    e.raw_name = e.clantag.empty() ? e.name : ("[" + e.clantag + "] " + e.name);
     *out = std::move(e);
     return true;
 }
@@ -861,203 +1033,17 @@ inline double roll_identity_noise(std::mt19937_64& rng) {
     return noise;
 }
 
+// Forward declaration (implemented below in Custom usermaps section) so roll_lobby_roster_full
+// resolves stale bw_custom_map with the exact same rule as START GAME.
+struct LaunchMapResolution;
+inline LaunchMapResolution resolve_launch_map_checked(const std::string& ui_mapname,
+                                                      const std::string& bw_custom_map,
+                                                      const std::string& bw_custom_map_stock);
+
+inline LobbyRollResult roll_lobby_roster_full(const LobbyRollConfig& cfg);
+
 inline std::vector<LobbyBotEntry> roll_lobby_roster(const LobbyRollConfig& cfg) {
-    std::vector<LobbyBotEntry> out;
-    const int count = compute_lobby_bot_count(cfg.fill, cfg.fill_mode, cfg.human_count);
-    if (count <= 0) return out;
-
-    const uint64_t seed = (cfg.seed != 0) ? cfg.seed : make_session_seed("lobby");
-    std::mt19937_64 rng(seed);
-
-    // Resolve enemy vs own-team tier slots FIRST so we know how many non-Unc slots exist.
-    // Unc bots exclude "femboy" in _bot_personality.gsc::bot_is_unc_excluded, so a femboy
-    // name must NEVER be paired with an Unc tier and an all-Unc lobby gets 0 femboy names.
-    const std::string enemy_tier = normalize_difficulty_tier(cfg.skill);
-    const std::string own_raw = trim_ascii_lower(cfg.skill_own_team);
-    const bool own_active = is_team_based_gametype(cfg.gametype) && !own_raw.empty() && own_raw != "same";
-    const std::string own_tier = own_active ? normalize_difficulty_tier(own_raw) : enemy_tier;
-
-    const int humans = std::clamp(cfg.human_count, 1, kMaxLobbyPlayers);
-    const int friendly_slots = own_active ? std::clamp((count + humans) / 2 - humans, 0, count) : 0;
-
-    std::vector<std::string> slot_spec;
-    slot_spec.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) {
-        slot_spec.push_back((i < friendly_slots) ? own_tier : enemy_tier);
-    }
-    if (own_active && friendly_slots > 0 && friendly_slots < count) {
-        std::shuffle(slot_spec.begin(), slot_spec.end(), rng);
-    }
-
-    int unc_cameos = 0;
-    const int unc_pct = std::clamp(cfg.unc_cameo_pct, 0, 100);
-    const bool unc_allowed = (unc_pct > 0) && (static_cast<int>(rng() % 100ULL) < unc_pct);
-    std::vector<std::string> tiers;
-    tiers.reserve(static_cast<size_t>(count));
-    int non_unc_count = 0;
-    for (int i = 0; i < count; ++i) {
-        std::string tier = slot_spec[static_cast<size_t>(i)];
-        if (tier == "mixed") {
-            tier = roll_mixed_tier(rng, unc_cameos, unc_allowed);
-        }
-        if (tier != "unc") ++non_unc_count;
-        tiers.push_back(std::move(tier));
-    }
-
-    // Build candidate name pool using effective femboy policy (suppressed in all-Unc lobbies).
-    const int femboy_fam = find_lean_family_idx("femboy");
-    const int effective_fem_pct = (non_unc_count > 0) ? cfg.femboy_chance_pct : 0;
-    std::vector<std::string> pool;
-    std::set<std::string> pool_seen;
-    auto push_unique = [&](const std::string& nm) {
-        if (!is_valid_bot_name(nm)) return;
-        const std::string key = ascii_lower(nm);
-        if (pool_seen.insert(key).second) pool.push_back(nm);
-    };
-
-    if (cfg.random_names) {
-        const GeneratedRoster gen = generate_session_roster(
-            kDefaultRosterSize, cfg.owner_names, cfg.owner_name_share_pct,
-            seed ^ 0xA5A55A5A12345678ULL, effective_fem_pct,
-            static_cast<size_t>(std::max(0, non_unc_count)));
-        for (const auto& nm : gen.names) push_unique(nm);
-    } else {
-        const int fpct = (effective_fem_pct < 0) ? 10 : std::clamp(effective_fem_pct, 0, 100);
-        const bool allow_femboy = (femboy_fam >= 0) && (non_unc_count > 0) && (fpct > 0) &&
-                                  (static_cast<int>(rng() % 100ULL) < fpct);
-        std::vector<std::string> shuffled_owner = cfg.owner_names;
-        std::shuffle(shuffled_owner.begin(), shuffled_owner.end(), rng);
-        std::vector<std::string> non_fem_owner;
-        std::vector<std::string> fem_owner;
-        for (const auto& nm : shuffled_owner) {
-            if (!is_valid_bot_name(nm)) continue;
-            if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) {
-                fem_owner.push_back(nm);
-            } else {
-                non_fem_owner.push_back(nm);
-            }
-        }
-        for (const auto& nm : non_fem_owner) push_unique(nm);
-        bool femboy_in_pool = false;
-        if (allow_femboy && !fem_owner.empty()) {
-            const std::string& picked_fem = fem_owner.front();
-            const std::string key = ascii_lower(picked_fem);
-            if (pool_seen.insert(key).second) {
-                const size_t win = std::min<size_t>(
-                    12, std::min<size_t>(pool.size() + 1, static_cast<size_t>(non_unc_count)));
-                const size_t ins = (win > 0) ? static_cast<size_t>(rng() % win) : 0;
-                pool.insert(pool.begin() + static_cast<std::ptrdiff_t>(ins), picked_fem);
-                femboy_in_pool = true;
-            }
-        }
-        if (pool.size() < static_cast<size_t>(count) && cfg.femboy_chance_pct != 0) {
-            for (const auto& nm : fem_owner) {
-                if (pool.size() >= static_cast<size_t>(count)) break;
-                push_unique(nm);
-            }
-        }
-        if (pool.size() < static_cast<size_t>(count)) {
-            const int fill_fem_pct = (allow_femboy && !femboy_in_pool) ? 100 : 0;
-            const GeneratedRoster gen = generate_session_roster(
-                kDefaultRosterSize, {}, 0, seed ^ 0x5A5AA5A587654321ULL, fill_fem_pct,
-                static_cast<size_t>(std::max(0, non_unc_count)));
-            for (const auto& nm : gen.names) {
-                if (pool.size() >= static_cast<size_t>(count)) break;
-                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam &&
-                    (!allow_femboy || femboy_in_pool)) {
-                    continue;
-                }
-                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) {
-                    femboy_in_pool = true;
-                }
-                push_unique(nm);
-            }
-        }
-    }
-
-    std::set<std::string> used_names;
-    auto take_name = [&](bool need_unc_roster) -> std::string {
-        for (const auto& nm : pool) {
-            const std::string key = ascii_lower(nm);
-            if (used_names.find(key) != used_names.end()) continue;
-            if (need_unc_roster && !is_unc_allowed_name(nm)) continue;
-            used_names.insert(key);
-            return nm;
-        }
-        if (need_unc_roster && cfg.random_names) {
-            for (int attempt = 0; attempt < 32; ++attempt) {
-                const std::string nm = namegen_detail::make_neutral_candidate(rng);
-                if (!nm.empty() && used_names.insert(ascii_lower(nm)).second) return nm;
-            }
-        }
-        if (need_unc_roster && !cfg.random_names) {
-            for (const auto& nm : pool) {
-                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) continue;
-                if (used_names.insert(ascii_lower(nm)).second) return nm;
-            }
-        }
-        for (const auto& nm : pool) {
-            if (need_unc_roster && cfg.random_names && !is_unc_allowed_name(nm)) continue;
-            if (used_names.insert(ascii_lower(nm)).second) return nm;
-        }
-        return "Bot_" + std::to_string(used_names.size() + 1);
-    };
-
-    // Assign non-Unc slots BEFORE Unc slots so a rolled femboy name always lands on a non-Unc bot
-    // while every Unc slot still strictly pulls from is_unc_allowed_name().
-    std::vector<std::string> chosen_names(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) {
-        if (tiers[static_cast<size_t>(i)] != "unc") {
-            chosen_names[static_cast<size_t>(i)] = take_name(false);
-        }
-    }
-    for (int i = 0; i < count; ++i) {
-        if (tiers[static_cast<size_t>(i)] == "unc") {
-            chosen_names[static_cast<size_t>(i)] = take_name(true);
-        }
-    }
-
-    out.reserve(static_cast<size_t>(count));
-    for (int i = 0; i < count; ++i) {
-        const std::string& tier = tiers[static_cast<size_t>(i)];
-        LobbyBotEntry entry;
-        entry.name = std::move(chosen_names[static_cast<size_t>(i)]);
-        entry.tier = tier;
-
-        const int pmode = cfg.loadout_prestige_mode;
-        auto pick_non_bracket_prestige = [&]() -> int {
-            if (pmode == -1) return std::clamp(cfg.human_prestige, 0, kMaxIw5Prestige);
-            if (pmode == -2) return static_cast<int>(rng() % static_cast<uint64_t>(kMaxIw5Prestige + 1));
-            return std::clamp(pmode, 0, kMaxIw5Prestige);
-        };
-
-        if (cfg.loadout_rank_mode == -3) {
-            const RankBracket br = difficulty_bracket_for_tier(tier);
-            const int rspan = std::max(0, br.rank_max - br.rank_min);
-            entry.rank = br.rank_min + (rspan > 0 ? static_cast<int>(rng() % static_cast<uint64_t>(rspan + 1)) : 0);
-            if (pmode == -2) {
-                const int pspan = std::max(0, br.prestige_max - br.prestige_min);
-                entry.prestige = br.prestige_min +
-                                 (pspan > 0 ? static_cast<int>(rng() % static_cast<uint64_t>(pspan + 1)) : 0);
-            } else {
-                entry.prestige = pick_non_bracket_prestige();
-            }
-        } else {
-            const double noise = roll_identity_noise(rng);
-            double val = 45.0 + noise * 20.0;
-            if (cfg.loadout_rank_mode == -2) {
-                val = static_cast<double>(kMaxIw5Rank) - std::fabs(noise) * 15.0;
-            } else if (cfg.loadout_rank_mode == -1) {
-                val = static_cast<double>(std::clamp(cfg.human_rank, 0, kMaxIw5Rank)) + noise * 10.0;
-            } else if (cfg.loadout_rank_mode > 0) {
-                val = static_cast<double>(cfg.loadout_rank_mode - 1) + noise * 5.0;
-            }
-            entry.rank = std::clamp(static_cast<int>(std::floor(val + 0.5)), 0, kMaxIw5Rank);
-            entry.prestige = pick_non_bracket_prestige();
-        }
-        out.push_back(std::move(entry));
-    }
-    return out;
+    return roll_lobby_roster_full(cfg).roster;
 }
 
 // F1-verified startup-resident IW5 rank/prestige shader lookup (matches mp/rankicontable.csv).
@@ -1106,32 +1092,72 @@ inline std::string rank_shader_for_iw5(int rank, int prestige) {
     return "rank_pvt1";
 }
 
-// Atomically publishes bw_lobby_count, bw_lobby_bot1..17, pre-split companion dvars
-// (bw_lobby_bot_name_*, bw_lobby_bot_level_*, bw_lobby_bot_shader_* for stdlib-free Lua),
-// and bw_lobby_gen LAST as the atomic commit marker.
-inline std::string build_lobby_roster_dvars_cmd(const std::vector<LobbyBotEntry>& roster, uint32_t gen) {
-    const size_t n = std::min(roster.size(), static_cast<size_t>(kMaxLobbyBots));
+// Atomically publishes bw_lobby_count, bw_lobby_bot1..17 (8-field), pre-split companion dvars
+// (name, level, rank shader, clan tag, card title shader/text/trgb, emblem shader, archetype),
+// chemistry preview dvars (bw_lobby_chem_id/label/mode), and bw_lobby_gen LAST as the commit marker.
+inline std::string build_lobby_roster_dvars_cmd(const LobbyRollResult& res, uint32_t gen) {
+    const size_t n = std::min(res.roster.size(), static_cast<size_t>(kMaxLobbyBots));
     std::ostringstream ss;
     ss << "set bw_lobby_count \"" << n << "\"\n";
     for (size_t i = 0; i < static_cast<size_t>(kMaxLobbyBots); ++i) {
         const size_t slot = i + 1;
         if (i < n) {
-            const int r = std::clamp(roster[i].rank, 0, kMaxIw5Rank);
-            const int p = std::clamp(roster[i].prestige, 0, kMaxIw5Prestige);
-            const std::string clean_name = sanitize_lobby_token(roster[i].name);
-            ss << "set bw_lobby_bot" << slot << " \"" << format_lobby_bot_dvar(roster[i]) << "\"\n";
+            const auto& b = res.roster[i];
+            const int r = std::clamp(b.rank, 0, kMaxIw5Rank);
+            const int p = std::clamp(b.prestige, 0, kMaxIw5Prestige);
+            const std::string clean_name = sanitize_lobby_token(b.name);
+            const std::string clan_tok = is_valid_cod_clantag(b.clantag) ? b.clantag : std::string("-");
+            const CardTitleEntry* te = find_card_title_by_row(b.title_row);
+            const CardIconEntry* ie = find_card_icon_by_row(b.icon_row);
+            const std::string tsh = te ? sanitize_cfg_value(te->shader) : std::string("iw5_cardtitle_camo_snow");
+            const std::string ttxt_raw = te ? sanitize_cfg_value(te->display_title) : std::string();
+            const std::string ttxt = ttxt_raw.empty() ? std::string("-") : ttxt_raw;
+            const unsigned trgb = te ? static_cast<unsigned>(te->color_idx) : 0u;
+            const std::string ish = ie ? sanitize_cfg_value(ie->shader) : std::string("cardicon_cod4");
+            const std::string arch_raw = !b.archetype_title.empty()
+                                         ? sanitize_cfg_value(b.archetype_title)
+                                         : sanitize_cfg_value(botlobby::archetype_title_from_key(b.archetype));
+            const std::string arch_tok = arch_raw.empty() ? std::string("-") : arch_raw;
+
+            ss << "set bw_lobby_bot" << slot << " \"" << format_lobby_bot_dvar(b) << "\"\n";
             ss << "set bw_lobby_bot_name_" << slot << " \"" << clean_name << "\"\n";
             ss << "set bw_lobby_bot_level_" << slot << " \"" << (r + 1) << "\"\n";
             ss << "set bw_lobby_bot_shader_" << slot << " \"" << rank_shader_for_iw5(r, p) << "\"\n";
+            ss << "set bw_lobby_bot_clan_" << slot << " \"" << clan_tok << "\"\n";
+            ss << "set bw_lobby_bot_tsh_" << slot << " \"" << tsh << "\"\n";
+            ss << "set bw_lobby_bot_ttxt_" << slot << " \"" << ttxt << "\"\n";
+            ss << "set bw_lobby_bot_trgb_" << slot << " \"" << trgb << "\"\n";
+            ss << "set bw_lobby_bot_ish_" << slot << " \"" << ish << "\"\n";
+            ss << "set bw_lobby_bot_arch_" << slot << " \"" << arch_tok << "\"\n";
         } else {
             ss << "set bw_lobby_bot" << slot << " \"\"\n";
             ss << "set bw_lobby_bot_name_" << slot << " \"\"\n";
             ss << "set bw_lobby_bot_level_" << slot << " \"\"\n";
             ss << "set bw_lobby_bot_shader_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_clan_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_tsh_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_ttxt_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_trgb_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_ish_" << slot << " \"\"\n";
+            ss << "set bw_lobby_bot_arch_" << slot << " \"\"\n";
         }
     }
+    const int cid = std::clamp(res.chem_id, 0, static_cast<int>(botlobby::kChemCount) - 1);
+    const std::string clabel = !res.chem_label.empty()
+                               ? sanitize_cfg_value(res.chem_label)
+                               : std::string(botlobby::lobby_chem_label(cid));
+    ss << "set bw_lobby_chem_id \"" << cid << "\"\n";
+    ss << "set bw_lobby_chem_label \"" << clabel << "\"\n";
+    ss << "set bw_lobby_chem_mode \"" << (res.chem_is_auto ? "auto" : "locked") << "\"\n";
+    ss << "set bw_lobby_rank_mode \"" << res.rank_mode << "\"\n";
     ss << "set bw_lobby_gen \"" << gen << "\"\n";
     return ss.str();
+}
+
+inline std::string build_lobby_roster_dvars_cmd(const std::vector<LobbyBotEntry>& roster, uint32_t gen) {
+    LobbyRollResult res;
+    res.roster = roster;
+    return build_lobby_roster_dvars_cmd(res, gen);
 }
 
 inline std::string format_lobby_roster_dvar_cmd(const std::vector<LobbyBotEntry>& roster, uint32_t gen) {
@@ -1142,8 +1168,9 @@ inline bool should_trigger_lobby_poll(bool armed, bool cl_ingame, int req, int l
     return armed && !cl_ingame && req > 0 && req != last_req;
 }
 
-// Parses Lua's 12-field (back-compat 10/11-field) bw_lobby_roll_spec string:
-// "fill|fill_mode|skill|skill_own_team|loadout_rank|loadout_prestige|gametype|random_names|owner_pct|humans|unc_cameo_pct|femboy_pct"
+// Parses Lua's 21-field (back-compat 10/11/12-field) bw_lobby_roll_spec string:
+// 0..11: fill|fill_mode|skill|skill_own_team|loadout_rank|loadout_prestige|gametype|random_names|owner_pct|humans|unc_cameo_pct|femboy_pct
+// 12..20: ui_mapname|bw_custom_map|bw_custom_map_stock|bots_brain_chemistry|bots_personality|bots_personality_force|bots_personality_names|bots_personality_streamer|bots_personality_actualbot
 // Avoids calling Dvar_GetVariantString (which calls va()/Sys_GetValue TLS) from a worker thread.
 inline bool parse_lobby_roll_spec(const std::string& spec, LobbyRollConfig* out) {
     if (!out) return false;
@@ -1171,6 +1198,9 @@ inline bool parse_lobby_roll_spec(const std::string& spec, LobbyRollConfig* out)
             return def_val;
         }
     };
+    auto decode_opt = [](const std::string& s) -> std::string {
+        return (s.empty() || s == "-") ? std::string() : s;
+    };
     if (parts.size() > 0) cfg.fill = parse_i(parts[0], 0);
     if (parts.size() > 1) cfg.fill_mode = parse_i(parts[1], 0);
     if (parts.size() > 2 && !parts[2].empty()) cfg.skill = parts[2];
@@ -1184,6 +1214,39 @@ inline bool parse_lobby_roll_spec(const std::string& spec, LobbyRollConfig* out)
     if (parts.size() > 10) cfg.unc_cameo_pct = std::clamp(parse_i(parts[10], 50), 0, 100);
     if (parts.size() > 11 && !parts[11].empty()) {
         cfg.femboy_chance_pct = std::clamp(parse_i(parts[11], 10), 0, 100);
+    }
+    if (parts.size() > 12) {
+        const std::string m = decode_opt(parts[12]);
+        if (!m.empty()) cfg.ui_mapname = m;
+    }
+    if (parts.size() > 13) cfg.custom_map = decode_opt(parts[13]);
+    if (parts.size() > 14) cfg.custom_map_stock = decode_opt(parts[14]);
+    if (parts.size() > 15 && !parts[15].empty()) {
+        const int bc = parse_i(parts[15], -1);
+        cfg.brain_chemistry = (bc >= 0 && bc < static_cast<int>(botlobby::kChemCount)) ? bc : -1;
+    }
+    if (parts.size() > 16 && !parts[16].empty()) {
+        cfg.personality_mode = std::clamp(parse_i(parts[16], 1), 0, 2);
+    }
+    if (parts.size() > 17) {
+        const std::string pf = decode_opt(parts[17]);
+        if (!pf.empty()) cfg.personality_force = pf;
+    }
+    if (parts.size() > 18 && !parts[18].empty()) {
+        cfg.personality_names = parse_dvar_default_on(parts[18].c_str());
+    }
+    if (parts.size() > 19 && !parts[19].empty()) {
+        cfg.streamer_pct = std::clamp(parse_i(parts[19], 50), 0, 100);
+    }
+    if (parts.size() > 20 && !parts[20].empty()) {
+        cfg.actualbot_pct = std::clamp(parse_i(parts[20], 50), 0, 100);
+    }
+    if (parts.size() > 21 && !parts[21].empty() && parts[21] != "-") {
+        try {
+            cfg.loadout_rank_spread = std::fabs(std::stod(parts[21]));
+        } catch (...) {
+            cfg.loadout_rank_spread = 8.0;
+        }
     }
     *out = std::move(cfg);
     return parts.size() >= 10;
@@ -1233,6 +1296,310 @@ inline LaunchMapResolution resolve_launch_map_checked(const std::string& ui_mapn
 
 inline std::string resolve_launch_map(const std::string& ui_mapname, const std::string& bw_custom_map) {
     return resolve_launch_map_checked(ui_mapname, bw_custom_map, "").map_name;
+}
+
+inline std::string lobby_roll_config_signature(const LobbyRollConfig& cfg) {
+    const LaunchMapResolution lmap = resolve_launch_map_checked(
+        cfg.ui_mapname, cfg.custom_map, cfg.custom_map_stock);
+    const std::string eff_map = ascii_lower(!lmap.map_name.empty() ? lmap.map_name : std::string("mp_dome"));
+    const std::string eff_gt = ascii_lower(!cfg.gametype.empty() ? cfg.gametype : std::string("war"));
+    std::ostringstream ss;
+    const int eff_spread_x100 = (cfg.loadout_rank_mode == -2)
+        ? static_cast<int>(std::floor(std::fabs(cfg.loadout_rank_spread) * 100.0 + 0.5))
+        : 0;
+    ss << cfg.fill << "|" << cfg.fill_mode << "|"
+       << normalize_difficulty_tier(cfg.skill) << "|"
+       << trim_ascii_lower(cfg.skill_own_team) << "|"
+       << cfg.loadout_rank_mode << "|"
+       << eff_spread_x100 << "|"
+       << cfg.loadout_prestige_mode << "|"
+       << eff_gt << "|" << (cfg.random_names ? 1 : 0) << "|"
+       << std::clamp(cfg.owner_name_share_pct, 0, 100) << "|"
+       << std::clamp(cfg.human_count, 1, kMaxLobbyPlayers) << "|"
+       << std::clamp(cfg.unc_cameo_pct, 0, 100) << "|"
+       << cfg.femboy_chance_pct << "|"
+       << eff_map << "|" << cfg.brain_chemistry << "|"
+       << std::clamp(cfg.personality_mode, 0, 2) << "|"
+       << trim_ascii_lower(cfg.personality_force) << "|"
+       << (cfg.personality_names ? 1 : 0) << "|"
+       << std::clamp(cfg.streamer_pct, 0, 100) << "|"
+       << std::clamp(cfg.actualbot_pct, 0, 100);
+    return ss.str();
+}
+
+// Returns true when START GAME must re-roll the lobby roster/seed/chemistry before launching
+// (missing seed, map/gametype drift, bot-count mismatch, or any lobby setting changed).
+inline bool should_reroll_lobby_on_start(const LobbyRollResult& cur,
+                                         const std::string& cur_sig,
+                                         const LobbyRollConfig& live_cfg,
+                                         const std::string& live_map,
+                                         const std::string& live_gt,
+                                         int want_bots) {
+    if (want_bots <= 0) return false;
+    if (cur.lobby_seed == 0u) return true;
+    if (static_cast<int>(cur.roster.size()) != want_bots) return true;
+    if (!botlobby::ieq(cur.resolved_map, live_map)) return true;
+    if (!botlobby::ieq(cur.gametype, live_gt)) return true;
+    if (cur_sig.empty() || cur_sig != lobby_roll_config_signature(live_cfg)) return true;
+    return false;
+}
+
+inline LobbyRollResult roll_lobby_roster_full(const LobbyRollConfig& cfg) {
+    LobbyRollResult result;
+    const LaunchMapResolution lmap = resolve_launch_map_checked(
+        cfg.ui_mapname, cfg.custom_map, cfg.custom_map_stock);
+    result.resolved_map = !lmap.map_name.empty() ? lmap.map_name : std::string("mp_dome");
+    result.gametype = !cfg.gametype.empty() ? cfg.gametype : std::string("war");
+
+    const uint64_t seed = (cfg.seed != 0) ? cfg.seed : make_session_seed("lobby");
+    uint32_t lobby_seed = static_cast<uint32_t>((seed ^ (seed >> 32)) & 0x7FFFFFFFu);
+    if (lobby_seed == 0u) lobby_seed = 0x51A6E501u;
+    result.lobby_seed = lobby_seed;
+    result.rank_mode = cfg.loadout_rank_mode;
+
+    std::mt19937_64 rng(seed);
+    const int count = compute_lobby_bot_count(cfg.fill, cfg.fill_mode, cfg.human_count);
+
+    botlobby::LobbyCastConfig cast_cfg;
+    cast_cfg.lobby_seed = lobby_seed;
+    cast_cfg.chem_override = cfg.brain_chemistry;
+    cast_cfg.prev_auto_chem = cfg.prev_auto_chem;
+    cast_cfg.mapname = result.resolved_map;
+    cast_cfg.gametype = result.gametype;
+    cast_cfg.personality_mode = std::clamp(cfg.personality_mode, 0, 2);
+    cast_cfg.personality_force = cfg.personality_force.empty() ? std::string("rusher") : cfg.personality_force;
+    cast_cfg.personality_names = cfg.personality_names;
+    cast_cfg.streamer_pct = std::clamp(cfg.streamer_pct, 0, 100);
+    cast_cfg.actualbot_pct = std::clamp(cfg.actualbot_pct, 0, 100);
+    cast_cfg.femboy_pct = cfg.femboy_chance_pct;
+    cast_cfg.unc_lobby = botlobby::ieq(normalize_difficulty_tier(cfg.skill), "unc");
+
+    if (count <= 0) {
+        const botlobby::LobbyCastResult cast = botlobby::roll_lobby_cast(cast_cfg, {});
+        result.chem_id = static_cast<int>(cast.chem_id);
+        result.chem_is_auto = cast.chem_is_auto;
+        result.chem_label = botlobby::lobby_chem_label(result.chem_id);
+        result.sig = cast.sig;
+        return result;
+    }
+
+    // Resolve enemy vs own-team tier slots FIRST so we know how many non-Unc slots exist.
+    // Unc bots exclude "femboy" in _bot_personality.gsc::bot_is_unc_excluded, so a femboy
+    // name must NEVER be paired with an Unc tier and an all-Unc lobby gets 0 femboy names.
+    const std::string enemy_tier = normalize_difficulty_tier(cfg.skill);
+    const std::string own_raw = trim_ascii_lower(cfg.skill_own_team);
+    const bool own_active = is_team_based_gametype(result.gametype) && !own_raw.empty() && own_raw != "same";
+    const std::string own_tier = own_active ? normalize_difficulty_tier(own_raw) : enemy_tier;
+
+    const int humans = std::clamp(cfg.human_count, 1, kMaxLobbyPlayers);
+    const int friendly_slots = own_active ? std::clamp((count + humans) / 2 - humans, 0, count) : 0;
+
+    std::vector<std::string> slot_spec;
+    slot_spec.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        slot_spec.push_back((i < friendly_slots) ? own_tier : enemy_tier);
+    }
+    if (own_active && friendly_slots > 0 && friendly_slots < count) {
+        std::shuffle(slot_spec.begin(), slot_spec.end(), rng);
+    }
+
+    int unc_cameos = 0;
+    const int unc_pct = std::clamp(cfg.unc_cameo_pct, 0, 100);
+    const bool unc_allowed = (unc_pct > 0) && (static_cast<int>(rng() % 100ULL) < unc_pct);
+    std::vector<std::string> tiers;
+    tiers.reserve(static_cast<size_t>(count));
+    int non_unc_count = 0;
+    for (int i = 0; i < count; ++i) {
+        std::string tier = slot_spec[static_cast<size_t>(i)];
+        if (tier == "mixed") {
+            tier = roll_mixed_tier(rng, unc_cameos, unc_allowed);
+        }
+        if (tier != "unc") ++non_unc_count;
+        tiers.push_back(std::move(tier));
+    }
+
+    // Build candidate name pool using effective femboy policy (suppressed in all-Unc lobbies).
+    // Deduplicate by stripped base_name (case-insensitive) so "[DE] markus89" and "markus89"
+    // never collide in-match after real CoD clan tag extraction.
+    const int femboy_fam = find_lean_family_idx("femboy");
+    const int effective_fem_pct = (non_unc_count > 0) ? cfg.femboy_chance_pct : 0;
+    std::vector<std::string> pool;
+    std::set<std::string> pool_seen;
+    auto push_unique = [&](const std::string& nm) {
+        if (!is_valid_bot_name(nm)) return;
+        const std::string key = dedup_name_key(nm, /*t4_mode=*/false);
+        if (pool_seen.insert(key).second) pool.push_back(nm);
+    };
+
+    if (cfg.random_names) {
+        const GeneratedRoster gen = generate_session_roster(
+            kDefaultRosterSize, cfg.owner_names, cfg.owner_name_share_pct,
+            seed ^ 0xA5A55A5A12345678ULL, effective_fem_pct,
+            static_cast<size_t>(std::max(0, non_unc_count)));
+        for (const auto& nm : gen.names) push_unique(nm);
+    } else {
+        const int fpct = (effective_fem_pct < 0) ? 10 : std::clamp(effective_fem_pct, 0, 100);
+        const bool allow_femboy = (femboy_fam >= 0) && (non_unc_count > 0) && (fpct > 0) &&
+                                  (static_cast<int>(rng() % 100ULL) < fpct);
+        std::vector<std::string> shuffled_owner = cfg.owner_names;
+        std::shuffle(shuffled_owner.begin(), shuffled_owner.end(), rng);
+        std::vector<std::string> non_fem_owner;
+        std::vector<std::string> fem_owner;
+        for (const auto& nm : shuffled_owner) {
+            if (!is_valid_bot_name(nm)) continue;
+            if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) {
+                fem_owner.push_back(nm);
+            } else {
+                non_fem_owner.push_back(nm);
+            }
+        }
+        for (const auto& nm : non_fem_owner) push_unique(nm);
+        bool femboy_in_pool = false;
+        if (allow_femboy && !fem_owner.empty()) {
+            const std::string& picked_fem = fem_owner.front();
+            const std::string key = dedup_name_key(picked_fem, /*t4_mode=*/false);
+            if (pool_seen.insert(key).second) {
+                const size_t win = std::min<size_t>(
+                    12, std::min<size_t>(pool.size() + 1, static_cast<size_t>(non_unc_count)));
+                const size_t ins = (win > 0) ? static_cast<size_t>(rng() % win) : 0;
+                pool.insert(pool.begin() + static_cast<std::ptrdiff_t>(ins), picked_fem);
+                femboy_in_pool = true;
+            }
+        }
+        if (pool.size() < static_cast<size_t>(count) && cfg.femboy_chance_pct != 0) {
+            for (const auto& nm : fem_owner) {
+                if (pool.size() >= static_cast<size_t>(count)) break;
+                push_unique(nm);
+            }
+        }
+        if (pool.size() < static_cast<size_t>(count)) {
+            const int fill_fem_pct = (allow_femboy && !femboy_in_pool) ? 100 : 0;
+            const GeneratedRoster gen = generate_session_roster(
+                kDefaultRosterSize, {}, 0, seed ^ 0x5A5AA5A587654321ULL, fill_fem_pct,
+                static_cast<size_t>(std::max(0, non_unc_count)));
+            for (const auto& nm : gen.names) {
+                if (pool.size() >= static_cast<size_t>(count)) break;
+                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam &&
+                    (!allow_femboy || femboy_in_pool)) {
+                    continue;
+                }
+                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) {
+                    femboy_in_pool = true;
+                }
+                push_unique(nm);
+            }
+        }
+    }
+
+    std::set<std::string> used_names;
+    auto take_name = [&](bool need_unc_roster) -> std::string {
+        for (const auto& nm : pool) {
+            const std::string key = dedup_name_key(nm, /*t4_mode=*/false);
+            if (used_names.find(key) != used_names.end()) continue;
+            if (need_unc_roster && !is_unc_allowed_name(nm)) continue;
+            used_names.insert(key);
+            return nm;
+        }
+        if (need_unc_roster && cfg.random_names) {
+            for (int attempt = 0; attempt < 32; ++attempt) {
+                const std::string nm = namegen_detail::make_neutral_candidate(rng);
+                if (!nm.empty() && used_names.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) return nm;
+            }
+        }
+        if (need_unc_roster && !cfg.random_names) {
+            for (const auto& nm : pool) {
+                if (femboy_fam >= 0 && classify_name_family(nm) == femboy_fam) continue;
+                if (used_names.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) return nm;
+            }
+        }
+        for (const auto& nm : pool) {
+            if (need_unc_roster && cfg.random_names && !is_unc_allowed_name(nm)) continue;
+            if (used_names.insert(dedup_name_key(nm, /*t4_mode=*/false)).second) return nm;
+        }
+        return "Bot_" + std::to_string(used_names.size() + 1);
+    };
+
+    // Assign non-Unc slots BEFORE Unc slots so a rolled femboy name always lands on a non-Unc bot
+    // while every Unc slot still strictly pulls from is_unc_allowed_name().
+    std::vector<std::string> chosen_raw_names(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        if (tiers[static_cast<size_t>(i)] != "unc") {
+            chosen_raw_names[static_cast<size_t>(i)] = take_name(false);
+        }
+    }
+    for (int i = 0; i < count; ++i) {
+        if (tiers[static_cast<size_t>(i)] == "unc") {
+            chosen_raw_names[static_cast<size_t>(i)] = take_name(true);
+        }
+    }
+
+    // Roll chemistry, Spotlight signature, and per-bot archetypes on pre-strip raw names.
+    std::vector<botlobby::CastBotInput> cast_in;
+    cast_in.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        cast_in.push_back({chosen_raw_names[static_cast<size_t>(i)], tiers[static_cast<size_t>(i)]});
+    }
+    const botlobby::LobbyCastResult cast = botlobby::roll_lobby_cast(cast_cfg, cast_in);
+    result.chem_id = static_cast<int>(cast.chem_id);
+    result.chem_is_auto = cast.chem_is_auto;
+    result.chem_label = botlobby::lobby_chem_label(result.chem_id);
+    result.sig = cast.sig;
+
+    result.roster.reserve(static_cast<size_t>(count));
+    for (int i = 0; i < count; ++i) {
+        const std::string& tier = tiers[static_cast<size_t>(i)];
+        const std::string& raw_nm = chosen_raw_names[static_cast<size_t>(i)];
+        const SplitBotName sp = split_cod_clantag(raw_nm);
+
+        LobbyBotEntry entry;
+        entry.name = sp.base_name;
+        entry.raw_name = raw_nm;
+        entry.clantag = sp.clantag;
+        entry.tier = tier;
+
+        const int pmode = cfg.loadout_prestige_mode;
+        auto pick_non_bracket_prestige = [&]() -> int {
+            if (pmode == -1) return std::clamp(cfg.human_prestige, 0, kMaxIw5Prestige);
+            if (pmode == -2) return static_cast<int>(rng() % static_cast<uint64_t>(kMaxIw5Prestige + 1));
+            return std::clamp(pmode, 0, kMaxIw5Prestige);
+        };
+
+        if (cfg.loadout_rank_mode == -3) {
+            const RankBracket br = difficulty_bracket_for_tier(tier);
+            const int rspan = std::max(0, br.rank_max - br.rank_min);
+            entry.rank = br.rank_min + (rspan > 0 ? static_cast<int>(rng() % static_cast<uint64_t>(rspan + 1)) : 0);
+            if (pmode == -2) {
+                const int pspan = std::max(0, br.prestige_max - br.prestige_min);
+                entry.prestige = br.prestige_min +
+                                 (pspan > 0 ? static_cast<int>(rng() % static_cast<uint64_t>(pspan + 1)) : 0);
+            } else {
+                entry.prestige = pick_non_bracket_prestige();
+            }
+        } else {
+            const double noise = roll_identity_noise(rng);
+            const double spread = std::fabs(cfg.loadout_rank_spread);
+            double val = 45.0 + noise * 20.0;
+            if (cfg.loadout_rank_mode == -2) {
+                val = static_cast<double>(kMaxIw5Rank) - std::fabs(noise) * spread;
+            } else if (cfg.loadout_rank_mode == -1) {
+                val = static_cast<double>(std::clamp(cfg.human_rank, 0, kMaxIw5Rank)) + noise * 10.0;
+            } else if (cfg.loadout_rank_mode > 0) {
+                val = static_cast<double>(cfg.loadout_rank_mode) + noise * 5.0;
+            }
+            entry.rank = std::clamp(static_cast<int>(std::floor(val + 0.5)), 0, kMaxIw5Rank);
+            entry.prestige = pick_non_bracket_prestige();
+        }
+
+        const bool allow_prestige_cards = (entry.prestige > 0);
+        entry.title_row = roll_card_title_row(rng, allow_prestige_cards);
+        entry.icon_row = roll_card_icon_row(rng, allow_prestige_cards);
+        if (static_cast<size_t>(i) < cast.arch_keys.size()) {
+            entry.archetype = cast.arch_keys[static_cast<size_t>(i)];
+            entry.archetype_title = cast.arch_titles[static_cast<size_t>(i)];
+        }
+        result.roster.push_back(std::move(entry));
+    }
+    return result;
 }
 
 // IW5 dedicated servers load usermaps via "+map <mapname>", NOT "+set fs_game usermaps/...".

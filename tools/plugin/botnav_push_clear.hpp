@@ -409,6 +409,7 @@ struct HorizonOverlook {
     std::uint8_t from_zone = kNoZone;
     float vis_frac = 0.0f;
     bool from_vantage = false;
+    float belief_heat = 0.0f;  // Active BeliefEngine threat heat on this overlook (>= 0.30 unlocks -28 deg while moving)
 };
 
 struct StepIn {
@@ -460,6 +461,7 @@ struct StepIn {
     bool skill_sheet_on          = false;
     float game_sense             = 50.0f;
     bool unfair_override         = false;
+    bool calm_feet               = false;
     bool allow_horizon_scan      = true;    // set false to keep P4 corner slice strictly separate from P7 Horizon Scan
     const HorizonOverlook* horizon_overlooks = nullptr;
     std::size_t horizon_overlook_count       = 0u;
@@ -550,21 +552,39 @@ public:
             const std::size_t n = in.horizon_overlook_count;
             const std::size_t start_i =
                 (q.horizon_cursor + static_cast<std::size_t>(mix32(static_cast<std::uint32_t>(bot * 97 + 13)))) % n;
+            const float speed2d = std::hypot(in.bot_vel.x, in.bot_vel.y);
             int rays_used = 0;
             bool found_hs = false;
             for (std::size_t k = 0u; k < n && rays_used < 2; ++k) {
                 const std::size_t idx = (start_i + k) % n;
                 const HorizonOverlook& ov = in.horizon_overlooks[idx];
                 if (!botedge::finite(ov.aim_pt)) continue;
-                if (botedge::flat_dist(in.eye, ov.aim_pt) < 180.0f) continue;
-                if (!angle_within_cap(in, ov.aim_pt, spec, true)) continue;
+                const float ov_flat_d = botedge::flat_dist(in.eye, ov.aim_pt);
+                if (ov_flat_d < 180.0f) continue;
+                const float ov_dz = ov.aim_pt.z - in.eye.z;
+                if (ov_dz > ov_flat_d * 0.90040404f) continue;  // > 42 deg overhead reject
+                V3 ov_aim = ov.aim_pt;
+#ifdef MUTANT_HORIZON_MOVING_SKY_STARE
+                (void)speed2d;
+                const float ov_max_z = in.eye.z + ov_flat_d * 0.57735027f;  // <= 30 deg clamp
+#else
+                // Moving (> 90 u/s) cold overlooks cap upward pitch strictly to -14 deg (tan 14 = 0.24932800)
+                // so sprinting/jogging bots do not stare skyward at empty railings; stationary or hot
+                // overlooks (belief_heat >= 0.30) still check up to -28 deg (tan 28 = 0.53170943).
+                const bool moving_cold = (speed2d > 90.0f) && !(ov.belief_heat >= 0.30f);
+                if (moving_cold && ov_dz > ov_flat_d * 0.53170943f) continue;
+                const float max_tan = moving_cold ? 0.24932800f : 0.53170943f;
+                const float ov_max_z = in.eye.z + ov_flat_d * max_tan;
+#endif
+                if (ov_aim.z > ov_max_z) ov_aim.z = ov_max_z;
+                if (!angle_within_cap(in, ov_aim, spec, true)) continue;
                 ++rays_used;
                 ++c.rays;
-                if (!clear_line(in.eye, ov.aim_pt)) continue;
+                if (!clear_line(in.eye, ov_aim)) continue;
                 q.horizon_active = true;
                 q.horizon_start_ms = in.now_ms;
-                q.horizon_pt = ov.aim_pt;
-                q.horizon_cursor = static_cast<std::uint32_t>((idx + 1u) % n);
+                q.horizon_pt = ov_aim;
+                q.horizon_cursor = static_cast<std::uint32_t>(q.horizon_cursor + k + 1u);
                 ++c.horizon_scans;
                 out.look = true;
                 out.look_pt = q.horizon_pt;
@@ -582,6 +602,11 @@ public:
             return out;
         }
         return out;
+    }
+
+    void clear_horizon_scan(int bot) noexcept {
+        if (!valid_bot(bot)) return;
+        slots_[static_cast<std::size_t>(bot)].horizon_active = false;
     }
 
     // clear_line(eye, pt) -> bool (full-line solid check)
@@ -607,10 +632,12 @@ public:
             !in.hands_free || in.on_ladder || in.mantling ||
             in.has_visible_target || in.lost_sight_active || in.ear_active || in.off_suppress_look) {
             reset_active(q);
+            q.horizon_active = false;
             return out;
         }
         if (!botedge::finite(in.origin) || !botedge::finite(in.eye) || !botedge::finite(in.bot_vel)) {
             reset_active(q);
+            q.horizon_active = false;
             return out;
         }
 
@@ -619,6 +646,7 @@ public:
         if (in.look_mode != kLookModeAuto) {
             ++c.yield_look_mode;
             reset_active(q);
+            q.horizon_active = false;
             return out;
         }
 #endif
@@ -626,6 +654,7 @@ public:
         const int ctx = context_for_bot(in.teambased, in.team_ctx, bot);
         if (ctx < 0) {
             reset_active(q);
+            q.horizon_active = false;
             return out;
         }
 
@@ -640,7 +669,8 @@ public:
             if (in.allow_horizon_scan) {
                 return step_horizon_scan(on, bot, in, clear_line, c);
             }
-            q.horizon_active = false;
+            // Leave q.horizon_active intact when caller splits P4 (allow_horizon_scan=false)
+            // from P7 (step_horizon_scan); caller clears via clear_horizon_scan() when P7 is blocked.
             return out;
         }
         q.horizon_active = false;
@@ -829,7 +859,7 @@ public:
         out.kind = q.kind;
         out.source = best.source;
         out.stage_b_glance = best.stage_b;
-        const botskill::CommsSkillParams comms = botskill::comms_skill_params(in.game_sense, in.unfair_override);
+        const botskill::CommsSkillParams comms = botskill::comms_skill_params(in.game_sense, in.unfair_override, in.calm_feet);
         out.ready_max_level = (in.skill_sheet_on && best.source == CueSource::kTeamCallout)
             ? comms.callout_ready_level
             : 2u;
@@ -1077,7 +1107,7 @@ private:
         const float off_cap = (spec.max_off_route_u < kOffRouteHardCapU) ? spec.max_off_route_u : kOffRouteHardCapU;
         float max_dist = on_route ? spec.max_on_route_u : off_cap;
         if (in.skill_sheet_on) {
-            const botskill::CommsSkillParams comms = botskill::comms_skill_params(in.game_sense, in.unfair_override);
+            const botskill::CommsSkillParams comms = botskill::comms_skill_params(in.game_sense, in.unfair_override, in.calm_feet);
             if (src == CueSource::kTeamCallout) {
                 max_dist = on_route ? comms.callout_max_dist_u : std::min(off_cap, comms.callout_max_dist_u);
             } else if (src == CueSource::kLoudShot || src == CueSource::kBuddyDeath) {
@@ -1114,7 +1144,7 @@ private:
     void select_best_candidate(int bot, int ctx, const StepIn& in, const ThreatCueRing* ring,
                                Band band, const BandSpec& spec, const Slot& q,
                                ExpectedFn&& expected_fn, Candidate& best) const {
-        const botskill::CommsSkillParams comms = botskill::comms_skill_params(in.game_sense, in.unfair_override);
+        const botskill::CommsSkillParams comms = botskill::comms_skill_params(in.game_sense, in.unfair_override, in.calm_feet);
         // 1. Admitted Sightings (own eyes + teammate/human callouts)
         if (in.sightings && in.sighting_count > 0u) {
             for (std::size_t i = 0u; i < in.sighting_count; ++i) {

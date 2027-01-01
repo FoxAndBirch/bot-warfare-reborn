@@ -863,15 +863,19 @@ kit_vary_source( ctx, plan, source )
     if ( kit_differs( plan, source ) ) return plan;
     kinds = strtok( "perk1,perk3,tactical,lethal", "," ); slots = strtok( "1,3,6,0", "," );
     gun = plan.weapons[ 0 ].weapon; intents = kit_weapon_intents( ctx, gun ); best = undefined; best_gap = undefined;
+    style_on = isdefined( ctx.style_enabled ) && ctx.style_enabled;
+    if ( style_on && !isdefined( ctx.synergy ) ) ctx.synergy = kit_style_roll_synergy( ctx, gun );
     n = 0; i = 0; kind = ""; slot = 0; have = ""; alt = undefined; own = undefined; gap = undefined; trial = undefined;
-    want = undefined; pref = ""; closer = false;
+    want = undefined; eff_want = ""; pref = ""; sc = 0; closer = false;
     for ( n = 0; n < kinds.size; n++ )
     {
         kind = kinds[ n ]; slot = int( slots[ n ] ); have = plan.perks[ slot ]; alt = undefined;
         if ( kind == "perk1" || kind == "perk3" )
         {
             alt = kit_pick_perk_offer( ctx, kind, gun, have );
-            own = kit_vector( kit_intent_score( have, intents ), 0, 0 );
+            sc = kit_intent_score( have, intents );
+            if ( style_on ) sc += kit_style_perk_bonus( ctx, kind, have );
+            own = kit_vector( sc, 0, 0 );
         }
         else
         {
@@ -879,8 +883,15 @@ kit_vary_source( ctx, plan, source )
             want = ctx.tactical_want; pref = ctx.tactical;
             if ( kind == "lethal" ) { want = ctx.lethal_want; pref = ctx.lethal; }
             alt = kit_pick_equipment( ctx, kind, want, have );
+            eff_want = "";
+            if ( isdefined( want ) && want != "" ) eff_want = want;
+            if ( style_on && eff_want == "" && isdefined( ctx.synergy ) )
+            {
+                if ( kind == "lethal" && ctx.synergy.lethal != "" ) eff_want = ctx.synergy.lethal;
+                else if ( kind == "tactical" && ctx.synergy.tactical != "" ) eff_want = ctx.synergy.tactical;
+            }
             own = kit_vector( 0, 0, 0 );
-            if ( isdefined( want ) && want != "" ) own[ 0 ] = int( maps\mp\bots\_bot_personality::bot_prefers( have, want ) );
+            if ( eff_want != "" ) own[ 0 ] = int( maps\mp\bots\_bot_personality::bot_prefers( have, eff_want ) );
             if ( pref != "" ) own[ 1 ] = int( maps\mp\bots\_bot_personality::bot_prefers( have, pref ) );
         }
         if ( !isdefined( alt ) ) continue;
@@ -1382,9 +1393,11 @@ kit_admit_class()
     if ( isdefined( self.bot_kit_plan_failed ) && self.bot_kit_plan_failed ) return;
     if ( !isdefined( self.pers[ "team" ] ) ) return;
     saved = self.pers[ "team" ];
+    is_asym_gt = ( isdefined( level.gametype ) && ( level.gametype == "infect" || level.gametype == "jugg" ) ) ||
+                 getdvar( "g_gametype" ) == "infect" || getdvar( "g_gametype" ) == "jugg";
     if ( !isdefined( self.team ) )
     {
-        if ( getdvarint( "bots_team_keep_restart" ) && ( saved == "axis" || saved == "allies" ) )
+        if ( !is_asym_gt && getdvarint( "bots_team_keep_restart" ) && ( saved == "axis" || saved == "allies" ) )
         {
             if ( getdvarint( "bots_team_debug" ) )
                 maps\mp\bots\_bot::teamBots_probe( "cw", "keep", self, saved, "u" );
@@ -1401,7 +1414,7 @@ kit_admit_class()
     if ( !allowclasschoice() ) return;
     if ( ( isdefined( self.class ) && self.class == "gamemode" ) ||
          ( isdefined( self.pers ) && isdefined( self.pers[ "class" ] ) && self.pers[ "class" ] == "gamemode" ) ||
-         ( isdefined( level.gametype ) && level.gametype == "infect" ) ) return;
+         is_asym_gt ) return;
     valid = isvalidclass( self.class );
     eligible = false; options = self kit_class_options(); n = 0;
     for ( n = 0; n < options.size; n++ )
@@ -1451,9 +1464,13 @@ kit_keep_killcam_spectate()
 
 kit_team_request( saved, current )
 {
+    req = getdvar( "bots_team" );
+    if ( ( isdefined( level.gametype ) && ( level.gametype == "infect" || level.gametype == "jugg" ) ) ||
+         getdvar( "g_gametype" ) == "infect" || getdvar( "g_gametype" ) == "jugg" )
+        req = "autoassign";
     if ( getdvarint( "bots_team_debug" ) )
-        maps\mp\bots\_bot::teamBots_probe( "cw", getdvar( "bots_team" ), self, saved, current );
-    self notify( "menuresponse", game[ "menu_team" ], getdvar( "bots_team" ) );
+        maps\mp\bots\_bot::teamBots_probe( "cw", req, self, saved, current );
+    self notify( "menuresponse", game[ "menu_team" ], req );
 }
 
 // A copy, so a reader that edits what it gets (the delivery's validation, a re-kit) never edits the kept class.
@@ -1793,6 +1810,12 @@ kit_context( primary, preference, tactical_want, lethal_want, reason )
     ctx.overkill_known = false; ctx.overkill = 0;
     ctx.style_enabled = false; ctx.archetype_id = ""; ctx.is_gremlin = false;
     ctx.skill_tier = 2; ctx.mode_id = ""; ctx.synergy = undefined; ctx.offensive_launcher = false;
+    if ( getdvarint( "bots_skill_sheet" ) >= 1 )
+    {
+        ctx.style_enabled = true;
+        dprof = self maps\mp\bots\_bot_difficulty::diff_profile();
+        if ( isdefined( dprof ) && isdefined( dprof.preset_id ) ) ctx.skill_tier = dprof.preset_id;
+    }
     if ( isdefined( level.gametype ) ) ctx.mode_id = level.gametype;
     ctx.tactical_want = tactical_want; ctx.lethal_want = lethal_want;
     if ( isdefined( primary ) ) ctx.primary_request = primary;
@@ -2680,8 +2703,8 @@ kit_style_streak_cost_w( arch, tier, cost )
         if ( cost <= 12 ) return 4;
         return 2;
     }
-    if ( cost <= 4 ) return 3;
-    if ( cost <= 8 ) return 6;
+    if ( cost <= 4 ) return 5;
+    if ( cost <= 8 ) return 7;
     if ( cost <= 15 ) return 7;
     return 4;
 }

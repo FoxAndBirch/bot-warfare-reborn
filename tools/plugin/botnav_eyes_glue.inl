@@ -515,6 +515,7 @@ bool trace_eyes_dispatch(botnav::opcodes::BotOp op) {
         const std::string s_weapon = arg_given(6) ? opt_str(6) : std::string{};
         const bool hit_blast_shield = arg_given(7) ? (opt_int(7, 0) != 0) : false;
         const std::int32_t now = level_time();
+        bool hit_off_axis = false;
         if (victim >= 0 && victim < botnav::eyes::kMaxEnts && dmg > 0) {
             g_last_dmg_ms[victim] = now;
             bool rear = false;
@@ -541,6 +542,7 @@ bool trace_eyes_dispatch(botnav::opcodes::BotOp op) {
                     const float yaw_rad = vs.viewangles.y * 0.0174532925f;
                     const float dot = (dx * inv) * std::cos(yaw_rad) + (dy * inv) * std::sin(yaw_rad);
                     rear = (dot < -0.25f);
+                    hit_off_axis = (dot <= 0.42261826f);  // >= 65 deg off view yaw
                 }
             }
             g_last_dmg_rear[victim] = rear;
@@ -548,7 +550,7 @@ bool trace_eyes_dispatch(botnav::opcodes::BotOp op) {
         g_eyes.on_damage(victim, attacker, dmg, mod, dir, now);
         trace_belief_on_damage(victim, now);
         trace_body_on_damage(victim, attacker, dmg, mod, dir, now);
-        trace_brain_on_damage(victim, attacker, dmg, now, dir);
+        trace_brain_on_damage(victim, attacker, dmg, now, dir, hit_off_axis);
         if (attacker >= 0 && attacker != victim && dmg > 0 && !s_weapon.empty()) {
             on_ordnance_hitmarker_hook(attacker, victim, s_weapon.c_str(), hit_blast_shield, now);
         }

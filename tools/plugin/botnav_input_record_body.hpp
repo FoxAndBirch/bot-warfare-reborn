@@ -98,6 +98,7 @@ template <class V> constexpr void fields(V& v, botcorridor::CorridorIn& m) {
     v("avoid_bend_keep_route", m.avoid_bend_keep_route);
     v("late_crouch", m.late_crouch); v("link_stance_fix", m.link_stance_fix);
     v("pm_time_ms", m.pm_time_ms); v("mantle_fix", m.mantle_fix);
+    v("eye_offset_z", m.eye_offset_z);
 }
 template <class V> constexpr void fields(V& v, MoverStep& m) {
     v("ent", m.ent); v("callbacks", m.callbacks); v.part("in.", m.in);
@@ -243,6 +244,7 @@ template <class V> constexpr void fields(V& v, botbody::PlannerIn& m) {
     v("target_firing_at_me", m.target_firing_at_me);
     v("is_shell_reload", m.is_shell_reload); v("is_lmg", m.is_lmg);
     v("is_offensive_launcher", m.is_offensive_launcher); v("is_arcing_gl", m.is_arcing_gl);
+    v("is_xm25", m.is_xm25); v("proj_speed_ups", m.proj_speed_ups); v("proj_speed_up_ups", m.proj_speed_up_ups);
     v("has_hybrid_optic", m.has_hybrid_optic); v("hybrid_magnified", m.hybrid_magnified);
     v("has_varzoom", m.has_varzoom); v("varzoom_stage", m.varzoom_stage);
     v("target_unaware", m.target_unaware); v("in_hard_cover", m.in_hard_cover);
@@ -262,6 +264,20 @@ template <class V> constexpr void fields(V& v, botbody::PlannerIn& m) {
     v("mantle_look_active", m.mantle_look_active);
     v("is_c4death", m.is_c4death);
     v("c4death_ally_in_blast", m.c4death_ally_in_blast);
+    v("gaze_urgent_break", m.gaze_urgent_break);
+    v("clip_size", m.clip_size);
+    v("stock_ammo", m.stock_ammo);
+    v("akimbo_max_hand_ammo", m.akimbo_max_hand_ammo);
+    v("target_hit_recently", m.target_hit_recently);
+    v("low_ammo_discipline_enabled", m.low_ammo_discipline_enabled);
+    v("dry_swap_enabled", m.dry_swap_enabled);
+    v("suppress_ads_for_sprint_cancel", m.suppress_ads_for_sprint_cancel);
+    v("force_ads_to_fire", m.force_ads_to_fire);
+    v("small_point_target", m.small_point_target);
+    v("gaze_arbiter_active", m.gaze_arbiter_active);
+    v("gaze_smooth_sweep", m.gaze_smooth_sweep);
+    v("pre_ads_move_mode", m.pre_ads_move_mode);
+    v("moving_preads_latched", m.moving_preads_latched);
 }
 template <class V> constexpr void fields(V& v, BodyPlan& m) {
     v("ent", m.ent); v("friendly", m.friendly); v("launcher", m.launcher); v("abi", m.abi);
@@ -278,6 +294,7 @@ template <class V> constexpr void fields(V& v, botbody::BodyStateOut& m) {
     v("ads_now", m.ads_now); v("pre_ads_want", m.pre_ads_want); v("target_ent", m.target_ent);
     v("aim_err_deg", m.aim_err_deg); v("link_kind", m.link_kind);
     v("want_secondary_swap", m.want_secondary_swap); v("swap_reason", m.swap_reason);
+    v("swap_cond_pending", m.swap_cond_pending);
     v("want_crouch_advance", m.want_crouch_advance);
     v("want_break_los_retreat", m.want_break_los_retreat); v("oor_action", m.oor_action);
     v("want_reload_cancel", m.want_reload_cancel);

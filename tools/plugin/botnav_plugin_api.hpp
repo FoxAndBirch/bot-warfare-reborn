@@ -280,7 +280,7 @@ struct PlanEnd {
     bool searched = false;
 };
 struct RowIn {
-    float ads = 0.0f, yaw = 0.0f;
+    float ads = 0.0f, yaw = 0.0f, pitch = 0.0f;
     std::uint32_t weapon = 0u;
     int weapon_state = 0;
     const botcorridor::NextStep* next = nullptr;
@@ -290,6 +290,9 @@ struct RowIn {
     int target = -1;
     bool throwing = false, remote = false;
     botbox::Row::Keys keys{};
+    botbox::Row::Gaze gaze{};
+    botbox::Row::Posture posture{};
+    botbox::Row::Cues cues{};
 };
 bool on();
 __declspec(noinline) void bot_step(int bot, int now_ms, long long from);
@@ -506,6 +509,7 @@ float trace_body_eff_fire_range_sq(int bot_ent);
 bool trace_body_secondary_swap(int bot_ent, std::uint8_t* out_reason);
 bottact::SkillTactDials trace_body_tact_dials(int bot_ent);
 bool trace_body_tact_style(int bot_ent, botstyle::TacticalPosStyleSlice* out);
+bool trace_body_under_fire_retreating(int bot_ent);
 
 void trace_jump_bench_on_map_init(const std::string& map);
 void trace_jump_bench_on_game_shutdown(int free_scripts);
@@ -589,7 +593,8 @@ void trace_brain_on_frame_sync(std::int32_t now_ms, std::uint32_t sync_flags);
 void trace_brain_on_round(int kind);
 void trace_brain_on_spawn(int ent, std::int32_t now_ms);
 void trace_brain_on_damage(int victim, int attacker, int dmg, std::int32_t now_ms,
-                           const botnav::eyes::Vec3f& vdir = botnav::eyes::Vec3f{0.0f, 0.0f, 0.0f});
+                           const botnav::eyes::Vec3f& vdir = botnav::eyes::Vec3f{0.0f, 0.0f, 0.0f},
+                           bool hit_off_axis = false);
 void on_ordnance_hitmarker_hook(int attacker_ent, int victim_ent, const char* weapon, bool hit_blast_shield,
                                 std::int32_t now_ms);
 void on_bot_skill_profile_hook(int bot_ent, const botskill::BotSkillProfile& prof);
@@ -603,6 +608,9 @@ bool trace_brain_dispatch(botnav::opcodes::BotOp op);
 bool trace_shot_line_clear(const float a[3], const float b[3]);
 bool trace_sight_line_clear(const float a[3], const float b[3], std::int32_t now_ms);
 bool trace_brain_is_objective_pinned(int bot_ent);
+bool trace_brain_near_complete_obj(int bot_ent, botbody::Vec3f* out_center = nullptr, float* out_radius = nullptr);
+bool trace_brain_near_hot_obj(int bot_ent, const botbody::Vec3f& origin, float max_dist_u);
+void trace_brain_clear_fire_use(int bot_ent, std::int32_t now_ms) noexcept;
 bool trace_brain_in_flank_or_carrier(int bot_ent);
 bool trace_brain_echelon_info(int bot_ent, std::int32_t now_ms, bool* out_is_wingman, float* out_cohesion_mult);
 bool trace_brain_choke_react_ready(int bot_ent, std::int32_t now_ms);
@@ -639,6 +647,7 @@ void trace_brain_note_route(bool found, long long us);
 std::uint64_t trace_brain_match_seed();
 float trace_brain_trade_gap_chance(int bot_ent, int team);
 bool trace_brain_goal_is_urgent(int bot_ent);
+bool trace_brain_is_jugg_carrier(int bot_ent) noexcept;
 bool trace_brain_top_up_pending(int bot_ent) noexcept;
 int trace_brain_role_of(int bot_ent);
 botbrain::ChokeReactOut trace_brain_eval_choke_react(int bot_ent, const botbrain::ChokeReactIn& in);

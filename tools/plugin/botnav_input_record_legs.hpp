@@ -80,6 +80,7 @@ template <class V> constexpr void fields(V& v, botlegs::In& m) {
     v("cover_duck_active", m.cover_duck_active);
     v("crouch_weave_enabled", m.crouch_weave_enabled);
     v("jumpshot_active", m.jumpshot_active);
+    v("retreating_to_cover", m.retreating_to_cover);
 }
 template <class V> constexpr void fields(V& v, LegsStep& m) {
     v("on", m.on); v("bot", m.bot); v.part("in.", m.in); v("lanes", m.lanes); v("mates", m.mates);
@@ -112,7 +113,7 @@ template <class V> constexpr void fields(V& v, LegsCounters& m) { v("set", m.set
 static_assert(detail::complete<botstyle::FightLegsStyleSlice>() && detail::complete<botlegs::Out>() &&
                   detail::complete<botlegs::Counters>(),
               "a botlegs struct has a field that its fields() list in botnav_input_record_legs.hpp lacks");
-static_assert(detail::member_count<botlegs::In>() == 50u && detail::listed_count<botlegs::In>() == 46u,
+static_assert(detail::member_count<botlegs::In>() == 51u && detail::listed_count<botlegs::In>() == 47u,
               "botlegs::In has a new member: add it to fields(), or write it as bytes like the lanes and teammates");
 
 class RecLegs : public botlegs::Table {

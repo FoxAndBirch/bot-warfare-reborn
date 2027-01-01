@@ -13,16 +13,22 @@
 #include <array>
 #include <chrono>
 #include <cstdint>
+#include <deque>
 #include <set>
 #include <utility>
 
 namespace bwded {
 
-inline constexpr uint64_t kMaxDiscordZipBytes = 10ull * 1024 * 1024;   // 10 MB hard Discord cap
-inline constexpr uint64_t kMaxZipWithDemoBytes = 9ull * 1024 * 1024;   // 9 MB cap when embedding .demo
-inline constexpr int64_t kBookmarkHalfWindowMs = 45000;                // +-45 seconds
+inline constexpr uint64_t kMaxDiscordZipBytes = 10ull * 1024 * 1024;            // 10 MB hard Discord cap
+inline constexpr uint64_t kMaxZipWithDemoBytes = 9ull * 1024 * 1024;            // 9 MB cap when embedding .demo
+inline constexpr int64_t kBookmarkHalfWindowMs = 45000;                         // +-45 seconds
 inline constexpr size_t kDefaultMaxReports = 5;
 inline constexpr uint64_t kDefaultMaxReportsBytes = 500ull * 1024 * 1024;
+inline constexpr uint64_t kDefaultMaxFullTraceRawBytes = 0;                     // 0 = unlimited by default (streaming 4 MB chunks use ~11 MB RSS)
+inline constexpr size_t kGzipChunkTargetBytes = 4ull * 1024 * 1024;             // 4 MB multi-member gzip chunks
+inline constexpr size_t kMaxCandidateSliceBytes = 32ull * 1024 * 1024;          // 32 MB peak candidate slice budget
+inline constexpr size_t kMaxCandidateMetaBytes = 2ull * 1024 * 1024;            // 2 MB cap on metadata lines
+inline constexpr size_t kNoBookmarkHeaderScanBytes = 256ull * 1024;             // opening 256 KB scan for head/rules/phase/lobby
 
 // ------------------------------------------------------------------ CRC-32 (IEEE 802.3)
 
@@ -206,8 +212,13 @@ inline std::vector<uint8_t> deflate_fixed(const void* raw_data, size_t len) {
 
         if (best_len >= 3) {
             deflate_detail::emit_match(bw, best_len, best_dist);
-            const size_t end_ins = std::min(pos + best_len, len);
-            for (size_t k = pos; k < end_ins; ++k) insert_pos(k);
+            if (best_len < 16) {
+                const size_t end_ins = std::min(pos + best_len, len);
+                for (size_t k = pos; k < end_ins; ++k) insert_pos(k);
+            } else {
+                // Standard deflate_fast heuristic: skip intermediate hash inserts on long matches.
+                insert_pos(pos);
+            }
             pos += best_len;
         } else {
             deflate_detail::emit_fixed_litlen(bw, data[pos]);
@@ -446,17 +457,31 @@ inline bool parse_ipv6_at(const std::string& s, size_t pos, size_t* end_out) {
     return true;
 }
 
+inline const std::vector<std::string>& cached_local_usernames_lower() {
+    static const std::vector<std::string> kCached = []() {
+        std::vector<std::string> out;
+        auto add_unique = [&](const std::string& raw) {
+            if (raw.size() < 3) return;
+            const std::string low = to_lower_ascii(raw);
+            if (std::find(out.begin(), out.end(), low) == out.end()) {
+                out.push_back(low);
+            }
+        };
+        char buf[256] = {};
+        DWORD n = GetEnvironmentVariableA("USERNAME", buf, sizeof(buf));
+        if (n >= 3 && n < sizeof(buf)) add_unique(std::string(buf, n));
+        n = GetEnvironmentVariableA("USERPROFILE", buf, sizeof(buf));
+        if (n > 0 && n < sizeof(buf)) {
+            const std::string base = fs::path(std::string(buf, n)).filename().string();
+            add_unique(base);
+        }
+        return out;
+    }();
+    return kCached;
+}
+
 inline std::vector<std::string> detect_local_usernames() {
-    std::vector<std::string> out;
-    char buf[256] = {};
-    DWORD n = GetEnvironmentVariableA("USERNAME", buf, sizeof(buf));
-    if (n >= 3 && n < sizeof(buf)) out.emplace_back(buf, n);
-    n = GetEnvironmentVariableA("USERPROFILE", buf, sizeof(buf));
-    if (n > 0 && n < sizeof(buf)) {
-        const std::string base = fs::path(std::string(buf, n)).filename().string();
-        if (base.size() >= 3) out.push_back(base);
-    }
-    return out;
+    return cached_local_usernames_lower();
 }
 
 }  // namespace privacy_detail
@@ -525,32 +550,37 @@ inline std::string scrub_privacy_text(const std::string& input,
         ++i;
     }
 
-    // 5. Case-insensitive username scrubbing
-    std::vector<std::string> names = privacy_detail::detect_local_usernames();
-    for (const auto& u : extra_usernames) {
-        if (u.size() >= 3) names.push_back(u);
-    }
-    if (names.empty()) return pass1;
+    // 5. Case-insensitive username scrubbing (cached local usernames; skip copy when absent)
+    const auto& local_names = privacy_detail::cached_local_usernames_lower();
+    if (local_names.empty() && extra_usernames.empty()) return pass1;
 
     std::string cur = std::move(pass1);
-    for (const auto& raw_u : names) {
-        const std::string needle = privacy_detail::to_lower_ascii(raw_u);
-        if (needle.size() < 3) continue;
-        const std::string low = privacy_detail::to_lower_ascii(cur);
+    std::string low = privacy_detail::to_lower_ascii(cur);
+    auto scrub_needle = [&](const std::string& needle) {
+        if (needle.size() < 3) return;
+        size_t hit = low.find(needle);
+        if (hit == std::string::npos) return;
         std::string next;
         next.reserve(cur.size());
         size_t pos = 0;
-        while (pos < cur.size()) {
-            const size_t hit = low.find(needle, pos);
-            if (hit == std::string::npos) {
-                next.append(cur, pos, std::string::npos);
-                break;
-            }
+        while (hit != std::string::npos) {
             next.append(cur, pos, hit - pos);
             next += "<USER>";
             pos = hit + needle.size();
+            hit = low.find(needle, pos);
         }
+        next.append(cur, pos, std::string::npos);
         cur = std::move(next);
+        low = privacy_detail::to_lower_ascii(cur);
+    };
+
+    for (const auto& needle : local_names) {
+        scrub_needle(needle);
+    }
+    for (const auto& raw_u : extra_usernames) {
+        if (raw_u.size() >= 3) {
+            scrub_needle(privacy_detail::to_lower_ascii(raw_u));
+        }
     }
     return cur;
 }
@@ -675,20 +705,26 @@ inline std::optional<int64_t> extract_jsonl_ms(const std::string& line) {
 }
 
 inline bool is_header_or_meta_jsonl(const std::string& line) {
-    return line.find("\"k\":\"head\"") != std::string::npos ||
+    return line.find("\"type\":\"head\"") != std::string::npos ||
+           line.find("\"type\":\"rules\"") != std::string::npos ||
+           line.find("\"type\":\"lobby\"") != std::string::npos ||
+           line.find("\"type\":\"phase\"") != std::string::npos ||
+           line.find("\"type\":\"end\"") != std::string::npos ||
+           line.find("\"type\":\"close\"") != std::string::npos ||
+           line.find("\"k\":\"head\"") != std::string::npos ||
            line.find("\"k\":\"rules\"") != std::string::npos ||
            line.find("\"k\":\"lobby\"") != std::string::npos ||
            line.find("\"k\":\"phase\"") != std::string::npos ||
            line.find("\"k\":\"end\"") != std::string::npos ||
            line.find("\"k\":\"close\"") != std::string::npos ||
-           line.find("\"head\"") == 1 ||
-           !extract_jsonl_ms(line).has_value();
+           line.find("\"head\"") == 1;
 }
 
 struct SliceResult {
     std::string jsonl;
     size_t lines_total = 0;
     size_t lines_kept = 0;
+    bool overflowed_raw_cap = false;
 };
 
 inline SliceResult slice_bbox_lines(const std::vector<std::string>& raw_lines,
@@ -727,9 +763,12 @@ inline SliceResult slice_bbox_lines(const std::vector<std::string>& raw_lines,
 
     if (!sorted_bms.empty()) {
         size_t next_bm = 0;
+        std::optional<int64_t> cur_ms;
         for (const auto& raw_line : raw_lines) {
             if (raw_line.empty()) continue;
-            const auto ms = extract_jsonl_ms(raw_line);
+            const auto raw_ms = extract_jsonl_ms(raw_line);
+            if (raw_ms.has_value()) cur_ms = raw_ms;
+            const auto ms = raw_ms.has_value() ? raw_ms : cur_ms;
             if (ms.has_value()) {
                 while (next_bm < sorted_bms.size() && sorted_bms[next_bm].t_ms <= *ms) {
                     const std::string bml = format_bookmark_jsonl(sorted_bms[next_bm], extra_usernames) + "\n";
@@ -741,7 +780,10 @@ inline SliceResult slice_bbox_lines(const std::vector<std::string>& raw_lines,
             const bool meta = is_header_or_meta_jsonl(raw_line);
             const bool keep = meta || (ms.has_value() && in_window(*ms));
             if (!keep) continue;
-            if (!meta && out.size() + raw_line.size() + 1 > max_raw_bytes) continue;
+            if (!meta && out.size() + raw_line.size() + 1 > max_raw_bytes) {
+                res.overflowed_raw_cap = true;
+                continue;
+            }
             out += scrub_privacy_text(raw_line, extra_usernames);
             out.push_back('\n');
             ++res.lines_kept;
@@ -825,6 +867,12 @@ inline PruneSummary prune_reports_dir(const fs::path& reports_dir,
     for (const auto& entry : fs::directory_iterator(reports_dir, ec)) {
         if (!entry.is_regular_file(ec)) continue;
         const std::string fn = entry.path().filename().string();
+        // Clean orphan interrupted .tmp files (mutex-serialized packer renames before pruning)
+        if (fn.rfind("match_", 0) == 0 && fn.size() > 4 && fn.compare(fn.size() - 4, 4, ".tmp") == 0) {
+            std::error_code rm_ec;
+            fs::remove(entry.path(), rm_ec);
+            continue;
+        }
         const std::string stem = report_group_stem(fn);
         if (stem.empty()) continue;
         auto& g = by_stem[stem];
@@ -884,6 +932,8 @@ struct PackReportOptions {
     uint64_t max_zip_with_demo_bytes = kMaxZipWithDemoBytes;
     size_t max_reports_keep = kDefaultMaxReports;
     uint64_t max_reports_bytes = kDefaultMaxReportsBytes;
+    uint64_t max_full_trace_raw_bytes = kDefaultMaxFullTraceRawBytes;
+    size_t max_candidate_slice_bytes = kMaxCandidateSliceBytes;
     bool write_full_trace_gz = true;
 };
 
@@ -893,9 +943,11 @@ struct PackReportResult {
     fs::path full_trace_gz_path;
     fs::path sidecar_demo_path;
     uint64_t zip_bytes = 0;
+    uint64_t total_raw_trace_bytes = 0;
     size_t bookmark_count = 0;
     int64_t used_window_sec = 45;
     bool demo_embedded = false;
+    bool full_trace_gz_skipped_cap = false;
     PruneSummary prune;
     std::string error;
 };
@@ -944,6 +996,426 @@ inline fs::path find_recent_theater_demo(const fs::path& storage_dir, const fs::
     return best;
 }
 
+struct BboxFileInfo {
+    fs::path path;
+    std::string filename;
+    std::string map_name_lower;
+    bool parsed = false;
+    uint64_t series_num = 0;
+    uint64_t part_num = 0;
+    int64_t mtime_ticks = 0;
+    uint64_t file_size = 0;
+};
+
+// Parse `<map>-<pid>-<series>-<part>.bbox.jsonl` from the right so hyphenated custom map names work.
+inline bool parse_bbox_filename(const std::string& fn, BboxFileInfo* out) {
+    if (!out) return false;
+    static constexpr const char kSuf[] = ".bbox.jsonl";
+    static constexpr size_t kSufLen = sizeof(kSuf) - 1;
+    if (fn.size() <= kSufLen || fn.compare(fn.size() - kSufLen, kSufLen, kSuf) != 0) {
+        return false;
+    }
+    const std::string stem = fn.substr(0, fn.size() - kSufLen);
+    auto parse_u64 = [](const std::string& s, uint64_t* v) -> bool {
+        if (s.empty() || s.size() > 20) return false;
+        uint64_t acc = 0;
+        for (unsigned char c : s) {
+            if (!std::isdigit(c)) return false;
+            acc = acc * 10 + static_cast<uint64_t>(c - '0');
+        }
+        *v = acc;
+        return true;
+    };
+    const size_t d3 = stem.rfind('-');
+    if (d3 == std::string::npos || d3 == 0) return false;
+    const size_t d2 = stem.rfind('-', d3 - 1);
+    if (d2 == std::string::npos || d2 == 0) return false;
+    const size_t d1 = stem.rfind('-', d2 - 1);
+    if (d1 == std::string::npos || d1 == 0) return false;
+
+    uint64_t pid_v = 0, series_v = 0, part_v = 0;
+    if (!parse_u64(stem.substr(d1 + 1, d2 - d1 - 1), &pid_v) ||
+        !parse_u64(stem.substr(d2 + 1, d3 - d2 - 1), &series_v) ||
+        !parse_u64(stem.substr(d3 + 1), &part_v)) {
+        return false;
+    }
+    (void)pid_v;
+    out->map_name_lower = privacy_detail::to_lower_ascii(stem.substr(0, d1));
+    out->series_num = series_v;
+    out->part_num = part_v;
+    out->parsed = true;
+    return true;
+}
+
+inline std::vector<BboxFileInfo> collect_sorted_bbox_files(const fs::path& trace_dir) {
+    std::vector<BboxFileInfo> out;
+    std::error_code ec;
+    if (trace_dir.empty() || !fs::is_directory(trace_dir, ec)) return out;
+    for (const auto& e : fs::directory_iterator(trace_dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        const std::string fn = e.path().filename().string();
+        if (fn.size() <= 11 || fn.compare(fn.size() - 11, 11, ".bbox.jsonl") != 0) continue;
+        BboxFileInfo info;
+        info.path = e.path();
+        info.filename = fn;
+        parse_bbox_filename(fn, &info);
+        std::error_code sz_ec, mt_ec;
+        const uint64_t sz = e.file_size(sz_ec);
+        info.file_size = sz_ec ? 0 : sz;
+        const auto mt = e.last_write_time(mt_ec);
+        info.mtime_ticks = mt_ec ? 0 : static_cast<int64_t>(mt.time_since_epoch().count());
+        out.push_back(std::move(info));
+    }
+    std::sort(out.begin(), out.end(), [](const BboxFileInfo& a, const BboxFileInfo& b) {
+        if (a.parsed != b.parsed) return a.parsed;
+        if (a.parsed) {
+            if (a.series_num != b.series_num) return a.series_num < b.series_num;
+            if (a.part_num != b.part_num) return a.part_num < b.part_num;
+        }
+        if (a.mtime_ticks != b.mtime_ticks) return a.mtime_ticks < b.mtime_ticks;
+        return a.filename < b.filename;
+    });
+    return out;
+}
+
+namespace report_stream_detail {
+
+struct CandidateLine {
+    size_t file_idx = 0;
+    size_t owner_bm = static_cast<size_t>(-1);
+    uint64_t seq = 0;
+    int64_t ms = 0;
+    bool has_ms = false;
+    bool is_meta = false;
+    std::string text;
+};
+
+inline constexpr int64_t kCoreBookmarkHalfWindowMs = 10000;  // +-10 s fair core tier reserved per bookmark
+
+// Bounded-memory fair per-bookmark candidate collector:
+// Guarantees every bookmark an equal share of the candidate budget, with +-10 s core lines
+// reserved BEFORE outer +-45 s shoulders consume remaining bytes (preventing Bookmark #1's
+// 40 MB +-45 s window on 16-bot traces from starving Bookmark #2+).
+struct FairBookmarkCollector {
+    std::vector<CandidateLine> meta_lines;
+    size_t meta_bytes = 0;
+    size_t max_meta_bytes = kMaxCandidateMetaBytes;
+
+    struct Slot {
+        std::deque<CandidateLine> pre_shoulder;   // closest-to-bookmark lines in [t-45s, t-10s)
+        size_t pre_bytes = 0;
+        std::deque<CandidateLine> core_pre;       // closest-to-bookmark core lines in [t-10s, t)
+        size_t core_pre_bytes = 0;
+        std::vector<CandidateLine> core_post;     // core lines at & after bug [t, t+10s]
+        size_t core_post_bytes = 0;
+        std::vector<CandidateLine> post_shoulder; // (t+10s, t+45s]
+        size_t post_bytes = 0;
+    };
+    std::vector<Slot> slots;
+    size_t per_bm_core_pre_cap = 0;
+    size_t per_bm_core_post_cap = 0;
+    size_t per_bm_pre_cap = 0;
+    size_t per_bm_post_cap = 0;
+    uint64_t next_seq = 0;
+
+    void init(size_t num_bookmarks, size_t total_body_budget) {
+        slots.assign(num_bookmarks, Slot{});
+        const size_t n = std::max<size_t>(1, num_bookmarks);
+        const size_t per_bm = std::max<size_t>(4096, total_body_budget / n);
+        // Reserve 2/3 of each bookmark's share for centered core +-10 s (split 50/50 pre/post so
+        // lines right at t=bm.t_ms are never evicted by earlier core lines), and 1/3 for shoulders.
+        const size_t core_cap = std::max<size_t>(2048, (per_bm * 2) / 3);
+        per_bm_core_pre_cap = core_cap / 2;
+        per_bm_core_post_cap = core_cap - per_bm_core_pre_cap;
+        const size_t shoulder_cap = (per_bm > core_cap) ? (per_bm - core_cap) : 0;
+        per_bm_pre_cap = shoulder_cap / 2;
+        per_bm_post_cap = shoulder_cap - per_bm_pre_cap;
+    }
+
+    void add_meta(size_t fi, int64_t ms, bool has_ms, std::string&& text) {
+        const size_t lsz = text.size() + 1;
+        if (meta_bytes + lsz <= max_meta_bytes) {
+            meta_bytes += lsz;
+            meta_lines.push_back(CandidateLine{fi, static_cast<size_t>(-1), next_seq++, ms, has_ms, true, std::move(text)});
+        }
+    }
+
+    // Assigns a windowed body line to its closest matching bookmark on file `fi` (preferring any
+    // bookmark whose +-10 s core contains `ms`).
+    void add_body(size_t fi, int64_t ms, const std::vector<BugBookmark>& sorted_bms,
+                  const std::vector<size_t>& bm_indices_for_file, int64_t max_half_ms,
+                  std::string&& text) {
+        size_t best_bi = static_cast<size_t>(-1);
+        int64_t best_dist = max_half_ms + 1;
+        for (size_t bi : bm_indices_for_file) {
+            const int64_t d = (ms >= sorted_bms[bi].t_ms) ? (ms - sorted_bms[bi].t_ms) : (sorted_bms[bi].t_ms - ms);
+            if (d <= max_half_ms && d < best_dist) {
+                best_dist = d;
+                best_bi = bi;
+            }
+        }
+        if (best_bi == static_cast<size_t>(-1) || best_bi >= slots.size()) return;
+        Slot& sl = slots[best_bi];
+        const size_t lsz = text.size() + 1;
+        if (best_dist <= kCoreBookmarkHalfWindowMs) {
+            if (ms < sorted_bms[best_bi].t_ms) {
+                if (per_bm_core_pre_cap > 0 && lsz <= per_bm_core_pre_cap) {
+                    sl.core_pre.push_back(CandidateLine{fi, best_bi, next_seq++, ms, true, false, std::move(text)});
+                    sl.core_pre_bytes += lsz;
+                    while (sl.core_pre_bytes > per_bm_core_pre_cap && sl.core_pre.size() > 1) {
+                        sl.core_pre_bytes -= sl.core_pre.front().text.size() + 1;
+                        sl.core_pre.pop_front();
+                    }
+                }
+            } else {
+                if (sl.core_post_bytes + lsz <= per_bm_core_post_cap) {
+                    sl.core_post_bytes += lsz;
+                    sl.core_post.push_back(CandidateLine{fi, best_bi, next_seq++, ms, true, false, std::move(text)});
+                }
+            }
+        } else if (ms < sorted_bms[best_bi].t_ms) {
+            if (per_bm_pre_cap > 0 && lsz <= per_bm_pre_cap) {
+                sl.pre_shoulder.push_back(CandidateLine{fi, best_bi, next_seq++, ms, true, false, std::move(text)});
+                sl.pre_bytes += lsz;
+                while (sl.pre_bytes > per_bm_pre_cap && sl.pre_shoulder.size() > 1) {
+                    sl.pre_bytes -= sl.pre_shoulder.front().text.size() + 1;
+                    sl.pre_shoulder.pop_front();
+                }
+            }
+        } else {
+            if (sl.post_bytes + lsz <= per_bm_post_cap) {
+                sl.post_bytes += lsz;
+                sl.post_shoulder.push_back(CandidateLine{fi, best_bi, next_seq++, ms, true, false, std::move(text)});
+            }
+        }
+    }
+
+    std::vector<CandidateLine> finalize() {
+        std::vector<CandidateLine> out;
+        size_t total = meta_lines.size();
+        for (const auto& sl : slots) {
+            total += sl.pre_shoulder.size() + sl.core_pre.size() + sl.core_post.size() + sl.post_shoulder.size();
+        }
+        out.reserve(total);
+        for (auto& m : meta_lines) out.push_back(std::move(m));
+        for (auto& sl : slots) {
+            for (auto& c : sl.pre_shoulder) out.push_back(std::move(c));
+            for (auto& c : sl.core_pre) out.push_back(std::move(c));
+            for (auto& c : sl.core_post) out.push_back(std::move(c));
+            for (auto& c : sl.post_shoulder) out.push_back(std::move(c));
+        }
+        std::sort(out.begin(), out.end(), [](const CandidateLine& a, const CandidateLine& b) {
+            return a.seq < b.seq;
+        });
+        return out;
+    }
+};
+
+using TimeWindow = std::pair<int64_t, int64_t>;
+
+inline std::vector<TimeWindow> build_merged_windows(const std::vector<BugBookmark>& sorted_bms,
+                                                    const std::vector<size_t>& bm_indices,
+                                                    int64_t half_ms) {
+    std::vector<TimeWindow> wins;
+    for (size_t bi : bm_indices) {
+        const int64_t lo = sorted_bms[bi].t_ms - half_ms;
+        const int64_t hi = sorted_bms[bi].t_ms + half_ms;
+        if (!wins.empty() && lo <= wins.back().second) {
+            wins.back().second = std::max(wins.back().second, hi);
+        } else {
+            wins.emplace_back(lo, hi);
+        }
+    }
+    return wins;
+}
+
+inline bool in_merged_windows(int64_t ms, const std::vector<TimeWindow>& wins) {
+    for (const auto& [lo, hi] : wins) {
+        if (ms >= lo && ms <= hi) return true;
+    }
+    return false;
+}
+
+inline SliceResult slice_candidates_in_memory(
+    const std::vector<CandidateLine>& candidates,
+    size_t total_lines_scanned,
+    const std::vector<BugBookmark>& sorted_bms,
+    const std::vector<std::vector<size_t>>& file_bms,
+    const std::vector<size_t>& last_file_for_bm,
+    int64_t half_window_ms,
+    size_t max_raw_bytes,
+    const std::vector<std::string>& extra_usernames) {
+    SliceResult res;
+    res.lines_total = total_lines_scanned;
+
+    std::string out;
+    out.reserve(std::min<size_t>(max_raw_bytes, 1024 * 1024));
+
+    if (!sorted_bms.empty()) {
+        std::vector<std::vector<TimeWindow>> file_wins(file_bms.size());
+        for (size_t fi = 0; fi < file_bms.size(); ++fi) {
+            if (!file_bms[fi].empty()) {
+                file_wins[fi] = build_merged_windows(sorted_bms, file_bms[fi], half_window_ms);
+            }
+        }
+        std::vector<bool> bm_emitted(sorted_bms.size(), false);
+        auto flush_pending_bms_for_file = [&](size_t fi) {
+            if (fi >= file_bms.size()) return;
+            for (size_t bi : file_bms[fi]) {
+                if (!bm_emitted[bi] && last_file_for_bm[bi] == fi) {
+                    out += format_bookmark_jsonl(sorted_bms[bi], extra_usernames);
+                    out.push_back('\n');
+                    ++res.lines_kept;
+                    bm_emitted[bi] = true;
+                }
+            }
+        };
+
+        // Select body lines centered on each bookmark timestamp (|ms - bm.t_ms| ascending) within
+        // each bookmark's fair per-bookmark body share so tightening raw_cap trims outer edges first
+        // and NEVER drops the bug moment itself or starves Bookmark #2+.
+        const size_t n_bms = std::max<size_t>(1, sorted_bms.size());
+        const size_t per_bm_cap = std::max<size_t>(1, max_raw_bytes / n_bms);
+        std::vector<uint8_t> selected(candidates.size(), 0);
+        std::vector<std::vector<size_t>> bm_in_win(sorted_bms.size());
+        std::vector<size_t> bm_win_bytes(sorted_bms.size(), 0);
+        std::vector<size_t> unowned_in_win;
+
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            const auto& c = candidates[ci];
+            if (c.is_meta) {
+                selected[ci] = 1;
+                continue;
+            }
+            if (!(c.has_ms && c.file_idx < file_wins.size() &&
+                  in_merged_windows(c.ms, file_wins[c.file_idx]))) {
+                continue;
+            }
+            size_t bi = c.owner_bm;
+            if (bi >= sorted_bms.size() && c.file_idx < file_bms.size()) {
+                int64_t best_d = half_window_ms + 1;
+                for (size_t cand_bi : file_bms[c.file_idx]) {
+                    const int64_t d = (c.ms >= sorted_bms[cand_bi].t_ms)
+                                          ? (c.ms - sorted_bms[cand_bi].t_ms)
+                                          : (sorted_bms[cand_bi].t_ms - c.ms);
+                    if (d <= half_window_ms && d < best_d) {
+                        best_d = d;
+                        bi = cand_bi;
+                    }
+                }
+            }
+            if (bi < sorted_bms.size()) {
+                bm_in_win[bi].push_back(ci);
+                bm_win_bytes[bi] += c.text.size() + 1;
+            } else {
+                unowned_in_win.push_back(ci);
+            }
+        }
+
+        size_t total_selected_body = 0;
+        for (size_t bi = 0; bi < sorted_bms.size(); ++bi) {
+            auto& idxs = bm_in_win[bi];
+            if (bm_win_bytes[bi] <= per_bm_cap) {
+                for (size_t ci : idxs) {
+                    selected[ci] = 1;
+                    total_selected_body += candidates[ci].text.size() + 1;
+                }
+            } else {
+                res.overflowed_raw_cap = true;
+                const int64_t target_ms = sorted_bms[bi].t_ms;
+                std::sort(idxs.begin(), idxs.end(), [&](size_t a, size_t b) {
+                    const int64_t da = (candidates[a].ms >= target_ms) ? (candidates[a].ms - target_ms) : (target_ms - candidates[a].ms);
+                    const int64_t db = (candidates[b].ms >= target_ms) ? (candidates[b].ms - target_ms) : (target_ms - candidates[b].ms);
+                    if (da != db) return da < db;
+                    return candidates[a].seq < candidates[b].seq;
+                });
+                size_t used = 0;
+                for (size_t ci : idxs) {
+                    const size_t lsz = candidates[ci].text.size() + 1;
+                    if (used + lsz > per_bm_cap) continue;
+                    used += lsz;
+                    total_selected_body += lsz;
+                    selected[ci] = 1;
+                }
+            }
+        }
+        for (size_t ci : unowned_in_win) {
+            const size_t lsz = candidates[ci].text.size() + 1;
+            if (total_selected_body + lsz > max_raw_bytes) {
+                res.overflowed_raw_cap = true;
+                continue;
+            }
+            total_selected_body += lsz;
+            selected[ci] = 1;
+        }
+
+        size_t cur_fi = static_cast<size_t>(-1);
+        for (size_t ci = 0; ci < candidates.size(); ++ci) {
+            if (!selected[ci]) continue;
+            const auto& c = candidates[ci];
+            if (cur_fi != static_cast<size_t>(-1) && c.file_idx != cur_fi) {
+                flush_pending_bms_for_file(cur_fi);
+            }
+            cur_fi = c.file_idx;
+            if (c.has_ms && c.file_idx < file_bms.size()) {
+                for (size_t bi : file_bms[c.file_idx]) {
+                    if (!bm_emitted[bi] && sorted_bms[bi].t_ms <= c.ms) {
+                        out += format_bookmark_jsonl(sorted_bms[bi], extra_usernames);
+                        out.push_back('\n');
+                        ++res.lines_kept;
+                        bm_emitted[bi] = true;
+                    }
+                }
+            }
+            out += c.text;
+            out.push_back('\n');
+            ++res.lines_kept;
+        }
+        if (cur_fi != static_cast<size_t>(-1)) {
+            flush_pending_bms_for_file(cur_fi);
+        }
+        for (size_t bi = 0; bi < sorted_bms.size(); ++bi) {
+            if (!bm_emitted[bi]) {
+                out += format_bookmark_jsonl(sorted_bms[bi], extra_usernames);
+                out.push_back('\n');
+                ++res.lines_kept;
+                bm_emitted[bi] = true;
+            }
+        }
+    } else {
+        std::vector<size_t> body_indices;
+        body_indices.reserve(candidates.size());
+        for (size_t idx = 0; idx < candidates.size(); ++idx) {
+            if (candidates[idx].is_meta) {
+                out += candidates[idx].text;
+                out.push_back('\n');
+                ++res.lines_kept;
+            } else {
+                body_indices.push_back(idx);
+            }
+        }
+        const size_t budget = (out.size() < max_raw_bytes) ? (max_raw_bytes - out.size()) : 0;
+        size_t take_from = body_indices.size();
+        size_t accum = 0;
+        while (take_from > 0) {
+            const size_t lsz = candidates[body_indices[take_from - 1]].text.size() + 1;
+            if (accum + lsz > budget) break;
+            accum += lsz;
+            --take_from;
+        }
+        for (size_t k = take_from; k < body_indices.size(); ++k) {
+            out += candidates[body_indices[k]].text;
+            out.push_back('\n');
+            ++res.lines_kept;
+        }
+    }
+
+    res.jsonl = std::move(out);
+    return res;
+}
+
+}  // namespace report_stream_detail
+
 inline PackReportResult pack_playtest_report(const PackReportOptions& opts) {
     PackReportResult res;
     const fs::path out_dir = opts.reports_dir.empty() ? default_reports_dir() : opts.reports_dir;
@@ -961,80 +1433,329 @@ inline PackReportResult pack_playtest_report(const PackReportOptions& opts) {
 
     const std::vector<BugBookmark> bookmarks = parse_bookmarks_from_glog(opts.glog_text);
     res.bookmark_count = bookmarks.size();
-    const std::string bookmarks_txt = format_bookmarks_txt(bookmarks, opts.extra_usernames);
+    std::string bookmarks_txt = format_bookmarks_txt(bookmarks, opts.extra_usernames);
 
-    // Load all *.bbox.jsonl files in sorted chronological order
-    std::vector<fs::path> bbox_files;
-    if (!opts.trace_dir.empty() && fs::is_directory(opts.trace_dir, ec)) {
-        for (const auto& e : fs::directory_iterator(opts.trace_dir, ec)) {
-            if (!e.is_regular_file(ec)) continue;
-            const std::string fn = e.path().filename().string();
-            if (fn.size() > 11 && fn.substr(fn.size() - 11) == ".bbox.jsonl") {
-                bbox_files.push_back(e.path());
-            }
-        }
-        std::sort(bbox_files.begin(), bbox_files.end());
+    // Collect *.bbox.jsonl sorted chronologically by (series_num, part_num), not alphabetically by map.
+    const std::vector<BboxFileInfo> bbox_files = collect_sorted_bbox_files(opts.trace_dir);
+    uint64_t total_raw_bytes = 0;
+    for (const auto& bf : bbox_files) total_raw_bytes += bf.file_size;
+    res.total_raw_trace_bytes = total_raw_bytes;
+
+    // Safeguard: cap full-trace .bbox.jsonl.gz at <= 256 MB raw trace bytes so huge multi-map
+    // public sessions never grind background CPU for minutes while still producing the Discord ZIP.
+    bool build_full_gz = opts.write_full_trace_gz && !bbox_files.empty();
+    std::string full_gz_skip_reason;
+    if (build_full_gz && opts.max_full_trace_raw_bytes > 0 &&
+        total_raw_bytes > opts.max_full_trace_raw_bytes) {
+        build_full_gz = false;
+        res.full_trace_gz_skipped_cap = true;
+        const uint64_t raw_mb = (total_raw_bytes + (1024ull * 1024 - 1)) / (1024ull * 1024);
+        const uint64_t cap_mb = (opts.max_full_trace_raw_bytes + (1024ull * 1024 - 1)) / (1024ull * 1024);
+        full_gz_skip_reason = "raw trace (" + std::to_string(raw_mb) + " MB) exceeded " +
+                              std::to_string(cap_mb) + " MB cap; sliced Discord ZIP still built";
+        bookmarks_txt += "\nNote: Full-match .bbox.jsonl.gz was skipped because " + full_gz_skip_reason + ".\n";
     }
 
-    // Stream each trace line by line. Reading a whole file and then copying it into an istringstream held two extra
-    // full copies of a long match's trace (11 min ~ 225 MB raw) in this 32-bit process.
-    std::vector<std::string> raw_lines;
-    std::string full_scrubbed_trace;
-    bool build_full_gz = opts.write_full_trace_gz;
-    if (build_full_gz) {
-        uint64_t total = 0;
-        bool size_ok = true;
-        for (const auto& bf : bbox_files) {
-            std::error_code sec;
-            const uint64_t sz = fs::file_size(bf, sec);
-            if (sec) {
-                size_ok = false;
-                break;
-            }
-            total += sz;
-        }
-        if (size_ok && total > 0 && total < (1ull << 30)) {
-            try {
-                full_scrubbed_trace.reserve(static_cast<size_t>(total));
-            } catch (...) {
-            }
-        }
-    }
-    for (const auto& bf : bbox_files) {
-        std::ifstream in(bf, std::ios::binary);
-        if (!in) continue;
-        std::string line;
-        while (std::getline(in, line)) {
-            if (!line.empty() && line.back() == '\r') line.pop_back();
-            if (line.empty()) continue;
-            raw_lines.push_back(line);
-            if (build_full_gz) {
-                try {
-                    full_scrubbed_trace += scrub_privacy_text(line, opts.extra_usernames);
-                    full_scrubbed_trace.push_back('\n');
-                } catch (...) {
-                    build_full_gz = false;
-                    std::string().swap(full_scrubbed_trace);
+    // Prepare chronologically sorted bookmarks and per-file map isolation table.
+    std::vector<BugBookmark> sorted_bms = bookmarks;
+    std::stable_sort(sorted_bms.begin(), sorted_bms.end(),
+                     [](const BugBookmark& a, const BugBookmark& b) { return a.t_ms < b.t_ms; });
+
+    std::vector<std::vector<size_t>> file_bms(bbox_files.size());
+    std::vector<size_t> last_file_for_bm(sorted_bms.size(), static_cast<size_t>(-1));
+    for (size_t bi = 0; bi < sorted_bms.size(); ++bi) {
+        const std::string bm_map = privacy_detail::to_lower_ascii(sorted_bms[bi].map_name);
+        bool any_map_match = false;
+        if (!bm_map.empty()) {
+            for (const auto& bf : bbox_files) {
+                if (bf.map_name_lower == bm_map) {
+                    any_map_match = true;
+                    break;
                 }
             }
         }
-    }
-
-    // Save full-match gzipped trace locally for deep inspection (Sec 5); isolate failures so the sliced ZIP still builds.
-    if (build_full_gz && !full_scrubbed_trace.empty()) {
-        try {
-            const std::vector<uint8_t> gz = gzip_compress(full_scrubbed_trace.data(), full_scrubbed_trace.size());
-            const fs::path gz_path = out_dir / (stem + ".bbox.jsonl.gz");
-            std::ofstream gz_out(gz_path, std::ios::binary | std::ios::trunc);
-            if (gz_out) {
-                gz_out.write(reinterpret_cast<const char*>(gz.data()), static_cast<std::streamsize>(gz.size()));
-                if (gz_out.good()) res.full_trace_gz_path = gz_path;
+        for (size_t fi = 0; fi < bbox_files.size(); ++fi) {
+            if (bm_map.empty() || !any_map_match || bbox_files[fi].map_name_lower == bm_map) {
+                file_bms[fi].push_back(bi);
+                last_file_for_bm[bi] = fi;
             }
-        } catch (...) {
         }
     }
-    // Release the large scrubbed buffer before slicing and ZIP assembly.
-    std::string().swap(full_scrubbed_trace);
+
+    // Progressive slice budgets (largest window first; all attempts run in memory over candidates <=32 MB).
+    const size_t cand_budget = std::max<size_t>(4096, opts.max_candidate_slice_bytes);
+    struct Attempt {
+        int64_t half_ms;
+        size_t raw_cap;
+    };
+    const std::array<Attempt, 6> kAttempts = {{
+        {kBookmarkHalfWindowMs, cand_budget},
+        {30000,                 std::min<size_t>(cand_budget, 16ull * 1024 * 1024)},
+        {20000,                 std::min<size_t>(cand_budget,  8ull * 1024 * 1024)},
+        {10000,                 std::min<size_t>(cand_budget,  4ull * 1024 * 1024)},
+        {5000,                  std::min<size_t>(cand_budget,  1ull * 1024 * 1024)},
+        {2000,                  std::min<size_t>(cand_budget, 256ull * 1024)},
+    }};
+
+    using report_stream_detail::CandidateLine;
+    using report_stream_detail::FairBookmarkCollector;
+    using report_stream_detail::TimeWindow;
+    std::vector<CandidateLine> candidates;
+    size_t total_lines_scanned = 0;
+
+    if (build_full_gz) {
+        // Single-pass forward stream: write 4 MB chunked RFC 1952 gzip members to .bbox.jsonl.gz.tmp
+        // AND collect <=32 MB of scrubbed candidate lines in the same pass (~45 MB peak RAM).
+        const fs::path gz_path = out_dir / (stem + ".bbox.jsonl.gz");
+        const fs::path gz_tmp = gz_path.string() + ".tmp";
+        std::ofstream gz_out(gz_tmp, std::ios::binary | std::ios::trunc);
+        bool gz_ok = static_cast<bool>(gz_out);
+        bool gz_wrote_any = false;
+        std::string gz_chunk;
+        if (gz_ok) gz_chunk.reserve(kGzipChunkTargetBytes + 65536);
+
+        auto flush_gz_chunk = [&]() {
+            if (!gz_ok || gz_chunk.empty()) return;
+            try {
+                const std::vector<uint8_t> member = gzip_compress(gz_chunk.data(), gz_chunk.size());
+                gz_out.write(reinterpret_cast<const char*>(member.data()),
+                             static_cast<std::streamsize>(member.size()));
+                if (!gz_out.good()) gz_ok = false;
+                else gz_wrote_any = true;
+            } catch (...) {
+                gz_ok = false;
+            }
+            gz_chunk.clear();
+        };
+
+        std::vector<std::vector<TimeWindow>> max_wins(bbox_files.size());
+        FairBookmarkCollector bm_collector;
+        if (!sorted_bms.empty()) {
+            bm_collector.init(sorted_bms.size(), cand_budget);
+            for (size_t fi = 0; fi < bbox_files.size(); ++fi) {
+                if (!file_bms[fi].empty()) {
+                    max_wins[fi] = report_stream_detail::build_merged_windows(
+                        sorted_bms, file_bms[fi], kAttempts[0].half_ms);
+                }
+            }
+        }
+
+        size_t cand_meta_bytes = 0;
+        std::vector<std::vector<CandidateLine>> meta_by_file(bbox_files.size());
+        std::deque<CandidateLine> tail_ring;
+        size_t tail_ring_bytes = 0;
+        uint64_t seq = 0;
+
+        for (size_t fi = 0; fi < bbox_files.size(); ++fi) {
+            std::ifstream in(bbox_files[fi].path, std::ios::binary);
+            if (!in) continue;
+            const bool file_has_bms = !file_bms[fi].empty();
+            std::optional<int64_t> cur_ms;
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                ++total_lines_scanned;
+
+                std::string scrubbed = scrub_privacy_text(line, opts.extra_usernames);
+                if (gz_ok) {
+                    gz_chunk += scrubbed;
+                    gz_chunk.push_back('\n');
+                    if (gz_chunk.size() >= kGzipChunkTargetBytes) {
+                        flush_gz_chunk();
+                    }
+                }
+
+                // Blackbox v2 "type":"row"/"players" omit "ms": and inherit from preceding "type":"step".
+                const auto raw_ms = extract_jsonl_ms(scrubbed);
+                if (raw_ms.has_value()) cur_ms = raw_ms;
+                const auto ms = raw_ms.has_value() ? raw_ms : cur_ms;
+                const bool meta = is_header_or_meta_jsonl(scrubbed);
+                if (!sorted_bms.empty()) {
+                    if (!file_has_bms) continue;
+                    if (meta) {
+                        bm_collector.add_meta(fi, ms.value_or(0), ms.has_value(), std::move(scrubbed));
+                    } else if (ms.has_value() && report_stream_detail::in_merged_windows(*ms, max_wins[fi])) {
+                        bm_collector.add_body(fi, *ms, sorted_bms, file_bms[fi],
+                                              kAttempts[0].half_ms, std::move(scrubbed));
+                    }
+                } else {
+                    if (meta) {
+                        if (cand_meta_bytes + scrubbed.size() + 1 <= kMaxCandidateMetaBytes) {
+                            cand_meta_bytes += scrubbed.size() + 1;
+                            meta_by_file[fi].push_back(CandidateLine{fi, static_cast<size_t>(-1), seq++, ms.value_or(0), ms.has_value(), true, std::move(scrubbed)});
+                        }
+                    } else {
+                        const size_t lsz = scrubbed.size() + 1;
+                        tail_ring.push_back(CandidateLine{fi, static_cast<size_t>(-1), seq++, ms.value_or(0), ms.has_value(), false, std::move(scrubbed)});
+                        tail_ring_bytes += lsz;
+                        while (tail_ring_bytes > cand_budget && tail_ring.size() > 1) {
+                            tail_ring_bytes -= tail_ring.front().text.size() + 1;
+                            tail_ring.pop_front();
+                        }
+                    }
+                }
+            }
+        }
+
+        flush_gz_chunk();
+        gz_out.flush();
+        gz_out.close();
+        if (gz_ok && gz_wrote_any &&
+            MoveFileExW(gz_tmp.c_str(), gz_path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+            res.full_trace_gz_path = gz_path;
+        } else {
+            DeleteFileW(gz_tmp.c_str());
+        }
+
+        if (!sorted_bms.empty()) {
+            candidates = bm_collector.finalize();
+        } else {
+            std::set<size_t> active_files;
+            for (const auto& c : tail_ring) active_files.insert(c.file_idx);
+            for (size_t fi = 0; fi < meta_by_file.size(); ++fi) {
+                if (active_files.empty() || active_files.count(fi) > 0) {
+                    for (auto& m : meta_by_file[fi]) candidates.push_back(std::move(m));
+                }
+            }
+            for (auto& c : tail_ring) candidates.push_back(std::move(c));
+        }
+    } else if (!sorted_bms.empty()) {
+        // No full .gz needed + bookmarks present: scan ONLY files with matching bookmarks,
+        // inherit cur_ms for Blackbox v2 row/players lines, enforce fair per-bookmark budget,
+        // and privacy-scrub ONLY retained lines.
+        FairBookmarkCollector bm_collector;
+        bm_collector.init(sorted_bms.size(), cand_budget);
+        for (size_t fi = 0; fi < bbox_files.size(); ++fi) {
+            if (file_bms[fi].empty()) continue;
+            const auto max_wins = report_stream_detail::build_merged_windows(
+                sorted_bms, file_bms[fi], kAttempts[0].half_ms);
+            std::ifstream in(bbox_files[fi].path, std::ios::binary);
+            if (!in) continue;
+            std::optional<int64_t> cur_ms;
+            std::string line;
+            while (std::getline(in, line)) {
+                if (!line.empty() && line.back() == '\r') line.pop_back();
+                if (line.empty()) continue;
+                ++total_lines_scanned;
+                const auto raw_ms = extract_jsonl_ms(line);
+                if (raw_ms.has_value()) cur_ms = raw_ms;
+                const auto ms = raw_ms.has_value() ? raw_ms : cur_ms;
+                const bool meta = is_header_or_meta_jsonl(line);
+                if (meta) {
+                    bm_collector.add_meta(fi, ms.value_or(0), ms.has_value(),
+                                          scrub_privacy_text(line, opts.extra_usernames));
+                } else if (ms.has_value() && report_stream_detail::in_merged_windows(*ms, max_wins)) {
+                    bm_collector.add_body(fi, *ms, sorted_bms, file_bms[fi],
+                                          kAttempts[0].half_ms,
+                                          scrub_privacy_text(line, opts.extra_usernames));
+                }
+            }
+        }
+        candidates = bm_collector.finalize();
+    } else if (!bbox_files.empty()) {
+        // No full .gz needed + no bookmarks: walk backward across chronological files until cand_budget
+        // of trailing body bytes are covered, scanning each kept file's opening 256 KB so
+        // head/rules/phase/lobby (seed + chemistry) are preserved.
+        size_t first_kept_idx = bbox_files.size() - 1;
+        uint64_t accum_bytes = bbox_files[first_kept_idx].file_size;
+        while (first_kept_idx > 0 && accum_bytes < cand_budget) {
+            --first_kept_idx;
+            accum_bytes += bbox_files[first_kept_idx].file_size;
+        }
+
+        std::vector<CandidateLine> kept_meta;
+        size_t kept_meta_bytes = 0;
+        std::deque<CandidateLine> tail_ring;
+        size_t tail_ring_bytes = 0;
+        uint64_t seq = 0;
+
+        auto push_meta_raw = [&](size_t fi, const std::string& raw, const std::optional<int64_t>& ms) {
+            if (kept_meta_bytes + raw.size() + 1 <= kMaxCandidateMetaBytes) {
+                kept_meta_bytes += raw.size() + 1;
+                kept_meta.push_back(CandidateLine{fi, static_cast<size_t>(-1), seq++, ms.value_or(0), ms.has_value(), true, raw});
+            }
+        };
+        auto push_body_raw = [&](size_t fi, std::string&& raw, const std::optional<int64_t>& ms) {
+            const size_t lsz = raw.size() + 1;
+            tail_ring.push_back(CandidateLine{fi, static_cast<size_t>(-1), seq++, ms.value_or(0), ms.has_value(), false, std::move(raw)});
+            tail_ring_bytes += lsz;
+            while (tail_ring_bytes > cand_budget && tail_ring.size() > 1) {
+                tail_ring_bytes -= tail_ring.front().text.size() + 1;
+                tail_ring.pop_front();
+            }
+        };
+
+        for (size_t fi = first_kept_idx; fi < bbox_files.size(); ++fi) {
+            std::ifstream in(bbox_files[fi].path, std::ios::binary);
+            if (!in) continue;
+            const uint64_t fsz = bbox_files[fi].file_size;
+            if (fi == first_kept_idx && fsz > cand_budget + kNoBookmarkHeaderScanBytes) {
+                // 1. Scan opening 256 KB for head / rules / phase / lobby metadata lines
+                size_t head_read = 0;
+                std::optional<int64_t> cur_ms;
+                std::string line;
+                while (head_read < kNoBookmarkHeaderScanBytes && std::getline(in, line)) {
+                    head_read += line.size() + 1;
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.empty()) continue;
+                    ++total_lines_scanned;
+                    const auto raw_ms = extract_jsonl_ms(line);
+                    if (raw_ms.has_value()) cur_ms = raw_ms;
+                    const auto ms = raw_ms.has_value() ? raw_ms : cur_ms;
+                    if (is_header_or_meta_jsonl(line)) {
+                        push_meta_raw(fi, line, ms);
+                    }
+                }
+                // 2. Seek to trailing cand_budget and stream to EOF
+                in.clear();
+                cur_ms.reset();
+                const std::streamoff tail_off = static_cast<std::streamoff>(fsz - cand_budget);
+                in.seekg(tail_off, std::ios::beg);
+                std::getline(in, line);  // discard partial line at seek offset
+                while (std::getline(in, line)) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.empty()) continue;
+                    ++total_lines_scanned;
+                    const auto raw_ms = extract_jsonl_ms(line);
+                    if (raw_ms.has_value()) cur_ms = raw_ms;
+                    const auto ms = raw_ms.has_value() ? raw_ms : cur_ms;
+                    if (is_header_or_meta_jsonl(line)) {
+                        push_meta_raw(fi, line, ms);
+                    } else {
+                        push_body_raw(fi, std::move(line), ms);
+                    }
+                }
+            } else {
+                std::optional<int64_t> cur_ms;
+                std::string line;
+                while (std::getline(in, line)) {
+                    if (!line.empty() && line.back() == '\r') line.pop_back();
+                    if (line.empty()) continue;
+                    ++total_lines_scanned;
+                    const auto raw_ms = extract_jsonl_ms(line);
+                    if (raw_ms.has_value()) cur_ms = raw_ms;
+                    const auto ms = raw_ms.has_value() ? raw_ms : cur_ms;
+                    if (is_header_or_meta_jsonl(line)) {
+                        push_meta_raw(fi, line, ms);
+                    } else {
+                        push_body_raw(fi, std::move(line), ms);
+                    }
+                }
+            }
+        }
+
+        // Scrub ONLY the final retained metadata + tail lines.
+        candidates.reserve(kept_meta.size() + tail_ring.size());
+        for (auto& m : kept_meta) {
+            m.text = scrub_privacy_text(m.text, opts.extra_usernames);
+            candidates.push_back(std::move(m));
+        }
+        for (auto& c : tail_ring) {
+            c.text = scrub_privacy_text(c.text, opts.extra_usernames);
+            candidates.push_back(std::move(c));
+        }
+    }
 
     const std::string glog_scrubbed = scrub_privacy_text(tail_bounded(opts.glog_text, 256 * 1024), opts.extra_usernames);
     const std::string nav_scrubbed = scrub_privacy_text(tail_bounded(opts.botnav_log_text, 256 * 1024), opts.extra_usernames);
@@ -1049,27 +1770,16 @@ inline PackReportResult pack_playtest_report(const PackReportOptions& opts) {
         }
     }
 
-    // Try progressively tighter slice windows/budgets to guarantee final ZIP stays strictly < max_zip_bytes
-    struct Attempt {
-        int64_t half_ms;
-        size_t raw_cap;
-    };
-    const std::array<Attempt, 6> kAttempts = {{
-        {kBookmarkHalfWindowMs, 32ull * 1024 * 1024},
-        {30000,                 16ull * 1024 * 1024},
-        {20000,                  8ull * 1024 * 1024},
-        {10000,                  4ull * 1024 * 1024},
-        {5000,                   1ull * 1024 * 1024},
-        {2000,                 256ull * 1024},
-    }};
-
     std::vector<uint8_t> final_zip;
     bool packed = false;
     bool demo_embedded = false;
     std::string sidecar_demo_name;
 
-    for (const auto& att : kAttempts) {
-        const SliceResult sliced = slice_bbox_lines(raw_lines, bookmarks, att.half_ms, att.raw_cap, opts.extra_usernames);
+    for (size_t ai = 0; ai < kAttempts.size(); ++ai) {
+        const auto& att = kAttempts[ai];
+        const SliceResult sliced = report_stream_detail::slice_candidates_in_memory(
+            candidates, total_lines_scanned, sorted_bms, file_bms, last_file_for_bm,
+            att.half_ms, att.raw_cap, opts.extra_usernames);
 
         auto build_zip = [&](bool include_demo, const std::string& ext_demo_name) -> std::vector<uint8_t> {
             JsonVal meta = JsonVal::make_obj();
@@ -1082,6 +1792,11 @@ inline PackReportResult pack_playtest_report(const PackReportOptions& opts) {
             meta.obj["slice_window_sec"] = JsonVal::make_int(att.half_ms / 1000);
             meta.obj["trace_lines_total"] = JsonVal::make_int(static_cast<int64_t>(sliced.lines_total));
             meta.obj["trace_lines_kept"] = JsonVal::make_int(static_cast<int64_t>(sliced.lines_kept));
+            meta.obj["trace_raw_bytes"] = JsonVal::make_int(static_cast<int64_t>(total_raw_bytes));
+            meta.obj["full_trace_gz_written"] = JsonVal::make_bool(!res.full_trace_gz_path.empty());
+            if (!full_gz_skip_reason.empty()) {
+                meta.obj["full_trace_gz_skipped_reason"] = JsonVal::make_str(full_gz_skip_reason);
+            }
             meta.obj["demo_embedded"] = JsonVal::make_bool(include_demo);
             if (!ext_demo_name.empty()) {
                 meta.obj["demo_external"] = JsonVal::make_str(ext_demo_name);

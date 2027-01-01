@@ -352,8 +352,8 @@ inline int style_streak_cost_weight(std::string_view arch, int skill_tier, int c
         if (cost <= 12) return 4;
         return 2;
     }
-    if (cost <= 4) return 3;
-    if (cost <= 8) return 6;
+    if (cost <= 4) return 5;
+    if (cost <= 8) return 7;
     if (cost <= 15) return 7;
     return 4;
 }
@@ -1149,6 +1149,9 @@ inline VaryResult Planner::vary_record(const FullRecord& record, const FullRecor
     const auto* weapon = gun(record.weapons[0].weapon);
     if (!weapon) return {record, "none"};
 
+    const SynergyRoll syn = ctx.style_enabled ? roll_synergy_kit(*weapon) : SynergyRoll{};
+    const SynergyRoll* syn_ptr = ctx.style_enabled ? &syn : nullptr;
+
     constexpr std::array candidates{std::pair(Pool::Perk1, 1), std::pair(Pool::Perk3, 3),
                                     std::pair(Pool::Tactical, 6), std::pair(Pool::Lethal, 0)};
     const auto wants = intents(*weapon);
@@ -1159,12 +1162,13 @@ inline VaryResult Planner::vary_record(const FullRecord& record, const FullRecor
         std::optional<ItemOffer> alternative;
         std::array<int, 4> own{};
         if (kind == Pool::Perk1 || kind == Pool::Perk3) {
-            alternative = perk(kind, *weapon, have);
+            alternative = perk(kind, *weapon, have, syn_ptr);
             own[0] = intent_score(have, wants);
+            if (ctx.style_enabled) own[0] += style_perk_bonus(kind, have, syn);
         } else {
             if (!ctx.force(kind).legal.empty()) continue;
-            alternative = equipment(kind, have);
-            const auto [explicit_want, affinity, mode_b] = equipment_score(kind, have);
+            alternative = equipment(kind, have, syn_ptr);
+            const auto [explicit_want, affinity, mode_b] = equipment_score(kind, have, syn_ptr);
             own[0] = explicit_want;
             own[1] = affinity;
             own[2] = mode_b;

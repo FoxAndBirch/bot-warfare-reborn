@@ -289,25 +289,31 @@ addOptions()
 
 	self menu_toggle( "man_loadout", 2, "Underbarrel grenade launchers: ", "bots_loadout_weapon_tubes", getdvarint( "bots_loadout_weapon_tubes" ), "Bots using underbarrel grenade launchers: " );
 
-	self menu_toggle( "man_loadout", 3, "Stealth perks: ", "bots_loadout_stealth_perks", getdvarint( "bots_loadout_stealth_perks" ), "Bots using stealth perks: " );
+	self menu_choice( "man_loadout", 3, "Rocket & GL usage: ", ::bot_persona, "launchertempo", getdvarint( "bots_launcher_tempo" ),
+		menu_pick( getdvarint( "bots_launcher_tempo" ), 0, "off", 1, "low", 2, "normal", 3, "heavy" ) );
 
-	self menu_choice( "man_loadout", 4, "Deathstreaks: ", ::bot_persona, "deathstreaks", getdvarint( "bots_loadout_deathstreaks" ),
+	self menu_toggle( "man_loadout", 4, "Stealth perks: ", "bots_loadout_stealth_perks", getdvarint( "bots_loadout_stealth_perks" ), "Bots using stealth perks: " );
+
+	self menu_choice( "man_loadout", 5, "Deathstreaks: ", ::bot_persona, "deathstreaks", getdvarint( "bots_loadout_deathstreaks" ),
 		menu_deathstreak_word( getdvarint( "bots_loadout_deathstreaks" ) ) );
 
-	self menu_toggle( "man_loadout", 5, "Support & Specialist packages: ", "bots_loadout_alt_streaks", getdvarint( "bots_loadout_alt_streaks" ), "Bots using Support and Specialist packages: " );
+	self menu_toggle( "man_loadout", 6, "Support & Specialist packages: ", "bots_loadout_alt_streaks", getdvarint( "bots_loadout_alt_streaks" ), "Bots using Support and Specialist packages: " );
 
-	self menu_flag( "man_loadout", 6, "Bots change class to counter you: ", ::bot_persona, "classchange", getdvarint( "bots_class_change" ) );
+	self menu_flag( "man_loadout", 7, "Bots change class to counter you: ", ::bot_persona, "classchange", getdvarint( "bots_class_change" ) );
 
-	self menu_count( "man_loadout", 7, "Deaths at one range before shift: ", ::bot_persona, "counterdeaths", getdvarint( "bots_social_counter_deaths" ) );
+	self menu_count( "man_loadout", 8, "Deaths at one range before shift: ", ::bot_persona, "counterdeaths", getdvarint( "bots_social_counter_deaths" ) );
 
-	self menu_toggle( "man_loadout", 8, "Bots throw grenades: ", "bots_play_nade", getdvarint( "bots_play_nade" ), "Bots nade: " );
+	self menu_toggle( "man_loadout", 9, "Bots throw grenades: ", "bots_play_nade", getdvarint( "bots_play_nade" ), "Bots nade: " );
 
-	self menu_choice( "man_loadout", 9, "Grenade frequency: ", ::bot_persona, "nadetempo", getdvarint( "bots_nade_tempo" ),
+	self menu_choice( "man_loadout", 10, "Grenade frequency: ", ::bot_persona, "nadetempo", getdvarint( "bots_nade_tempo" ),
 		menu_pick( getdvarint( "bots_nade_tempo" ), 0, "off", 1, "moderate", 2, "chaotic" ) );
 
-	self menu_toggle( "man_loadout", 10, "Mines & C4: ", "bots_loadout_mines", getdvarint( "bots_loadout_mines" ), "Bots using mines & C4: " );
+	self menu_toggle( "man_loadout", 11, "Mines & C4: ", "bots_loadout_mines", getdvarint( "bots_loadout_mines" ), "Bots using mines & C4: " );
 
-	self menu_toggle( "man_loadout", 11, "Bots melee / knife: ", "bots_play_knife", getdvarint( "bots_play_knife" ), "Bots melee / knife: " );
+	self menu_choice( "man_loadout", 12, "Mines & C4 usage: ", ::bot_persona, "minetempo", getdvarint( "bots_mine_tempo" ),
+		menu_pick( getdvarint( "bots_mine_tempo" ), 0, "off", 1, "low", 2, "normal", 3, "heavy" ) );
+
+	self menu_toggle( "man_loadout", 13, "Bots melee / knife: ", "bots_play_knife", getdvarint( "bots_play_knife" ), "Bots melee / knife: " );
 
 	//
 
@@ -344,25 +350,25 @@ addOptions()
 
 	self menu_count( "man_persona", 4, "Matches with a Femboy %: ", ::bot_persona, "femboy", getdvarint( "bots_personality_femboy" ) );
 
-	self menu_flag( "man_persona", 5, "Personality trash talk: ", ::bot_persona, "banter", getdvarint( "bots_banter" ) );
+	self menu_count( "man_persona", 5, "Matches with an Actual Bot %: ", ::bot_persona, "actualbot", getdvarint( "bots_personality_actualbot" ) );
 
-	self menu_count( "man_persona", 6, "How much bots talk (x): ", ::bot_persona, "chatamount", getdvarfloat( "bots_main_chat" ) );
+	self menu_flag( "man_persona", 6, "Personality trash talk: ", ::bot_persona, "banter", getdvarint( "bots_banter" ) );
 
-	self menu_count( "man_persona", 7, "Quiet time between messages (s): ", ::bot_persona, "cooldown", getdvarint( "bots_banter_global_cooldown" ) );
+	self menu_count( "man_persona", 7, "How much bots talk (x): ", ::bot_persona, "chatamount", getdvarfloat( "bots_main_chat" ) );
 
-	self menu_flag( "man_persona", 8, "Bots reply to your chat: ", ::bot_persona, "reply", getdvarint( "bots_banter_reply" ) );
+	self menu_count( "man_persona", 8, "Quiet time between messages (s): ", ::bot_persona, "cooldown", getdvarint( "bots_banter_global_cooldown" ) );
 
-	self menu_count( "man_persona", 9, "Reply chance %: ", ::bot_persona, "replychance", getdvarint( "bots_banter_reply_chance" ) );
+	self menu_flag( "man_persona", 9, "Bots reply to your chat: ", ::bot_persona, "reply", getdvarint( "bots_banter_reply" ) );
 
-	self menu_flag( "man_persona", 10, "Bots answer each other: ", ::bot_persona, "crossfire", getdvarint( "bots_banter_crossfire" ) );
+	self menu_count( "man_persona", 10, "Reply chance %: ", ::bot_persona, "replychance", getdvarint( "bots_banter_reply_chance" ) );
 
-	self menu_count( "man_persona", 11, "Crossfire answer chance %: ", ::bot_persona, "crossfirechance", getdvarint( "bots_banter_crossfire_chance" ) );
+	self menu_flag( "man_persona", 11, "Bots answer each other: ", ::bot_persona, "crossfire", getdvarint( "bots_banter_crossfire" ) );
 
-	self AddMenu( "man_persona", 12, "Show who is who", ::bot_persona, "roster", "" );
+	self menu_count( "man_persona", 12, "Crossfire answer chance %: ", ::bot_persona, "crossfirechance", getdvarint( "bots_banter_crossfire_chance" ) );
 
-	self AddMenu( "man_persona", 13, "Reroll everyone's personality", ::bot_persona, "reroll", "" );
+	self AddMenu( "man_persona", 13, "Show who is who", ::bot_persona, "roster", "" );
 
-	self menu_count( "man_persona", 14, "Matches with an Actual Bot %: ", ::bot_persona, "actualbot", getdvarint( "bots_personality_actualbot" ) );
+	self AddMenu( "man_persona", 14, "Reroll everyone's personality", ::bot_persona, "reroll", "" );
 
 	//
 
@@ -395,6 +401,9 @@ addOptions()
 	self menu_count( "man_living", 12, "Bots that join the hunt: ", ::bot_persona, "huntbots", getdvarint( "bots_social_hunt_bots" ) );
 
 	self menu_count( "man_living", 13, "Route & flank spread %: ", ::bot_persona, "routespread", getdvarint( "bots_route_spread" ) );
+
+	self menu_choice( "man_living", 14, "Moving Pre-ADS: ", ::bot_persona, "preadsmove", getdvarint( "bots_pre_ads_move" ),
+		menu_pick( getdvarint( "bots_pre_ads_move" ), 0, "off", 1, "corners", 2, "normal", 3, "high" ) );
 
 	//
 
@@ -572,6 +581,16 @@ bot_persona( a, b )
 			self iprintln( "Grenade frequency: " + menu_pick( ( b + 1 ) % 3, 0, "off", 1, "moderate", 2, "chaotic" ) );
 			break;
 
+		case "launchertempo":
+			setdvar( "bots_launcher_tempo", ( b + 1 ) % 4 );
+			self iprintln( "Rocket & GL usage: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "low", 2, "normal", 3, "heavy" ) );
+			break;
+
+		case "minetempo":
+			setdvar( "bots_mine_tempo", ( b + 1 ) % 4 );
+			self iprintln( "Mines & C4 usage: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "low", 2, "normal", 3, "heavy" ) );
+			break;
+
 		case "bots_senses":
 			setdvar( "bots_senses", !b );
 			self iprintln( "Hearing and suppression: " + !b );
@@ -646,7 +665,7 @@ bot_persona( a, b )
 
 			if ( b > 350 )
 			{
-				b = 50;
+				b = 0;
 			}
 
 			setdvar( "bots_senses_nearmiss", b );
@@ -699,6 +718,11 @@ bot_persona( a, b )
 		case "holdpatience":
 			setdvar( "bots_hold_patience", ( b + 1 ) % 4 );
 			self iprintln( "Angle holding & patience: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "short", 2, "normal", 3, "patient" ) );
+			break;
+
+		case "preadsmove":
+			setdvar( "bots_pre_ads_move", ( b + 1 ) % 4 );
+			self iprintln( "Moving Pre-ADS: " + menu_pick( ( b + 1 ) % 4, 0, "off", 1, "corners", 2, "normal", 3, "high" ) );
 			break;
 
 		case "bots_personality_names":
@@ -2310,6 +2334,20 @@ menu_step_back( fn, a, b )
             self iprintln( "Grenade frequency: " + menu_pick( _prev, 0, "off", 1, "moderate", 2, "chaotic" ) );
             return;
         }
+        if ( a == "launchertempo" )
+        {
+            _prev = ( b + 3 ) % 4;
+            setdvar( "bots_launcher_tempo", _prev );
+            self iprintln( "Rocket & GL usage: " + menu_pick( _prev, 0, "off", 1, "low", 2, "normal", 3, "heavy" ) );
+            return;
+        }
+        if ( a == "minetempo" )
+        {
+            _prev = ( b + 3 ) % 4;
+            setdvar( "bots_mine_tempo", _prev );
+            self iprintln( "Mines & C4 usage: " + menu_pick( _prev, 0, "off", 1, "low", 2, "normal", 3, "heavy" ) );
+            return;
+        }
         if ( a == "chemistry" )
         {
             b--;
@@ -2514,7 +2552,7 @@ menu_step_back( fn, a, b )
         if ( a == "sensemiss" )
         {
             b -= 50;
-            if ( b < 50 ) b = 350;
+            if ( b < 0 ) b = 350;
             setdvar( "bots_senses_nearmiss", b );
             self iprintln( "Counts as a near miss within: " + b );
             return;
@@ -2574,6 +2612,13 @@ menu_step_back( fn, a, b )
             _prev = ( b + 3 ) % 4;
             setdvar( "bots_hold_patience", _prev );
             self iprintln( "Angle holding & patience: " + menu_pick( _prev, 0, "off", 1, "short", 2, "normal", 3, "patient" ) );
+            return;
+        }
+        if ( a == "preadsmove" )
+        {
+            _prev = ( b + 3 ) % 4;
+            setdvar( "bots_pre_ads_move", _prev );
+            self iprintln( "Moving Pre-ADS: " + menu_pick( _prev, 0, "off", 1, "corners", 2, "normal", 3, "high" ) );
             return;
         }
         // Remaining bot_persona setting rows are boolean flags: stepping back toggles cleanly.
@@ -2772,9 +2817,9 @@ menu_ig_quick_target( idx )
     if ( idx == 4 ) { qt.page = "man_persona"; qt.row = 0; return qt; }
     if ( idx == 5 ) { qt.page = "man_living"; qt.row = 0; return qt; }
     if ( idx == 6 ) { qt.page = "man_living"; qt.row = 8; return qt; }
-    if ( idx == 7 ) { qt.page = "man_loadout"; qt.row = 9; return qt; }
+    if ( idx == 7 ) { qt.page = "man_loadout"; qt.row = 10; return qt; }
     if ( idx == 8 ) { qt.page = "man_streaks"; qt.row = 5; return qt; }
-    if ( idx == 9 ) { qt.page = "man_persona"; qt.row = 5; return qt; }
+    if ( idx == 9 ) { qt.page = "man_persona"; qt.row = 6; return qt; }
     if ( idx == 10 ) { qt.page = "man_senses"; qt.row = 1; return qt; }
     if ( idx == 11 ) { qt.page = "man_living"; qt.row = 13; return qt; }
     return undefined;
@@ -2809,11 +2854,14 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_jumpshot_use", 2 );
         setdvar( "bots_crouch_weave", 2 );
         setdvar( "bots_hold_patience", 2 );
+        setdvar( "bots_pre_ads_move", 2 );
         setdvar( "bots_sky_shadow", 1 );
         setdvar( "bots_sky_guns", 2 );
         setdvar( "bots_loadout_riot_shields", 1 );
         setdvar( "bots_loadout_offensive_launchers", 1 );
         setdvar( "bots_loadout_weapon_tubes", 1 );
+        setdvar( "bots_launcher_tempo", 2 );
+        setdvar( "bots_mine_tempo", 2 );
         setdvar( "bots_loadout_deathstreaks", 1 );
     }
     else if ( pid == 1 )
@@ -2840,6 +2888,7 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_jumpshot_use", 3 );
         setdvar( "bots_crouch_weave", 3 );
         setdvar( "bots_hold_patience", 1 );
+        setdvar( "bots_pre_ads_move", 1 );
         setdvar( "bots_senses_steps_level", 75 );
         setdvar( "bots_sky_shadow", 1 );
         setdvar( "bots_sky_guns", 2 );
@@ -2847,6 +2896,8 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_loadout_riot_shields", 0 );
         setdvar( "bots_loadout_offensive_launchers", 0 );
         setdvar( "bots_loadout_weapon_tubes", 0 );
+        setdvar( "bots_launcher_tempo", 0 );
+        setdvar( "bots_mine_tempo", 1 );
         setdvar( "bots_loadout_deathstreaks", 0 );
         setdvar( "bots_class_change", 1 );
     }
@@ -2876,11 +2927,14 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_jumpshot_use", 3 );
         setdvar( "bots_crouch_weave", 2 );
         setdvar( "bots_hold_patience", 0 );
+        setdvar( "bots_pre_ads_move", 1 );
         setdvar( "bots_play_killstreak", 1 );
         setdvar( "bots_rides", 1 );
         setdvar( "bots_loadout_riot_shields", 1 );
         setdvar( "bots_loadout_offensive_launchers", 1 );
         setdvar( "bots_loadout_weapon_tubes", 1 );
+        setdvar( "bots_launcher_tempo", 3 );
+        setdvar( "bots_mine_tempo", 3 );
         setdvar( "bots_loadout_deathstreaks", 1 );
     }
     else if ( pid == 3 )
@@ -2907,11 +2961,14 @@ menu_ig_apply_preset( pid )
         setdvar( "bots_jumpshot_use", 1 );
         setdvar( "bots_crouch_weave", 2 );
         setdvar( "bots_hold_patience", 3 );
+        setdvar( "bots_pre_ads_move", 3 );
         setdvar( "bots_senses_steps_level", 75 );
         setdvar( "bots_sky_shadow", 1 );
         setdvar( "bots_sky_guns", 2 );
         setdvar( "bots_loadout_riot_shields", 0 );
         setdvar( "bots_loadout_weapon_tubes", 0 );
+        setdvar( "bots_launcher_tempo", 1 );
+        setdvar( "bots_mine_tempo", 2 );
         setdvar( "bots_loadout_deathstreaks", 0 );
         setdvar( "bots_loadout_stealth_perks", 1 );
         setdvar( "bots_class_change", 1 );
@@ -3177,7 +3234,7 @@ menu_ig_watch( b )
             if ( r >= 0 && r < 16 )
             {
                 if ( isdefined( level.bots_nm_hold ) &&
-                     ( ( m.page == "man_bots" && r == 9 ) || ( m.page == "man_persona" && ( r == 12 || r == 13 ) ) ) )
+                     ( ( m.page == "man_bots" && r == 9 ) || ( m.page == "man_persona" && ( r == 13 || r == 14 ) ) ) )
                 {
                     m.lua_msg = "Available in-match";
                     self menu_ig_push_state( m, false );
@@ -3198,7 +3255,7 @@ menu_ig_watch( b )
             if ( r >= 0 && r < 16 )
             {
                 if ( isdefined( level.bots_nm_hold ) &&
-                     ( ( m.page == "man_bots" && r == 9 ) || ( m.page == "man_persona" && ( r == 12 || r == 13 ) ) ) )
+                     ( ( m.page == "man_bots" && r == 9 ) || ( m.page == "man_persona" && ( r == 13 || r == 14 ) ) ) )
                 {
                     m.lua_msg = "Available in-match";
                     self menu_ig_push_state( m, false );

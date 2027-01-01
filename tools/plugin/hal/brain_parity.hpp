@@ -855,6 +855,7 @@ struct CommonBrainSettings {
     bool buddy_human      = true;
     bool skill_sheet      = false;
     bool mode_strategy    = false;
+    bool sd_def_offense   = false;
     bool tactical_utility = false;
     int  nade_tempo       = 1;
     bool play_nade        = true;
@@ -919,6 +920,7 @@ struct CommonBrainSettingsChanged {
     bool buddy_human      = false;
     bool skill_sheet      = false;
     bool mode_strategy    = false;
+    bool sd_def_offense   = false;
     bool tactical_utility = false;
     bool nade_tempo       = false;
     bool play_nade        = false;
@@ -1027,6 +1029,10 @@ inline void apply_common_brain_settings(BrainT& brain,
     if (cfg.mode_strategy != brain.mode_strategy_on()) {
         brain.set_mode_strategy(cfg.mode_strategy);
         ch.mode_strategy = true;
+    }
+    if (cfg.sd_def_offense != brain.sd_def_offense_on()) {
+        brain.set_sd_def_offense(cfg.sd_def_offense);
+        ch.sd_def_offense = true;
     }
     if (cfg.tactical_utility != brain.tactical_utility_on()) {
         brain.set_tactical_utility(cfg.tactical_utility);

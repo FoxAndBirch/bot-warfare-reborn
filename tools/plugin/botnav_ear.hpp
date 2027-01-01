@@ -62,7 +62,7 @@ constexpr float kBaseDropHopU    = 520.0f;  constexpr float kCapDropHopU    = 12
 constexpr float kBaseRunLadderU  = 480.0f;  constexpr float kCapRunLadderU  = 1200.0f;
 constexpr float kBaseCrouchAdsU  = 155.0f;  constexpr float kCapCrouchAdsU  = 400.0f;
 constexpr float kBaseProneU      = 90.0f;   constexpr float kCapProneU      = 120.0f;
-constexpr float kCapSuppressedU  = 800.0f;  constexpr float kSuppressedScale = 0.65f;
+constexpr float kCapSuppressedU  = 900.0f;  constexpr float kSuppressedScale = 0.85f;
 constexpr float kBaseLoudShotU   = 1550.0f; constexpr float kCapLoudShotU    = 2200.0f;
 
 // Range modifiers (noise-v2.md Sec 2 & 3.2).
@@ -74,6 +74,9 @@ constexpr float kDeadSilenceBase = 0.35f;
 constexpr float kSitrepProMult   = 1.45f;
 constexpr float kListenerRunMult = 0.80f;
 constexpr float kListenerSprMult = 0.65f;
+constexpr float kListenerSuppressedRunMult = 0.90f;
+constexpr float kListenerSuppressedSprMult = 0.85f;
+constexpr float kSuppressedDiffMinMult     = 0.80f;
 constexpr float kFlashedMult     = 0.20f;
 
 // Global gunfire & explosion masking parameters (NoiseMaskRing).
@@ -140,8 +143,8 @@ struct MenuDials {
     int steps_mask = 200;          // bots_senses_steps_mask (default 200 -> 0.50x under gunfire/blast)
     int steps_mask_ms = 300;       // bots_senses_steps_mask_ms (default 300; 0 = off, blast min 600)
     int gunfire_range = 2200;      // bots_senses_gunfire (default 2200)
-    int silenced_range = 800;      // bots_senses_silenced (default 800 -> 520 u local ear; 0 = off)
-    int nearmiss_range = 150;      // bots_senses_nearmiss (default 150 -> near-miss look radius)
+    int silenced_range = 800;      // bots_senses_silenced (default 800 -> 680 u local ear; 0 = off)
+    int nearmiss_range = 250;      // bots_senses_nearmiss (default 250 -> near-miss look radius)
 
     bool active() const noexcept {
 #ifdef EAR_MUTANT_IGNORE_MASTER_GATES
@@ -445,13 +448,14 @@ inline float compute_effective_range(SoundKind kind,
         }
     }
 
-    // 3. Listener own movement (0.80x run / 0.65x sprint).
+    // 3. Listener own movement (0.80x run / 0.65x sprint; softened 0.90x / 0.85x for suppressed shots only).
 #ifndef EAR_MUTANT_NO_LISTENER_MOVE_PENALTY
     const float my_flat = flat_speed(listener.vel);
+    const bool is_suppressed = (kind == SoundKind::kSuppressedShot);
     if (my_flat >= kSprintUps || (listener.pm_flags & kPmFlagSprint) != 0u) {
-        range *= kListenerSprMult;
+        range *= is_suppressed ? kListenerSuppressedSprMult : kListenerSprMult;
     } else if (my_flat >= kRunUps) {
-        range *= kListenerRunMult;
+        range *= is_suppressed ? kListenerSuppressedRunMult : kListenerRunMult;
     }
 #endif
 
@@ -468,8 +472,14 @@ inline float compute_effective_range(SoundKind kind,
 #endif
 
     // 6. Difficulty steps_range & live menu bots_senses_steps_level (footstep/landing slider).
+    // Suppressed shots floor difficulty scaling at 0.80x (when listener_steps_range_pct > 0);
+    // kLoudShot and all footsteps/landings remain 100% untouched.
 #ifndef EAR_MUTANT_NO_DIFFICULTY_SCALE
-    range *= (static_cast<float>(listener_steps_range_pct) / 100.0f);
+    float diff_mult = static_cast<float>(listener_steps_range_pct) / 100.0f;
+    if (kind == SoundKind::kSuppressedShot && diff_mult < kSuppressedDiffMinMult) {
+        diff_mult = kSuppressedDiffMinMult;
+    }
+    range *= diff_mult;
 #else
     (void)listener_steps_range_pct;
 #endif

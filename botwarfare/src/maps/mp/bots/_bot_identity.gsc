@@ -166,8 +166,10 @@ identity_bot_tier()
 }
 
 /*
-    Reads pre-rolled lobby roster slots bw_lobby_bot1..bw_lobby_bot17 ("name|tier|rank|prestige")
-    passed from the LAN lobby shim so in-match names, badges, and Mixed tiers match 1-for-1.
+    Reads pre-rolled lobby roster slots bw_lobby_bot1..bw_lobby_bot17
+    ("name|tier|rank|prestige" or 8-field "name|tier|rank|prestige|trow|irow|arch|clan")
+    passed from the LAN lobby shim so in-match names, tags, calling cards, emblems,
+    badges, archetypes, and Mixed tiers match 1-for-1.
 */
 identity_lobby_lookup()
 {
@@ -182,15 +184,65 @@ identity_lobby_lookup()
         if ( !isdefined( raw ) || raw == "" ) continue;
         parts = strtok( raw, "|" );
         if ( parts.size < 4 ) continue;
-        if ( tolower( parts[ 0 ] ) != me ) continue;
+        base_lo = tolower( parts[ 0 ] );
+        clan = "";
+        if ( parts.size >= 8 && parts[ 7 ] != "" && parts[ 7 ] != "-" )
+            clan = parts[ 7 ];
+        matched = ( base_lo == me );
+        if ( !matched && clan != "" )
+        {
+            clan_lo = tolower( clan );
+            if ( me == "[" + clan_lo + "] " + base_lo || me == "[" + clan_lo + "]" + base_lo )
+                matched = true;
+        }
+        if ( !matched ) continue;
         entry = spawnstruct();
         entry.name = parts[ 0 ];
         entry.tier = tolower( parts[ 1 ] );
         entry.rank = int( clamp( int( parts[ 2 ] ), 0, maxr ) );
         entry.prestige = int( clamp( int( parts[ 3 ] ), 0, 20 ) );
+        entry.title_row = 0;
+        entry.icon_row = 0;
+        entry.archetype = "";
+        entry.clantag = clan;
+        if ( parts.size >= 8 )
+        {
+            tr = int( parts[ 4 ] );
+            ir = int( parts[ 5 ] );
+            if ( tr > 0 ) entry.title_row = tr;
+            if ( ir > 0 ) entry.icon_row = ir;
+            if ( parts[ 6 ] != "" && parts[ 6 ] != "-" )
+                entry.archetype = tolower( parts[ 6 ] );
+        }
         return entry;
     }
     return undefined;
+}
+
+identity_valid_card_row( kind, row, allow_prestige )
+{
+    if ( !isdefined( row ) || row <= 0 ) return false;
+    if ( !isdefined( allow_prestige ) ) allow_prestige = true;
+    file = "mp/cardTitleTable.csv";
+    prefix = "cardtitle_";
+    def_tok = "cardtitle_default";
+    shader_col = 2;
+    if ( kind == "icon" )
+    {
+        file = "mp/cardIconTable.csv";
+        prefix = "cardicon_";
+        def_tok = "cardicon_default";
+        shader_col = 1;
+    }
+    token = tablelookupbyrow( file, row, 0 );
+    if ( !isdefined( token ) || token == "" || token == def_tok || !issubstr( token, prefix ) ) return false;
+    shader = tablelookupbyrow( file, row, shader_col );
+    if ( !isdefined( shader ) || shader == "" ) return false;
+    tok_low = tolower( token );
+    sh_low = tolower( shader );
+    if ( kind == "icon" && issubstr( sh_low, "rank_" ) ) return false;
+    if ( !allow_prestige && ( issubstr( tok_low, "prestige" ) || issubstr( sh_low, "prestige" ) ) ) return false;
+    return true;
 }
 
 identity_lobby_tiers_stale()
@@ -328,11 +380,16 @@ identity_profile()
     profile.humanCount = facts.count;
     profile.noise = identity_noise();
     profile.prestigeMode = getdvarint( "bots_loadout_prestige" );
+    lobby = self identity_lobby_lookup();
+    if ( isdefined( lobby ) && isdefined( lobby.clantag ) && lobby.clantag != "" )
+    {
+        self.bot_clantag = lobby.clantag;
+        if ( isdefined( self.pers ) ) self.pers[ "bot_clantag" ] = lobby.clantag;
+    }
 
     if ( profile.mode == -3 )
     {
         tier = self identity_bot_tier();
-        lobby = self identity_lobby_lookup();
         if ( isdefined( lobby ) && ( lobby.tier == "" || lobby.tier == tier ) )
         {
             profile.rank = int( clamp( lobby.rank, 0, profile.maximum ) );
@@ -351,15 +408,29 @@ identity_profile()
     }
     else
     {
-        profile.rank = identity_rank_value( profile.mode, profile.spread, profile.maximum,
-            profile.humanMean, profile.humanSpread, profile.noise );
-        profile.prestige = identity_prestige_value( profile.prestigeMode, facts.prestige );
+        lrm = getdvar( "bw_lobby_rank_mode" );
+        if ( isdefined( lobby ) && profile.mode != -1 && lrm != "" && int( lrm ) == profile.mode )
+            profile.rank = int( clamp( lobby.rank, 0, profile.maximum ) );
+        else
+            profile.rank = identity_rank_value( profile.mode, profile.spread, profile.maximum,
+                profile.humanMean, profile.humanSpread, profile.noise );
+
+        if ( isdefined( lobby ) && profile.prestigeMode == -2 )
+            profile.prestige = int( clamp( lobby.prestige, 0, 20 ) );
+        else
+            profile.prestige = identity_prestige_value( profile.prestigeMode, facts.prestige );
     }
 
     profile.xp = maps\mp\gametypes\_rank::getrankinfominxp( profile.rank );
     allow_prestige = ( profile.prestige > 0 );
-    profile.title = identity_sample( identity_catalog( "title", allow_prestige ), 1 );
-    profile.icon = identity_sample( identity_catalog( "icon", allow_prestige ), 42 );
+    if ( isdefined( lobby ) && identity_valid_card_row( "title", lobby.title_row, allow_prestige ) )
+        profile.title = lobby.title_row;
+    else
+        profile.title = identity_sample( identity_catalog( "title", allow_prestige ), 1 );
+    if ( isdefined( lobby ) && identity_valid_card_row( "icon", lobby.icon_row, allow_prestige ) )
+        profile.icon = lobby.icon_row;
+    else
+        profile.icon = identity_sample( identity_catalog( "icon", allow_prestige ), 42 );
     profile.born = gettime();
     if ( !isdefined( self.pers[ "bot_identity_seq" ] ) ) self.pers[ "bot_identity_seq" ] = 0;
     self.pers[ "bot_identity_seq" ]++;
@@ -393,6 +464,50 @@ identity_sync_scoreboard( profile )
     self setplayerdata( "prestige", p );
     self setrank( r, p );
     self identity_sync_cards( profile );
+    self identity_sync_clantag();
+}
+
+identity_name_has_clantag_prefix( name, tag )
+{
+    if ( !isdefined( name ) || !isdefined( tag ) || name == "" || tag == "" ) return false;
+    pref = "[" + tolower( tag ) + "]";
+    if ( name.size < pref.size ) return false;
+    return tolower( getsubstr( name, 0, pref.size ) ) == pref;
+}
+
+/*
+    Replicates a real CoD clan tag onto a dedicated-server bot via botnav_op_v2
+    ("bot_set_clantag_v1", slot, tag). Safely no-ops on older DLLs without the op
+    and skips if self.name already begins with "[TAG]" (prevents double tags).
+*/
+identity_sync_clantag()
+{
+    if ( !isdefined( self.bot_clantag ) )
+    {
+        if ( isdefined( self.pers ) && isdefined( self.pers[ "bot_clantag" ] ) )
+        {
+            self.bot_clantag = self.pers[ "bot_clantag" ];
+        }
+        else
+        {
+            lobby = self identity_lobby_lookup();
+            if ( isdefined( lobby ) && isdefined( lobby.clantag ) && lobby.clantag != "" )
+            {
+                self.bot_clantag = lobby.clantag;
+                if ( isdefined( self.pers ) ) self.pers[ "bot_clantag" ] = lobby.clantag;
+            }
+            else if ( isdefined( self.name ) && self.name != "" )
+            {
+                self.bot_clantag = "";
+            }
+        }
+    }
+    if ( !isdefined( self.bot_clantag ) || self.bot_clantag == "" ) return;
+    if ( identity_name_has_clantag_prefix( self.name, self.bot_clantag ) ) return;
+    if ( isdefined( level.bot_builtins ) && isdefined( level.bot_builtins[ "botnav_op_v2" ] ) )
+    {
+        [[ level.bot_builtins[ "botnav_op_v2" ] ]]( "bot_set_clantag_v1", self getentitynumber(), self.bot_clantag );
+    }
 }
 
 /*

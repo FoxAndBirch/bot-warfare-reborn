@@ -225,6 +225,7 @@ struct SlotSnap {
     bool     in_doorway = false;
     // Difficulty v3.2 curve3 game_sense scaling (used only when cfg.skill_scaling_enabled == true)
     float    game_sense_0_100 = 50.0f;
+    bool     calm_feet = false;
     float    buddy_roll_0_1 = 0.0f;
     // pure 3D REASON_LANE_PAIR fields (zero 2D coordinate lanes)
     uint8_t  target_zone = kNoZone;
@@ -924,7 +925,7 @@ public:
             uint32_t cand_delay_ms = 0u;
             if (cfg_.skill_scaling_enabled) {
 #ifndef BUDDY_MUTANT_TRADE_IGNORES_SKILL
-                const botskill::BuddySkillParams sk = botskill::buddy_skill_params(cand->game_sense_0_100);
+                const botskill::BuddySkillParams sk = botskill::buddy_skill_params(cand->game_sense_0_100, cand->calm_feet);
                 if (cand->buddy_roll_0_1 >= sk.trade_rate_01) continue;
                 cand_delay_ms = (sk.trade_delay_ms > 0) ? static_cast<uint32_t>(sk.trade_delay_ms) : 0u;
 #endif
@@ -1124,7 +1125,7 @@ private:
             // Difficulty v3.2 curve3 overwatch adoption rate (game_sense_0_100)
             if (cfg_.skill_scaling_enabled && reason == REASON_OBJ_COVER) {
 #ifndef BUDDY_MUTANT_OVERWATCH_IGNORES_SKILL
-                const botskill::BuddySkillParams sk = botskill::buddy_skill_params(cand->game_sense_0_100);
+                const botskill::BuddySkillParams sk = botskill::buddy_skill_params(cand->game_sense_0_100, cand->calm_feet);
                 if (cand->buddy_roll_0_1 >= sk.overwatch_rate_01) continue;
 #endif
             }

@@ -108,7 +108,7 @@ struct Row {
     int health = 0;
     std::uint32_t weapon = 0u;
     int weapon_state = 0;
-    float ads = 0.0f, yaw = 0.0f;
+    float ads = 0.0f, yaw = 0.0f, pitch = 0.0f;
 
     struct Want {
         bool has = false;
@@ -169,6 +169,41 @@ struct Row {
         int link_kind = 0;
         std::optional<std::int32_t> link_since_ms{};
     } state{};
+
+    // Recorder v2 X-Ray fields (zero heap allocations, default-initialized for backward compat).
+    struct Gaze {
+        std::optional<int> tier{};          // BodyPlanner aim_plan.view_tier
+        std::optional<int> mode{};          // in.look_mode
+        std::string_view src{};             // winning GazeSource name (gaze_src_name)
+        std::optional<int> attn_p{};        // AttentionFocus::Priority
+        bool pre_ads = false;
+        bool rear_cap = false;
+        std::optional<int> lost_hold_ms{};  // final in.lost_hold_ms
+        std::optional<V3> look{};           // final look_pt -> lx, ly, lz
+    } gaze{};
+
+    struct Posture {
+        std::optional<int> stance_in{};     // kStanceNames (0=stand, 1=crouch, 2=prone)
+        std::optional<int> stance_eff{};    // kStanceNames
+        bool hold_crouch = false;
+        bool hold_prone = false;
+        std::string_view stance_src{};
+        std::optional<int> pace_in{};       // kPaceNames (0=walk, 1=sprint, 2=careful)
+        std::optional<int> pace_eff{};      // kPaceNames
+        std::string_view pace_src{};
+        std::string_view fm_src{};          // final post-tbag FastMove owner (fm_src_name)
+        std::optional<int> fm_act{};        // kActNames (0=stand, 1=walk, 2=program)
+    } posture{};
+
+    struct Cues {
+        std::optional<int> lost_kind{};     // botlost::Kind
+        std::optional<int> ear_kind{};      // bothear cue kind
+        bool nm = false;                    // near-miss active
+        std::optional<int> fs_ch{};         // botforesight::AttnChannel
+        std::optional<float> fs_score{};    // botforesight primary threat score
+        bool fs_pause = false;              // botforesight pause active
+        bool dmg_alert = false;             // damage alert active
+    } cues{};
 };
 
 inline Json members(const Row& r) {
@@ -180,7 +215,7 @@ inline Json members(const Row& r) {
     xyz(j, "x", "y", "z", r.pos);
     xyz(j, "vx", "vy", "vz", r.vel);
     j.b("ground", r.ground).u("pm", r.pm).i("hp", r.health).u("weapon", r.weapon).i("wstate", r.weapon_state);
-    j.f("ads", r.ads).f("yaw", r.yaw);
+    j.f("ads", r.ads).f("yaw", r.yaw).f("pitch", r.pitch);
 
     j.open("want").b("has", r.want.has).u("seq", r.want.number);
     xyz(j, "x", "y", "z", r.want.at);
@@ -243,6 +278,34 @@ inline Json members(const Row& r) {
     opt(j, "linked", r.state.linked);
     j.i("link_kind", r.state.link_kind);
     opt(j, "link_since_ms", r.state.link_since_ms).close('}');
+
+    j.open("gaze");
+    opt(j, "tier", r.gaze.tier);
+    opt(j, "mode", r.gaze.mode);
+    opt_s(j, "src", r.gaze.src);
+    opt(j, "attn_p", r.gaze.attn_p);
+    j.b("pre_ads", r.gaze.pre_ads).b("rear_cap", r.gaze.rear_cap);
+    opt(j, "lost_hold_ms", r.gaze.lost_hold_ms);
+    xyz(j, "lx", "ly", "lz", r.gaze.look).close('}');
+
+    j.open("posture");
+    opt(j, "stance_in", r.posture.stance_in);
+    opt(j, "stance_eff", r.posture.stance_eff);
+    j.b("hold_crouch", r.posture.hold_crouch).b("hold_prone", r.posture.hold_prone);
+    opt_s(j, "stance_src", r.posture.stance_src);
+    opt(j, "pace_in", r.posture.pace_in);
+    opt(j, "pace_eff", r.posture.pace_eff);
+    opt_s(j, "pace_src", r.posture.pace_src);
+    opt_s(j, "fm_src", r.posture.fm_src);
+    opt(j, "fm_act", r.posture.fm_act).close('}');
+
+    j.open("cues");
+    opt(j, "lost_kind", r.cues.lost_kind);
+    opt(j, "ear_kind", r.cues.ear_kind);
+    j.b("nm", r.cues.nm);
+    opt(j, "fs_ch", r.cues.fs_ch);
+    opt_f(j, "fs_score", r.cues.fs_score);
+    j.b("fs_pause", r.cues.fs_pause).b("dmg_alert", r.cues.dmg_alert).close('}');
     return j;
 }
 

@@ -29,64 +29,67 @@ BW_Settings = {
     { category = "Loadouts & Grenades", dvar = "bots_loadout_riot_shields", label = "Riot shields: ", default = "true", values = { "0", "1" }, editable = true, source_line = 286 },
     { category = "Loadouts & Grenades", dvar = "bots_loadout_offensive_launchers", label = "Offensive launchers: ", default = "true", values = { "0", "1" }, editable = true, source_line = 288 },
     { category = "Loadouts & Grenades", dvar = "bots_loadout_weapon_tubes", label = "Underbarrel grenade launchers: ", default = "true", values = { "0", "1" }, editable = true, source_line = 290 },
-    { category = "Loadouts & Grenades", dvar = "bots_loadout_stealth_perks", label = "Stealth perks: ", default = "true", values = { "0", "1" }, editable = true, source_line = 292 },
-    { category = "Loadouts & Grenades", dvar = "bots_loadout_deathstreaks", label = "Deathstreaks: ", default = "1", values = { "0", "1", "2" }, editable = true, source_line = 294 },
-    { category = "Loadouts & Grenades", dvar = "bots_loadout_alt_streaks", label = "Support & Specialist packages: ", default = "true", values = { "0", "1" }, editable = true, source_line = 297 },
-    { category = "Loadouts & Grenades", dvar = "bots_class_change", label = "Bots change class to counter you: ", default = "1", values = { "0", "1" }, editable = true, source_line = 299 },
-    { category = "Loadouts & Grenades", dvar = "bots_social_counter_deaths", label = "Deaths at one range before shift: ", default = "6", values = { "2", "3", "4", "5", "6", "7", "8", "9", "10" }, editable = true, source_line = 301 },
-    { category = "Loadouts & Grenades", dvar = "bots_play_nade", label = "Bots throw grenades: ", default = "true", values = { "0", "1" }, editable = true, source_line = 303 },
-    { category = "Loadouts & Grenades", dvar = "bots_nade_tempo", label = "Grenade frequency: ", default = "1", values = { "0", "1", "2" }, editable = true, source_line = 305 },
-    { category = "Loadouts & Grenades", dvar = "bots_loadout_mines", label = "Mines & C4: ", default = "true", values = { "0", "1" }, editable = true, source_line = 308 },
-    { category = "Loadouts & Grenades", dvar = "bots_play_knife", label = "Bots melee / knife: ", default = "true", values = { "0", "1" }, editable = true, source_line = 310 },
-    { category = "Killstreaks & Sky", dvar = "bots_play_killstreak", label = "Bots use killstreaks: ", default = "true", values = { "0", "1" }, editable = true, source_line = 316 },
-    { category = "Killstreaks & Sky", dvar = "bots_play_take_carepackages", label = "Bots take care packages: ", default = "true", values = { "0", "1" }, editable = true, source_line = 318 },
-    { category = "Killstreaks & Sky", dvar = "bots_play_target_other", label = "Bots shoot streaks & equipment: ", default = "true", values = { "0", "1" }, editable = true, source_line = 320 },
-    { category = "Killstreaks & Sky", dvar = "bots_rides", label = "Bots fly Predator, AC-130, Reaper: ", default = "1", values = { "0", "1" }, editable = true, source_line = 322 },
-    { category = "Killstreaks & Sky", dvar = "bots_sky_shadow", label = "Sky shadow cover & AA awareness: ", default = "1", values = { "0", "1" }, editable = true, source_line = 324 },
-    { category = "Killstreaks & Sky", dvar = "bots_sky_guns", label = "Anti-air response: ", default = "2", values = { "1", "2", "0" }, editable = true, source_line = 326 },
-    { category = "Killstreaks & Sky", dvar = "bots_ks_aa_share", label = "Permanent anti-air carriers %: ", default = "25", values = { "25", "50", "75", "100", "0" }, editable = true, source_line = 329 },
-    { category = "Personalities & Chat", dvar = "bots_personality", label = "Personalities: ", default = "1", values = { "0", "1", "2" }, editable = true, source_line = 335 },
-    { category = "Personalities & Chat", dvar = "bots_personality_names", label = "Names pick personalities: ", default = "1", values = { "0", "1" }, editable = true, source_line = 338 },
-    { category = "Personalities & Chat", dvar = "bots_brain_chemistry", label = "Lobby chemistry: ", default = "-1", values = { "-1", "0", "1", "2", "3", "4" }, editable = true, source_line = 340 },
-    { category = "Personalities & Chat", dvar = "bots_personality_streamer", label = "Matches with a Streamer %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 343 },
-    { category = "Personalities & Chat", dvar = "bots_personality_femboy", label = "Matches with a Femboy %: ", default = "10", values = { "0", "10", "25", "50", "100" }, editable = true, source_line = 345 },
-    { category = "Personalities & Chat", dvar = "bots_banter", label = "Personality trash talk: ", default = "true", values = { "0", "1" }, editable = true, source_line = 347 },
-    { category = "Personalities & Chat", dvar = "bots_main_chat", label = "How much bots talk (x): ", default = "1.0", values = { "0.5", "1.0", "2.0", "4.0", "0.0" }, editable = true, source_line = 349 },
-    { category = "Personalities & Chat", dvar = "bots_banter_global_cooldown", label = "Quiet time between messages (s): ", default = "2", values = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" }, editable = true, source_line = 351 },
-    { category = "Personalities & Chat", dvar = "bots_banter_reply", label = "Bots reply to your chat: ", default = "true", values = { "0", "1" }, editable = true, source_line = 353 },
-    { category = "Personalities & Chat", dvar = "bots_banter_reply_chance", label = "Reply chance %: ", default = "95", values = { "0", "20", "40", "60", "80", "95", "100" }, editable = true, source_line = 355 },
-    { category = "Personalities & Chat", dvar = "bots_banter_crossfire", label = "Bots answer each other: ", default = "true", values = { "0", "1" }, editable = true, source_line = 357 },
-    { category = "Personalities & Chat", dvar = "bots_banter_crossfire_chance", label = "Crossfire answer chance %: ", default = "18", values = { "0", "10", "18", "20", "28", "30", "38", "40", "48", "50", "58", "60" }, editable = true, source_line = 359 },
-    { category = "Personalities & Chat", dvar = "bots_personality_actualbot", label = "Matches with an Actual Bot %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 365 },
-    { category = "Living Bots & Squads", dvar = "bots_living_rework", label = "Living Bots (grudges, moods, banter): ", default = "1", values = { "0", "1" }, editable = true, source_line = 371 },
-    { category = "Living Bots & Squads", dvar = "bots_antics", label = "All antics: ", default = "true", values = { "0", "1" }, editable = true, source_line = 373 },
-    { category = "Living Bots & Squads", dvar = "bots_antics_tbag", label = "Teabagging: ", default = "true", values = { "0", "1" }, editable = true, source_line = 375 },
-    { category = "Living Bots & Squads", dvar = "bots_antics_grudge", label = "Grudges and nemeses: ", default = "true", values = { "0", "1" }, editable = true, source_line = 377 },
-    { category = "Living Bots & Squads", dvar = "bots_antics_grudge_max", label = "Max bots hunting one player: ", default = "1", values = { "1", "2", "3" }, editable = true, source_line = 379 },
-    { category = "Living Bots & Squads", dvar = "bots_antics_envy", label = "Copycat weapon envy: ", default = "false", values = { "0", "1" }, editable = true, source_line = 381 },
-    { category = "Living Bots & Squads", dvar = "bots_antics_envy_deaths", label = "Deaths before copying your gun: ", default = "3", values = { "1", "2", "3", "4", "5", "6" }, editable = true, source_line = 383 },
-    { category = "Living Bots & Squads", dvar = "bots_social", label = "All squad & rival behaviour: ", default = "1", values = { "0", "1" }, editable = true, source_line = 385 },
-    { category = "Living Bots & Squads", dvar = "bots_buddy_pairs", label = "Buddy pairs: ", default = "true", values = { "0", "1" }, editable = true, source_line = 387 },
-    { category = "Living Bots & Squads", dvar = "bots_buddy_human", label = "Bots pair with you (wingman): ", default = "true", values = { "0", "1" }, editable = true, source_line = 389 },
-    { category = "Living Bots & Squads", dvar = "bots_social_hunt", label = "Gang up on a killstreak: ", default = "true", values = { "0", "1" }, editable = true, source_line = 391 },
-    { category = "Living Bots & Squads", dvar = "bots_social_hunt_streak", label = "Killstreak that starts hunt: ", default = "5", values = { "3", "4", "5", "6", "7", "8", "9", "10" }, editable = true, source_line = 393 },
-    { category = "Living Bots & Squads", dvar = "bots_social_hunt_bots", label = "Bots that join the hunt: ", default = "2", values = { "1", "2", "3" }, editable = true, source_line = 395 },
-    { category = "Living Bots & Squads", dvar = "bots_route_spread", label = "Route & flank spread %: ", default = "50", values = { "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100" }, editable = true, source_line = 397 },
-    { category = "Senses & Movement", dvar = "bots_senses", label = "Hearing and suppression: ", default = "true", values = { "0", "1" }, editable = true, source_line = 403 },
-    { category = "Senses & Movement", dvar = "bots_hearing_v2", label = "Directional 3D hearing: ", default = "1", values = { "0", "1" }, editable = true, source_line = 405 },
-    { category = "Senses & Movement", dvar = "bots_quiet_approach", label = "Quiet corner approaches: ", default = "1", values = { "0", "1" }, editable = true, source_line = 407 },
-    { category = "Senses & Movement", dvar = "bots_senses_steps_level", label = "Footstep hearing threshold: ", default = "100", values = { "25", "50", "75", "100", "125", "150", "175", "200" }, editable = true, source_line = 409 },
-    { category = "Senses & Movement", dvar = "bots_senses_steps_quiet", label = "Dead Silence footstep volume %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 411 },
-    { category = "Senses & Movement", dvar = "bots_senses_steps_mask", label = "Nearby gunfire masking %: ", default = "200", values = { "100", "150", "200", "250", "300", "350", "400" }, editable = true, source_line = 413 },
-    { category = "Senses & Movement", dvar = "bots_senses_steps_mask_ms", label = "Gunfire masks footsteps (ms): ", default = "300", values = { "0", "100", "200", "300", "400", "500", "600", "700", "800", "900", "1000" }, editable = true, source_line = 415 },
-    { category = "Senses & Movement", dvar = "bots_senses_gunfire", label = "Gunshot hearing radius: ", default = "2200", values = { "400", "800", "1200", "1600", "2000", "2200", "2400", "2600", "2800", "3000", "3200", "3400", "3600", "3800", "4000" }, editable = true, source_line = 417 },
-    { category = "Senses & Movement", dvar = "bots_senses_silenced", label = "Silenced gunshot radius: ", default = "800", values = { "0", "200", "400", "600", "800", "1000", "1200", "1400", "1600", "1800" }, editable = true, source_line = 419 },
-    { category = "Senses & Movement", dvar = "bots_senses_nearmiss", label = "Near-miss snap radius: ", default = "150", values = { "50", "100", "150", "200", "250", "300", "350" }, editable = true, source_line = 421 },
-    { category = "Senses & Movement", dvar = "bots_smoke_pb_dist", label = "Smoke point-blank sight: ", default = "100", values = { "0", "60", "80", "100", "120" }, editable = true, source_line = 423 },
-    { category = "Senses & Movement", dvar = "bots_prone_use", label = "Bot prone use: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 425 },
-    { category = "Senses & Movement", dvar = "bots_jumpshot_use", label = "Jump-shots & jump-clearing: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 428 },
-    { category = "Senses & Movement", dvar = "bots_crouch_weave", label = "Combat duck & weave: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 431 },
-    { category = "Senses & Movement", dvar = "bots_hold_patience", label = "Angle holding & patience: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 434 },
+    { category = "Loadouts & Grenades", dvar = "bots_launcher_tempo", label = "Rocket & GL usage: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 292 },
+    { category = "Loadouts & Grenades", dvar = "bots_loadout_stealth_perks", label = "Stealth perks: ", default = "true", values = { "0", "1" }, editable = true, source_line = 295 },
+    { category = "Loadouts & Grenades", dvar = "bots_loadout_deathstreaks", label = "Deathstreaks: ", default = "1", values = { "0", "1", "2" }, editable = true, source_line = 297 },
+    { category = "Loadouts & Grenades", dvar = "bots_loadout_alt_streaks", label = "Support & Specialist packages: ", default = "true", values = { "0", "1" }, editable = true, source_line = 300 },
+    { category = "Loadouts & Grenades", dvar = "bots_class_change", label = "Bots change class to counter you: ", default = "1", values = { "0", "1" }, editable = true, source_line = 302 },
+    { category = "Loadouts & Grenades", dvar = "bots_social_counter_deaths", label = "Deaths at one range before shift: ", default = "6", values = { "2", "3", "4", "5", "6", "7", "8", "9", "10" }, editable = true, source_line = 304 },
+    { category = "Loadouts & Grenades", dvar = "bots_play_nade", label = "Bots throw grenades: ", default = "true", values = { "0", "1" }, editable = true, source_line = 306 },
+    { category = "Loadouts & Grenades", dvar = "bots_nade_tempo", label = "Grenade frequency: ", default = "1", values = { "0", "1", "2" }, editable = true, source_line = 308 },
+    { category = "Loadouts & Grenades", dvar = "bots_loadout_mines", label = "Mines & C4: ", default = "true", values = { "0", "1" }, editable = true, source_line = 311 },
+    { category = "Loadouts & Grenades", dvar = "bots_mine_tempo", label = "Mines & C4 usage: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 313 },
+    { category = "Loadouts & Grenades", dvar = "bots_play_knife", label = "Bots melee / knife: ", default = "true", values = { "0", "1" }, editable = true, source_line = 316 },
+    { category = "Killstreaks & Sky", dvar = "bots_play_killstreak", label = "Bots use killstreaks: ", default = "true", values = { "0", "1" }, editable = true, source_line = 322 },
+    { category = "Killstreaks & Sky", dvar = "bots_play_take_carepackages", label = "Bots take care packages: ", default = "true", values = { "0", "1" }, editable = true, source_line = 324 },
+    { category = "Killstreaks & Sky", dvar = "bots_play_target_other", label = "Bots shoot streaks & equipment: ", default = "true", values = { "0", "1" }, editable = true, source_line = 326 },
+    { category = "Killstreaks & Sky", dvar = "bots_rides", label = "Bots fly Predator, AC-130, Reaper: ", default = "1", values = { "0", "1" }, editable = true, source_line = 328 },
+    { category = "Killstreaks & Sky", dvar = "bots_sky_shadow", label = "Sky shadow cover & AA awareness: ", default = "1", values = { "0", "1" }, editable = true, source_line = 330 },
+    { category = "Killstreaks & Sky", dvar = "bots_sky_guns", label = "Anti-air response: ", default = "2", values = { "1", "2", "0" }, editable = true, source_line = 332 },
+    { category = "Killstreaks & Sky", dvar = "bots_ks_aa_share", label = "Permanent anti-air carriers %: ", default = "25", values = { "25", "50", "75", "100", "0" }, editable = true, source_line = 335 },
+    { category = "Personalities & Chat", dvar = "bots_personality", label = "Personalities: ", default = "1", values = { "0", "1", "2" }, editable = true, source_line = 341 },
+    { category = "Personalities & Chat", dvar = "bots_personality_names", label = "Names pick personalities: ", default = "1", values = { "0", "1" }, editable = true, source_line = 344 },
+    { category = "Personalities & Chat", dvar = "bots_brain_chemistry", label = "Lobby chemistry: ", default = "-1", values = { "-1", "0", "1", "2", "3", "4" }, editable = true, source_line = 346 },
+    { category = "Personalities & Chat", dvar = "bots_personality_streamer", label = "Matches with a Streamer %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 349 },
+    { category = "Personalities & Chat", dvar = "bots_personality_femboy", label = "Matches with a Femboy %: ", default = "10", values = { "0", "10", "25", "50", "100" }, editable = true, source_line = 351 },
+    { category = "Personalities & Chat", dvar = "bots_personality_actualbot", label = "Matches with an Actual Bot %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 353 },
+    { category = "Personalities & Chat", dvar = "bots_banter", label = "Personality trash talk: ", default = "true", values = { "0", "1" }, editable = true, source_line = 355 },
+    { category = "Personalities & Chat", dvar = "bots_main_chat", label = "How much bots talk (x): ", default = "1.0", values = { "0.5", "1.0", "2.0", "4.0", "0.0" }, editable = true, source_line = 357 },
+    { category = "Personalities & Chat", dvar = "bots_banter_global_cooldown", label = "Quiet time between messages (s): ", default = "2", values = { "0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "10" }, editable = true, source_line = 359 },
+    { category = "Personalities & Chat", dvar = "bots_banter_reply", label = "Bots reply to your chat: ", default = "true", values = { "0", "1" }, editable = true, source_line = 361 },
+    { category = "Personalities & Chat", dvar = "bots_banter_reply_chance", label = "Reply chance %: ", default = "95", values = { "0", "20", "40", "60", "80", "95", "100" }, editable = true, source_line = 363 },
+    { category = "Personalities & Chat", dvar = "bots_banter_crossfire", label = "Bots answer each other: ", default = "true", values = { "0", "1" }, editable = true, source_line = 365 },
+    { category = "Personalities & Chat", dvar = "bots_banter_crossfire_chance", label = "Crossfire answer chance %: ", default = "18", values = { "0", "10", "18", "20", "28", "30", "38", "40", "48", "50", "58", "60" }, editable = true, source_line = 367 },
+    { category = "Living Bots & Squads", dvar = "bots_living_rework", label = "Living Bots (grudges, moods, banter): ", default = "1", values = { "0", "1" }, editable = true, source_line = 377 },
+    { category = "Living Bots & Squads", dvar = "bots_antics", label = "All antics: ", default = "true", values = { "0", "1" }, editable = true, source_line = 379 },
+    { category = "Living Bots & Squads", dvar = "bots_antics_tbag", label = "Teabagging: ", default = "true", values = { "0", "1" }, editable = true, source_line = 381 },
+    { category = "Living Bots & Squads", dvar = "bots_antics_grudge", label = "Grudges and nemeses: ", default = "true", values = { "0", "1" }, editable = true, source_line = 383 },
+    { category = "Living Bots & Squads", dvar = "bots_antics_grudge_max", label = "Max bots hunting one player: ", default = "1", values = { "1", "2", "3" }, editable = true, source_line = 385 },
+    { category = "Living Bots & Squads", dvar = "bots_antics_envy", label = "Copycat weapon envy: ", default = "false", values = { "0", "1" }, editable = true, source_line = 387 },
+    { category = "Living Bots & Squads", dvar = "bots_antics_envy_deaths", label = "Deaths before copying your gun: ", default = "3", values = { "1", "2", "3", "4", "5", "6" }, editable = true, source_line = 389 },
+    { category = "Living Bots & Squads", dvar = "bots_social", label = "All squad & rival behaviour: ", default = "1", values = { "0", "1" }, editable = true, source_line = 391 },
+    { category = "Living Bots & Squads", dvar = "bots_buddy_pairs", label = "Buddy pairs: ", default = "true", values = { "0", "1" }, editable = true, source_line = 393 },
+    { category = "Living Bots & Squads", dvar = "bots_buddy_human", label = "Bots pair with you (wingman): ", default = "true", values = { "0", "1" }, editable = true, source_line = 395 },
+    { category = "Living Bots & Squads", dvar = "bots_social_hunt", label = "Gang up on a killstreak: ", default = "true", values = { "0", "1" }, editable = true, source_line = 397 },
+    { category = "Living Bots & Squads", dvar = "bots_social_hunt_streak", label = "Killstreak that starts hunt: ", default = "5", values = { "3", "4", "5", "6", "7", "8", "9", "10" }, editable = true, source_line = 399 },
+    { category = "Living Bots & Squads", dvar = "bots_social_hunt_bots", label = "Bots that join the hunt: ", default = "2", values = { "1", "2", "3" }, editable = true, source_line = 401 },
+    { category = "Living Bots & Squads", dvar = "bots_route_spread", label = "Route & flank spread %: ", default = "50", values = { "0", "10", "20", "30", "40", "50", "60", "70", "80", "90", "100" }, editable = true, source_line = 403 },
+    { category = "Living Bots & Squads", dvar = "bots_pre_ads_move", label = "Moving Pre-ADS: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 405 },
+    { category = "Senses & Movement", dvar = "bots_senses", label = "Hearing and suppression: ", default = "true", values = { "0", "1" }, editable = true, source_line = 412 },
+    { category = "Senses & Movement", dvar = "bots_hearing_v2", label = "Directional 3D hearing: ", default = "1", values = { "0", "1" }, editable = true, source_line = 414 },
+    { category = "Senses & Movement", dvar = "bots_quiet_approach", label = "Quiet corner approaches: ", default = "1", values = { "0", "1" }, editable = true, source_line = 416 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_level", label = "Footstep hearing threshold: ", default = "100", values = { "25", "50", "75", "100", "125", "150", "175", "200" }, editable = true, source_line = 418 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_quiet", label = "Dead Silence footstep volume %: ", default = "50", values = { "0", "25", "50", "75", "100" }, editable = true, source_line = 420 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_mask", label = "Nearby gunfire masking %: ", default = "200", values = { "100", "150", "200", "250", "300", "350", "400" }, editable = true, source_line = 422 },
+    { category = "Senses & Movement", dvar = "bots_senses_steps_mask_ms", label = "Gunfire masks footsteps (ms): ", default = "300", values = { "0", "100", "200", "300", "400", "500", "600", "700", "800", "900", "1000" }, editable = true, source_line = 424 },
+    { category = "Senses & Movement", dvar = "bots_senses_gunfire", label = "Gunshot hearing radius: ", default = "2200", values = { "400", "800", "1200", "1600", "2000", "2200", "2400", "2600", "2800", "3000", "3200", "3400", "3600", "3800", "4000" }, editable = true, source_line = 426 },
+    { category = "Senses & Movement", dvar = "bots_senses_silenced", label = "Silenced gunshot radius: ", default = "800", values = { "0", "200", "400", "600", "800", "1000", "1200", "1400", "1600", "1800" }, editable = true, source_line = 428 },
+    { category = "Senses & Movement", dvar = "bots_senses_nearmiss", label = "Near-miss snap radius: ", default = "250", values = { "0", "50", "100", "150", "200", "250", "300", "350" }, editable = true, source_line = 430 },
+    { category = "Senses & Movement", dvar = "bots_smoke_pb_dist", label = "Smoke point-blank sight: ", default = "100", values = { "0", "60", "80", "100", "120" }, editable = true, source_line = 432 },
+    { category = "Senses & Movement", dvar = "bots_prone_use", label = "Bot prone use: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 434 },
+    { category = "Senses & Movement", dvar = "bots_jumpshot_use", label = "Jump-shots & jump-clearing: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 437 },
+    { category = "Senses & Movement", dvar = "bots_crouch_weave", label = "Combat duck & weave: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 440 },
+    { category = "Senses & Movement", dvar = "bots_hold_patience", label = "Angle holding & patience: ", default = "2", values = { "0", "1", "2", "3" }, editable = true, source_line = 443 },
 }
 -- BOTMENU GENERATED SETTINGS END
 
@@ -218,6 +221,18 @@ BW_ValueNames = {
         ["1"] = "Moderate",
         ["2"] = "Chaotic",
     },
+    bots_launcher_tempo = {
+        ["0"] = "Off",
+        ["1"] = "Low",
+        ["2"] = "Normal",
+        ["3"] = "Heavy",
+    },
+    bots_mine_tempo = {
+        ["0"] = "Off",
+        ["1"] = "Low",
+        ["2"] = "Normal",
+        ["3"] = "Heavy",
+    },
     bots_sky_guns = {
         ["0"] = "Off",
         ["1"] = "LMGs",
@@ -265,6 +280,9 @@ BW_ValueNames = {
         rat = "Rat",
         femboy = "Femboy",
     },
+    bots_senses_nearmiss = {
+        ["0"] = "Off",
+    },
     bots_smoke_pb_dist = {
         ["0"] = "Off",
     },
@@ -291,6 +309,12 @@ BW_ValueNames = {
         ["1"] = "Short",
         ["2"] = "Normal",
         ["3"] = "Patient",
+    },
+    bots_pre_ads_move = {
+        ["0"] = "Off",
+        ["1"] = "Corners",
+        ["2"] = "Normal",
+        ["3"] = "High",
     },
 }
 
@@ -327,6 +351,14 @@ BW_Descriptions = {
     bw_ded_random_names = {
         "Generate fresh random bot handles each match (blending in your bots.txt list).",
         "Turn OFF to use ONLY names from storage/iw5/bots.txt (saved across restarts).",
+    },
+    bw_lobby_show_archetype = {
+        "Show each bot's rolled personality archetype on the lobby hover player card.",
+        "OFF by default to keep bots' playstyles a surprise until you meet them in-match.",
+    },
+    bw_lobby_show_chemistry = {
+        "Show the rolled Upcoming Lobby Chemistry banner beneath the lobby map preview.",
+        "OFF by default; turn ON to preview whether the next match is Blitz, Tactical, or Siege.",
     },
     bw_ded_playtest = {
         "Record playtest diagnostics and enable !bug <note> in chat to bookmark issues.",
@@ -447,6 +479,14 @@ BW_Descriptions = {
     bots_nade_tempo = {
         "Controls how frequently bots throw lethal and tactical grenades in combat.",
         "Moderate keeps utility realistic; Chaotic cranks up grenade pressure.",
+    },
+    bots_launcher_tempo = {
+        "Controls how often bots draw and fire RPGs, SMAWs, M320s, XM25s, and underbarrel GLs.",
+        "Off disables anti-player launcher fire; Masterkey shotguns and Stinger AA stay untouched.",
+    },
+    bots_mine_tempo = {
+        "Controls how actively bots plant Claymores and Betties and throw or detonate C4.",
+        "Off disables mines & C4 without affecting Trophy, Radar, Scrambler, or Tactical Insertion.",
     },
     bots_play_killstreak = {
         "Allow bots to call in earned Assault and Support killstreaks.",
@@ -622,7 +662,7 @@ BW_Descriptions = {
     },
     bots_senses_nearmiss = {
         "Distance in units within which whizzing bullets snap a bot's attention to the shooter.",
-        "Higher values make bots react faster to missed shots.",
+        "Set Off (0) to disable near-miss snaps; higher values make bots react faster.",
     },
     bots_smoke_pb_dist = {
         "Point-blank distance in units within which bots can spot enemies inside smoke.",
@@ -643,6 +683,10 @@ BW_Descriptions = {
     bots_hold_patience = {
         "How long bots hold sightlines and cutoffs before rotating when lanes go quiet.",
         "Off stops proactive camping (keeps obj defense); Patient holds hot lanes longer.",
+    },
+    bots_pre_ads_move = {
+        "How often bots aim down sights while moving toward corners or threats.",
+        "Off sprints in hipfire; Corners aims only at hot corners; Normal is default.",
     },
 }
 
@@ -691,11 +735,14 @@ BW_Presets = {
             { "bots_jumpshot_use", "2" },
             { "bots_crouch_weave", "2" },
             { "bots_hold_patience", "2" },
+            { "bots_pre_ads_move", "2" },
             { "bots_sky_shadow", "1" },
             { "bots_sky_guns", "2" },
             { "bots_loadout_riot_shields", "1" },
             { "bots_loadout_offensive_launchers", "1" },
             { "bots_loadout_weapon_tubes", "1" },
+            { "bots_launcher_tempo", "2" },
+            { "bots_mine_tempo", "2" },
             { "bots_loadout_deathstreaks", "1" },
         },
     },
@@ -726,6 +773,7 @@ BW_Presets = {
             { "bots_jumpshot_use", "3" },
             { "bots_crouch_weave", "3" },
             { "bots_hold_patience", "1" },
+            { "bots_pre_ads_move", "1" },
             { "bots_senses_steps_level", "75" },
             { "bots_sky_shadow", "1" },
             { "bots_sky_guns", "2" },
@@ -733,6 +781,8 @@ BW_Presets = {
             { "bots_loadout_riot_shields", "0" },
             { "bots_loadout_offensive_launchers", "0" },
             { "bots_loadout_weapon_tubes", "0" },
+            { "bots_launcher_tempo", "0" },
+            { "bots_mine_tempo", "1" },
             { "bots_loadout_deathstreaks", "0" },
             { "bots_class_change", "1" },
         },
@@ -766,11 +816,14 @@ BW_Presets = {
             { "bots_jumpshot_use", "3" },
             { "bots_crouch_weave", "2" },
             { "bots_hold_patience", "0" },
+            { "bots_pre_ads_move", "1" },
             { "bots_play_killstreak", "1" },
             { "bots_rides", "1" },
             { "bots_loadout_riot_shields", "1" },
             { "bots_loadout_offensive_launchers", "1" },
             { "bots_loadout_weapon_tubes", "1" },
+            { "bots_launcher_tempo", "3" },
+            { "bots_mine_tempo", "3" },
             { "bots_loadout_deathstreaks", "1" },
         },
     },
@@ -801,11 +854,14 @@ BW_Presets = {
             { "bots_jumpshot_use", "1" },
             { "bots_crouch_weave", "2" },
             { "bots_hold_patience", "3" },
+            { "bots_pre_ads_move", "3" },
             { "bots_senses_steps_level", "75" },
             { "bots_sky_shadow", "1" },
             { "bots_sky_guns", "2" },
             { "bots_loadout_riot_shields", "0" },
             { "bots_loadout_weapon_tubes", "0" },
+            { "bots_launcher_tempo", "1" },
+            { "bots_mine_tempo", "2" },
             { "bots_loadout_deathstreaks", "0" },
             { "bots_loadout_stealth_perks", "1" },
             { "bots_class_change", "1" },
@@ -862,6 +918,26 @@ BW_RandomNamesSetting = {
     is_random_names_toggle = true,
 }
 
+BW_LobbyShowArchSetting = {
+    category = "Lobby & Bots",
+    dvar = "bw_lobby_show_archetype",
+    label = "Lobby Card: Show Archetype: ",
+    default = "0",
+    values = { "0", "1" },
+    editable = true,
+    is_off_bool_toggle = true,
+}
+
+BW_LobbyShowChemSetting = {
+    category = "Lobby & Bots",
+    dvar = "bw_lobby_show_chemistry",
+    label = "Lobby: Show Chemistry Preview: ",
+    default = "0",
+    values = { "0", "1" },
+    editable = true,
+    is_off_bool_toggle = true,
+}
+
 BW_PlaytestSetting = {
     category = "updates",
     dvar = "bw_ded_playtest",
@@ -909,6 +985,8 @@ local function bw_index_settings()
     BW_SettingsByDvar["bw_ded_enable"] = BW_DedSetting
     BW_SettingsByDvar["bw_custom_map"] = BW_CustomMapSetting
     BW_SettingsByDvar["bw_ded_random_names"] = BW_RandomNamesSetting
+    BW_SettingsByDvar["bw_lobby_show_archetype"] = BW_LobbyShowArchSetting
+    BW_SettingsByDvar["bw_lobby_show_chemistry"] = BW_LobbyShowChemSetting
     BW_SettingsByDvar["bw_ded_playtest"] = BW_PlaytestSetting
     for i = 1, #BW_Settings do
         local s = BW_Settings[i]
@@ -1032,8 +1110,8 @@ function BW_random_names_enabled_value()
     return "1"
 end
 
-function BW_playtest_enabled_value()
-    local value = BW_read_dvar("bw_ded_playtest")
+function BW_off_bool_value(dvar)
+    local value = BW_read_dvar(dvar)
     if value == nil or value == "" then
         return "0"
     end
@@ -1041,6 +1119,10 @@ function BW_playtest_enabled_value()
         return "1"
     end
     return "0"
+end
+
+function BW_playtest_enabled_value()
+    return BW_off_bool_value("bw_ded_playtest")
 end
 
 function BW_value(setting)
@@ -1055,6 +1137,9 @@ function BW_value(setting)
     end
     if setting.is_playtest_toggle then
         return BW_playtest_enabled_value()
+    end
+    if setting.is_off_bool_toggle then
+        return BW_off_bool_value(setting.dvar)
     end
     local value = BW_read_dvar(setting.dvar)
     if value == nil or value == "" then
@@ -1421,6 +1506,10 @@ function BW_rows_for_tab(tab_id)
     end
     if tab_id == "Lobby & Bots" then
         rows[#rows + 1] = { kind = "setting", setting = BW_RandomNamesSetting }
+        if Game.GetDvarString("bw_ded_armed") == "1" then
+            rows[#rows + 1] = { kind = "setting", setting = BW_LobbyShowArchSetting }
+            rows[#rows + 1] = { kind = "setting", setting = BW_LobbyShowChemSetting }
+        end
     end
     for i = 1, #BW_Settings do
         local s = BW_Settings[i]
@@ -1741,6 +1830,10 @@ function BW_reset_defaults()
     BW_write_dvar("bw_ded_enable", "1")
     BW_write_dvar("bw_ded_random_names", "1")
     BW_write_dvar("bw_ded_playtest", "0")
+    if Game.GetDvarString("bw_ded_armed") == "1" then
+        BW_write_dvar("bw_lobby_show_archetype", "0")
+        BW_write_dvar("bw_lobby_show_chemistry", "0")
+    end
     BW_set_custom_map("")
     BW_refresh_all()
     BW_set_info(

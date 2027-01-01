@@ -28,22 +28,27 @@ constexpr const char* kSettings[] = {
     "bots_brain_chem_v2", "bots_brain_chemistry", "bots_brain_seed", "bots_breach_wait", "bots_buddy_human", "bots_buddy_pairs",
     "bots_class_change", "bots_combat_view_mode", "bots_cover_list_count", "bots_cover_list_hide",
     "bots_cover_list_look", "bots_crouch_weave", "bots_debug_trace", "bots_fast_move", "bots_fight_stance",
-    "bots_flash_limit", "bots_foresight", "bots_frag_past_strike", "bots_frame_cost", "bots_gun_swap_back",
-    "bots_hear_close", "bots_hear_look", "bots_hearing", "bots_hearing_v2", "bots_hip_step_stride",
-    "bots_hold_cover", "bots_hold_patience", "bots_human_gunplay_v2", "bots_hunt_spread", "bots_impromptu_jump",
-    "bots_impromptu_trace_cap", "bots_impromptu_traversal", "bots_input_record", "bots_jump_bench",
-    "bots_jumpshot_use", "bots_keep_mine_spot", "bots_launcher_safe", "bots_launcher_settle", "bots_live_cover",
-    "bots_living_rework", "bots_low_clip_reload", "bots_mantle_fix", "bots_mode_strategy", "bots_mover_seed",
-    "bots_nade_tempo", "bots_native_belief", "bots_native_body", "bots_native_brain", "bots_native_corridor",
-    "bots_native_offhand", "bots_nav_crouch_cost", "bots_nav_glass_live", "bots_nav_late_crouch",
-    "bots_nav_poly_budget_us", "bots_nav_poly_debug", "bots_near_miss_look", "bots_nearest_zone",
-    "bots_no_empty_goal", "bots_obj_tactics", "bots_peek_recent", "bots_peek_throw_guard", "bots_play_camp",
-    "bots_play_nade", "bots_prone_use", "bots_push_clear", "bots_quiet_approach", "bots_recoil_sway",
-    "bots_reload_cover", "bots_route_spread", "bots_semi_bolt_min", "bots_senses", "bots_senses_gunfire",
+    "bots_flash_limit", "bots_foresight", "bots_frag_past_strike", "bots_frame_cost", "bots_gaze_arbiter",
+    "bots_gun_swap_back", "bots_hear_close", "bots_hear_look", "bots_hearing", "bots_hearing_v2",
+    "bots_hip_step_stride", "bots_hold_cover", "bots_hold_patience", "bots_human_gunplay_v2", "bots_hunt_spread",
+    "bots_impromptu_jump", "bots_impromptu_trace_cap", "bots_impromptu_traversal", "bots_input_record",
+    "bots_jump_bench", "bots_jumpshot_use", "bots_keep_mine_spot", "bots_launcher_safe", "bots_launcher_settle",
+    "bots_launcher_tempo",
+    "bots_live_cover", "bots_living_rework", "bots_low_ammo_discipline", "bots_low_clip_reload", "bots_mantle_fix",
+    "bots_mine_tempo",
+    "bots_mode_strategy", "bots_mover_seed", "bots_nade_tempo", "bots_native_belief", "bots_native_body",
+    "bots_native_brain", "bots_native_corridor", "bots_native_offhand", "bots_nav_crouch_cost",
+    "bots_nav_glass_live", "bots_nav_late_crouch", "bots_nav_poly_budget_us", "bots_nav_poly_debug",
+    "bots_near_miss_look", "bots_nearest_zone", "bots_no_empty_goal", "bots_obj_tactics",
+    "bots_offensive_launcher_play", "bots_peek_recent",
+    "bots_peek_throw_guard", "bots_play_camp", "bots_play_nade", "bots_pre_ads_move", "bots_prone_use",
+    "bots_push_clear",
+    "bots_quiet_approach", "bots_recoil_sway", "bots_reload_cover", "bots_reload_cover_v2", "bots_route_spread", "bots_sd_def_offense", "bots_semi_bolt_min", "bots_senses", "bots_senses_gunfire",
     "bots_senses_nearmiss", "bots_senses_silenced", "bots_senses_steps_level", "bots_senses_steps_mask",
     "bots_senses_steps_mask_ms", "bots_senses_steps_quiet", "bots_skill", "bots_skill_sheet", "bots_sky_guns",
     "bots_sky_shadow", "bots_smoke_pb_dist", "bots_social", "bots_social_hunt", "bots_social_hunt_bots",
-    "bots_social_hunt_streak", "bots_stuck_log", "bots_tactical_utility", "bots_veg_gate", "bots_viewkick_fix",
+    "bots_social_hunt_streak", "bots_stuck_log", "bots_tactical_utility", "bots_under_fire_tactics", "bots_veg_gate",
+    "bots_viewkick_fix",
 };
 
 class FileStore final : public botbox::Store {
@@ -430,7 +435,7 @@ __declspec(noinline) void order(int bot, const botcorridor::StepTrace& trace, co
 #ifndef BOTNAV_PLUGIN_API_INCLUDED
 // What only the body step knows. The rest of the row comes from this step's calls above.
 struct RowIn {
-    float ads = 0.0f, yaw = 0.0f;
+    float ads = 0.0f, yaw = 0.0f, pitch = 0.0f;
     std::uint32_t weapon = 0u;
     int weapon_state = 0;                      // the right hand's
     const botcorridor::NextStep* next = nullptr;  // the route's last answer in this step. Null: it wasn't asked
@@ -440,6 +445,9 @@ struct RowIn {
     int target = -1;
     bool throwing = false, remote = false;
     botbox::Row::Keys keys{};                  // read-only client+0x333C snapshot (known=false if unread/faulted)
+    botbox::Row::Gaze gaze{};                  // Recorder v2 gaze attribution snapshot
+    botbox::Row::Posture posture{};            // Recorder v2 stance/pace/FastMove snapshot
+    botbox::Row::Cues cues{};                  // Recorder v2 active perception cues snapshot
 };
 #endif
 
@@ -459,6 +467,10 @@ __declspec(noinline) void row(int bot, const RowIn& in, const std::optional<int>
     r.weapon_state = in.weapon_state;
     r.ads = in.ads;
     r.yaw = in.yaw;
+    r.pitch = in.pitch;
+    r.gaze = in.gaze;
+    r.posture = in.posture;
+    r.cues = in.cues;
     r.want.intent = intent;
 
     if (in.next) {

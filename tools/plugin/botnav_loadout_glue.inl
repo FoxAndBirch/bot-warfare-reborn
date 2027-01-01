@@ -7,6 +7,7 @@
 #include <chrono>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 
 #ifdef BOTNAV_IN_BOTPLUG_NS
 namespace botplug {
@@ -586,6 +587,40 @@ void seed_commit() {
     Scr_AddInt(ok ? 1 : 0);
 }
 
+void apply_solve_style_args(model::PlanContext& ctx) {
+    // Archetype & weapon expression styling: enabled under bots_skill_sheet >= 1
+    // (100% bit-identical OFF when 0), with optional trailing args (4: archetype_id, 5: skill_tier,
+    // 6: mode_id, 7: is_gremlin, 8: style_override).
+    bool style_on = false;
+    std::string live_mode;
+#ifdef BOTNAV_IN_BOTPLUG_NS
+    {
+        const char* ss = Dvar_GetString("bots_skill_sheet", "0");
+        style_on = (ss && std::atoi(ss) >= 1);
+        const char* gt = Dvar_GetString("g_gametype", "");
+        if (gt && gt[0]) live_mode = gt;
+    }
+#endif
+    std::string arch_id, mode_arg;
+    int skill_tier = 2;
+    int gremlin_flag = 0;
+    int style_override = -1;
+    if (nparams() > 4 && arg_type(4) == kTypeString) read_text(4, arch_id);
+    if (nparams() > 5 && arg_type(5) == kTypeInt) skill_tier = Scr_GetInt(5);
+    if (nparams() > 6 && arg_type(6) == kTypeString) read_text(6, mode_arg);
+    if (nparams() > 7 && arg_type(7) == kTypeInt) gremlin_flag = Scr_GetInt(7);
+    if (nparams() > 8 && arg_type(8) == kTypeInt) style_override = Scr_GetInt(8);
+    if (style_override == 0) style_on = false;
+    else if (style_override == 1) style_on = true;
+
+    ctx.style_enabled = style_on;
+    if (!arch_id.empty()) ctx.archetype_id = std::move(arch_id);
+    ctx.skill_tier = (skill_tier >= 0 && skill_tier <= 7) ? skill_tier : 2;
+    if (!mode_arg.empty()) ctx.mode_id = std::move(mode_arg);
+    else if (!live_mode.empty()) ctx.mode_id = std::move(live_mode);
+    ctx.is_gremlin = (gremlin_flag != 0) || (ctx.archetype_id == "gremlin");
+}
+
 void plan_direct() {
     const auto start = std::chrono::steady_clock::now();
     int ticket = 0, live_flag = 0;
@@ -611,38 +646,7 @@ void plan_direct() {
         report_solve_refusal(completed.ticket, "loadout_plan_direct_v1", wd_refusal, "weapondata_not_ready", live);
         return;
     }
-    // Archetype & weapon expression styling: enabled under bots_skill_sheet == 1
-    // (100% bit-identical OFF when 0), with optional trailing args (4: archetype_id, 5: skill_tier,
-    // 6: mode_id, 7: is_gremlin, 8: style_override).
-    bool style_on = false;
-    std::string live_mode;
-#ifdef BOTNAV_IN_BOTPLUG_NS
-    {
-        const char* ss = Dvar_GetString("bots_skill_sheet", "0");
-        style_on = (ss && std::strcmp(ss, "1") == 0);
-        const char* gt = Dvar_GetString("g_gametype", "");
-        if (gt && gt[0]) live_mode = gt;
-    }
-#endif
-    std::string arch_id, mode_arg;
-    int skill_tier = 2;
-    int gremlin_flag = 0;
-    int style_override = -1;
-    if (nparams() > 4 && arg_type(4) == kTypeString) read_text(4, arch_id);
-    if (nparams() > 5 && arg_type(5) == kTypeInt) skill_tier = Scr_GetInt(5);
-    if (nparams() > 6 && arg_type(6) == kTypeString) read_text(6, mode_arg);
-    if (nparams() > 7 && arg_type(7) == kTypeInt) gremlin_flag = Scr_GetInt(7);
-    if (nparams() > 8 && arg_type(8) == kTypeInt) style_override = Scr_GetInt(8);
-    if (style_override == 0) style_on = false;
-    else if (style_override == 1) style_on = true;
-
-    completed.context.style_enabled = style_on;
-    if (!arch_id.empty()) completed.context.archetype_id = std::move(arch_id);
-    completed.context.skill_tier = (skill_tier >= 0 && skill_tier <= 7) ? skill_tier : 2;
-    if (!mode_arg.empty()) completed.context.mode_id = std::move(mode_arg);
-    else if (!live_mode.empty()) completed.context.mode_id = std::move(live_mode);
-    completed.context.is_gremlin = (gremlin_flag != 0) || (completed.context.archetype_id == "gremlin");
-
+    apply_solve_style_args(completed.context);
     solve_sample_with_catalog(std::move(completed), direct_cache.catalog, start, live, "loadout_plan_direct_v1");
 }
 
@@ -666,6 +670,7 @@ void add_row(std::string_view operation) {
     if (operation == "solve") {
         auto completed = std::move(*pending);
         pending.reset();
+        apply_solve_style_args(completed.context);
         const auto catalog = completed.catalog;
         solve_sample_with_catalog(std::move(completed), catalog, start, live);
         return;

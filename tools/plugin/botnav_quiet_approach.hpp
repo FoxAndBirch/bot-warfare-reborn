@@ -209,6 +209,7 @@ struct StepIn {
     // S&D role & timers
     bool sd_is_attacker = false;
     bool sd_is_defender = false;
+    bool sd_def_flanking = false;           // Dynamic S&D defending-team lurk/wrap/probe quiet flank
     bool sd_last_alive = false;
     bool sd_bomb_planted = false;
     float sd_bomb_timer_s = 45.0f;
@@ -233,6 +234,7 @@ struct StepIn {
     bool style_enabled = false;
     botstyle::TacticalPosStyleSlice style{};
     float habits_0_100 = 50.0f;
+    bool calm_feet = false;
     float adoption_roll_0_1 = 0.0f;
 
     // Lobby Chemistry v2 doorway band & eligibility bias (neutral defaults = 0/false; strictly 0 when !enabled!)
@@ -358,8 +360,15 @@ public:
         std::int32_t max_crouch_ms = kMaxCrouchMs;
         if (in.style_enabled) {
 #ifndef QUIET_MUTANT_IGNORES_HABITS_CURVE3
-            const botskill::QuietApproachParams qa = botskill::quiet_approach_params(in.habits_0_100);
-            if (std::isfinite(in.adoption_roll_0_1) && in.adoption_roll_0_1 >= qa.adoption_01) {
+            const botskill::QuietApproachParams qa = botskill::quiet_approach_params(in.habits_0_100, in.calm_feet);
+            float eff_adopt = qa.adoption_01;
+#ifndef QUIET_MUTANT_SD_DEF_FLANK_NO_ADOPT_FLOOR
+            if (in.is_sd && in.sd_def_flanking) {
+                const float sd_floor = botskill::curve3(in.habits_0_100, 0.25f, 0.82f, 0.95f);
+                if (sd_floor > eff_adopt) eff_adopt = sd_floor;
+            }
+#endif
+            if (std::isfinite(in.adoption_roll_0_1) && in.adoption_roll_0_1 >= eff_adopt) {
                 st.reset();
                 return out;
             }
@@ -402,7 +411,7 @@ public:
         const bool stealth_eligible =
             (arch_stealth || in.has_dead_silence) && believed_enemy;
         const bool sd_eligible =
-            in.is_sd && ((in.sd_is_attacker && !in.carrying_obj) || in.sd_last_alive) &&
+            in.is_sd && ((in.sd_is_attacker && !in.carrying_obj) || in.sd_last_alive || in.sd_def_flanking) &&
             (in.sd_clock_left_s >= kSdAttackerMinClockSec);
         if (!in.is_flanker && !stealth_eligible && !sd_eligible) {
             st.reset();

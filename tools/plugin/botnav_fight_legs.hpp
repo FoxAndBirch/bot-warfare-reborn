@@ -309,6 +309,8 @@ struct In {
     // Combat Movement Tuning Rev 4 Section 3.4B (default-safe = exact legacy / WaW T4 behavior).
     bool crouch_weave_enabled = false; // bots_crouch_weave > 0 && bots_fight_stance > 0
     bool jumpshot_active = false;      // live trigger_fight_jumpshot || fight_jump_air_now (not latched kJumpShot!)
+    // Part A retreat pipeline fix: active INTENT_COVER_RETREAT in transit breaks kFightOn on tick 0 with sprint allowed.
+    bool retreating_to_cover = false;
 };
 
 enum class Choice : std::uint32_t { kNotMine = 0u, kAdvance = 1u, kStep = 2u, kHold = 3u };
@@ -516,6 +518,7 @@ private:
         Mode mode = Mode::kNone;
         std::int32_t mode_ms = 0;      // when this choice began
         bool was_urgent = false;
+        bool was_retreating = false;
         bool walked = false;           // this rule gave a step since the corridor last had the legs
 
         bool stepping = false;
@@ -718,6 +721,7 @@ private:
     }
 
     static Mode want(const In& in) noexcept {
+        if (in.retreating_to_cover && can_advance(in)) return Mode::kAdvance;
 #ifndef LEGS_MUTANT_PUMP_ADVANCE_BEATS_PEEK_TUCK
         if (pump_peek_tuck_want(in)) return Mode::kFightOn;
 #endif
@@ -735,7 +739,22 @@ private:
 #else
         const bool far_off = true;
 #endif
-        const bool advance = in.pushing || in.urgent || (far_off && !hit_lately);
+        bool lateral_or_away_crossing = false;
+#ifndef LEGS_MUTANT_LATERAL_CROSSING_FREEZES_ON_HIT
+        if (in.has_route && finite(in.route_to)) {
+            const float rx = in.route_to.x - in.origin.x;
+            const float ry = in.route_to.y - in.origin.y;
+            const float rl = std::hypot(rx, ry);
+            const float tx = in.seen_at.x - in.origin.x;
+            const float ty = in.seen_at.y - in.origin.y;
+            const float tl = std::hypot(tx, ty);
+            if (rl > 1.0f && tl > 1.0f) {
+                const float dot_rt = (rx / rl) * (tx / tl) + (ry / rl) * (ty / tl);
+                lateral_or_away_crossing = (dot_rt <= 0.35f);
+            }
+        }
+#endif
+        const bool advance = in.pushing || in.urgent || (far_off && (!hit_lately || lateral_or_away_crossing));
 #ifndef LEGS_MUTANT_COVER_DUCK_IGNORED
         // Believable Shooting #4: strictly on real bullet hits >1000 u while exposed in the open,
         // pick kFightOn so sidestep() ducks/strafes toward the nearest cover edge instead of marching down the open lane!
@@ -767,7 +786,11 @@ private:
 #ifndef LEGS_MUTANT_URGENT_WAITS
         if (in.urgent && !s.was_urgent) early = true;
 #endif
+#ifndef LEGS_MUTANT_RETREAT_WAITS_800MS
+        if (in.retreating_to_cover && !s.was_retreating) early = true;
+#endif
         s.was_urgent = in.urgent;
+        s.was_retreating = in.retreating_to_cover;
         if (wanted != s.mode && (due || early)) {
             if (s.mode != Mode::kNone) {
                 ++c.changes;
@@ -830,6 +853,8 @@ private:
 #endif
 #ifdef LEGS_MUTANT_SPRINTS
             out.no_sprint = false;
+#else
+            if (in.retreating_to_cover) out.no_sprint = false;
 #endif
             set_bias(s, in, floor_at, joined, out, c);
             return out;

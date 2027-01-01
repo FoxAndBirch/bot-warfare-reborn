@@ -1118,6 +1118,9 @@ struct VantageHoldState {
     std::int32_t duck_until_ms = 0;
     std::int32_t repeek_ready_ms = 0;
     std::int32_t burn_rotate_until_ms = 0;
+    bool         regen_hiding = false;
+    int          regen_start_hp = 0;
+    std::int32_t front_punish_count = 0;
 
     void reset() noexcept { *this = VantageHoldState{}; }
 };
@@ -1141,6 +1144,11 @@ struct VantageHoldStepIn {
     botstyle::TacticalPosStyleSlice style{};
     float habits_0_100 = 50.0f;
     float game_sense_0_100 = 50.0f;
+    // Under-fire tactics reconciliation (default OFF = 100% legacy behavior)
+    bool under_fire_tactics = false;
+    int  max_hp = 100;              // 100 Core, 30 Hardcore (normalized hp_frac)
+    bool is_hardcore = false;       // Hardcore has no passive regen -> immediate rotate on critical hit
+    bool damage_from_flank = false; // |hit_angle| >= 65 deg -> 20 s burn + compromised flush
 };
 
 struct VantageHoldOut {
@@ -1157,6 +1165,7 @@ struct VantageHoldOut {
     bool block_close_utility = false;          // block frag/flash/semtex within 40 u of intact breakable glass
     bool hold_glass_stealth = false;           // S&D: do not shoot/melee unbroken glass before enemy spotted
     bool crouch_shoot_ok = false;              // low rail / VANTAGE_CROUCH_SHOOT permits crouching while watching
+    bool regen_hiding = false;                 // Part B: active 5.0-5.5 s Core regen hide behind sill
 };
 
 inline bool vantage_hold_yields_competitors(const VantageHoldState& st) noexcept {
@@ -1257,6 +1266,14 @@ inline VantageHoldOut step_vantage_hold(bool vantages_enabled,
         return out;
     }
 
+    // Normalized health fraction for Part B under-fire tactics reconciliation (Hardcore 30/30 == 1.00f).
+#ifdef TACT_MUTANT_VANTAGE_UF_RAW_HP
+    const float uf_hp_frac = std::clamp(static_cast<float>(in.hp) * 0.01f, 0.0f, 1.0f);
+#else
+    const float uf_mh = static_cast<float>((in.max_hp > 0) ? in.max_hp : 100);
+    const float uf_hp_frac = std::clamp(static_cast<float>(in.hp) / uf_mh, 0.0f, 1.0f);
+#endif
+
     // Killcam / damage angle-burn handling (Actual Bot ignores killcam burn when style_enabled).
     // Never burn a vantage post you never arrived at when taking transit damage/kills!
     const bool vantage_burn_disciplined = !in.style_enabled || in.style.angle_burn_disciplined;
@@ -1265,11 +1282,82 @@ inline VantageHoldOut step_vantage_hold(bool vantages_enabled,
 #else
     const bool vantage_can_burn_now = st.arrived && vantage_burn_disciplined;
 #endif
-    if (vantage_can_burn_now && (in.scored_kill_here || in.took_damage_here)) {
+    // Part B under-fire reconciliation: when under_fire_tactics == true, stop unconditionally
+    // 20 s-burning on a single light front scratch (> 0.55..0.65 hp_frac); split moderate front
+    // tag (0.45..0.65 -> 1.0-1.5 s rhythm-break tuck), critical front (<= 0.40 -> Core 5.0-5.5 s
+    // regen hide or Hardcore immediate rotate), and flank/rear (>= 65 deg -> 20 s burn + flush).
+    bool trigger_burn_rotate = false;
+    if (vantage_can_burn_now) {
+        if (in.scored_kill_here) {
+            trigger_burn_rotate = true;
+        } else if (in.took_damage_here) {
+            if (!in.under_fire_tactics) {
+                trigger_burn_rotate = true;
+            } else if (in.damage_from_flank) {
+                trigger_burn_rotate = true;
+            } else {
+                // Front hit under Part B tactics
+#ifdef TACT_MUTANT_VANTAGE_UF_BURNS_LIGHT_SCRATCH
+                trigger_burn_rotate = true;
+#else
+                if (uf_hp_frac <= 0.40f) {
+                    if (in.is_hardcore || !has_sill || st.front_punish_count >= 1) {
+                        trigger_burn_rotate = true;
+                    } else {
+                        ++st.front_punish_count;
+                        st.ducking = true;
+                        st.regen_hiding = true;
+                        st.regen_start_hp = in.hp;
+                        st.rising_from_duck = false;
+                        st.duck_until_ms = in.now_ms + 5200;  // 5.0-5.5 s Core regen hide
+                        out.active = true;
+                        out.arrived = true;
+                        out.at_spot_for_fight_legs = true;
+                        out.hold_crouch = true;
+                        out.hold_crouch_until_ms = in.now_ms + win_ms;
+                        out.fire_allowed = false;
+                        out.yield_hold_cover_and_offangle = true;
+                        out.regen_hiding = true;
+                        out.crouch_shoot_ok = crouch_shoot;
+                        out.block_close_utility = should_block_vantage_utility(
+                            in.bot_pos, st.stand_pos, st.window_aim_pos, st.post_flags, false);
+                        return out;
+                    }
+                } else if (uf_hp_frac <= 0.65f) {
+                    if (has_sill && st.front_punish_count < 2) {
+                        ++st.front_punish_count;
+                        st.ducking = true;
+                        st.regen_hiding = false;
+                        st.rising_from_duck = false;
+                        st.duck_until_ms = in.now_ms + 1250;  // 1.0-1.5 s rhythm-break tuck
+                        out.active = true;
+                        out.arrived = true;
+                        out.at_spot_for_fight_legs = true;
+                        out.hold_crouch = true;
+                        out.hold_crouch_until_ms = in.now_ms + win_ms;
+                        out.fire_allowed = crouch_shoot;
+                        out.yield_hold_cover_and_offangle = true;
+                        out.crouch_shoot_ok = crouch_shoot;
+                        out.block_close_utility = should_block_vantage_utility(
+                            in.bot_pos, st.stand_pos, st.window_aim_pos, st.post_flags, false);
+                        return out;
+                    } else if (st.front_punish_count >= 2) {
+                        trigger_burn_rotate = true;
+                    }
+                }
+                // Else: light front scratch (> 0.65 hp_frac) holds sill without burning!
+#endif
+            }
+        }
+    }
+    if (trigger_burn_rotate) {
         burns.record_burn(in.bot_idx, st.stand_pos, in.now_ms);
         out.burned_now = true;
 #ifndef TACT_MUTANT_VANTAGE_ROTATES_UPRIGHT_ON_DMG
-        if (in.took_damage_here && has_sill && st.arrived) {
+        const bool want_sill_duck_before_rotate =
+            in.took_damage_here && has_sill && st.arrived &&
+            (!in.under_fire_tactics || (!in.damage_from_flank && !in.is_hardcore));
+        if (want_sill_duck_before_rotate) {
             // Duck behind the sill BEFORE rotating sideways to Window #2 (never crab-walk across open glass at 20 HP).
             st.rotating_after_burn = true;
             st.ducking = true;
@@ -1341,21 +1429,41 @@ inline VantageHoldOut step_vantage_hold(bool vantages_enabled,
     const auto vsp = botskill::vantage_skill_params(in.habits_0_100, in.game_sense_0_100);
     const bool allow_sill_duck = has_sill && st.arrived && (eff_lowcover > 0) &&
                                  (!in.style_enabled || vsp.sill_duck_rate_01 >= 0.05f);
-    const bool want_duck_now = allow_sill_duck && (in.reloading || (in.hp > 0 && in.hp < eff_duck_hp));
+    const bool low_hp_for_duck = in.under_fire_tactics
+        ? (in.hp > 0 && uf_hp_frac < (static_cast<float>(eff_duck_hp) * 0.01f))
+        : (in.hp > 0 && in.hp < eff_duck_hp);
+    const bool want_duck_now = allow_sill_duck && (in.reloading || low_hp_for_duck);
 
 #ifndef TACT_MUTANT_VANTAGE_NO_RELOAD_DUCK
     if (st.ducking) {
-        // Stay crouched until BOTH min_hold has elapsed AND reload/low-HP trigger clears.
-        if (in.now_ms < st.duck_until_ms || want_duck_now) {
-            out.hold_crouch = true;
-            out.hold_crouch_until_ms = in.now_ms + win_ms;
-            out.fire_allowed = crouch_shoot;  // behind opaque sill: cannot shoot until standing!
-            return out;
+        if (st.regen_hiding) {
+            const bool regen_done = (in.now_ms >= st.duck_until_ms) ||
+                                    (in.hp > st.regen_start_hp && in.now_ms >= (st.duck_until_ms - 200));
+            if (!regen_done) {
+                out.hold_crouch = true;
+                out.hold_crouch_until_ms = in.now_ms + win_ms;
+                out.fire_allowed = false;
+                out.regen_hiding = true;
+                return out;
+            }
+            st.regen_hiding = false;
+            st.ducking = false;
+            st.rising_from_duck = true;
+            st.repeek_ready_ms = in.now_ms + eff_repeek_ms;
+        } else {
+            // Stay crouched until BOTH min_hold has elapsed AND reload/low-HP trigger clears.
+            if (in.now_ms < st.duck_until_ms || (want_duck_now && !in.under_fire_tactics) ||
+                (in.under_fire_tactics && in.reloading)) {
+                out.hold_crouch = true;
+                out.hold_crouch_until_ms = in.now_ms + win_ms;
+                out.fire_allowed = crouch_shoot;  // behind opaque sill: cannot shoot until standing!
+                return out;
+            }
+            // Standing back up from duck: arm re-peek cooldown & rising 53 u barrel gate.
+            st.ducking = false;
+            st.rising_from_duck = true;
+            st.repeek_ready_ms = in.now_ms + eff_repeek_ms;
         }
-        // Standing back up from duck: arm re-peek cooldown & rising 53 u barrel gate.
-        st.ducking = false;
-        st.rising_from_duck = true;
-        st.repeek_ready_ms = in.now_ms + eff_repeek_ms;
     } else if (want_duck_now && in.now_ms >= st.repeek_ready_ms) {
         st.ducking = true;
         st.rising_from_duck = false;
@@ -1462,6 +1570,183 @@ inline SkillTactDials dials_from_profile_and_arch(
 
 inline bool can_work_vantage_post(const botstyle::TacticalPosStyleSlice& st, float target_dist_u) noexcept {
     return botstyle::can_work_window(st, target_dist_u);
+}
+
+// =============================================================================
+// Far-Lane Projection for .btc1 Vantages (p2_vantage & open_vantage_prone_holding)
+// Prevents close sill window_aim_pos (13-39 u away) from pitching crouched/prone
+// bots into the ceiling (-15..-28 deg) or standing bots into the sill (+15..+32 deg).
+// =============================================================================
+
+constexpr float kVantageApertureHalfDeg   = 30.0f;
+constexpr float kVantageMaxUpPitchDeg     = 15.0f;  // CoD negative pitch up (-15 deg)
+constexpr float kVantageMaxDownPitchDeg   = 22.0f;  // CoD positive pitch down (+22 deg)
+constexpr float kVantageFallbackProjDistU = 420.0f;
+constexpr float kVantageMinLaneProjDistU  = 240.0f;
+constexpr float kVantageTargetChestZ      = 52.0f;
+constexpr float kVantageHighGroundMinDropU = 80.0f;
+
+struct VantageVisTarget {
+    botbtc1::Vec3f center{};
+    float          vis_frac = 0.0f;
+    float          belief_heat = 0.0f;
+};
+
+struct VantageLaneAimIn {
+    botbtc1::Vec3f          stand_pos{};
+    botbtc1::Vec3f          window_aim_pos{};
+    botbtc1::Vec3f          eye{};
+    std::uint16_t           post_flags = 0u;
+    float                   drop_height_u = 0.0f;
+    bool                    hold_crouch = false;
+    bool                    fire_allowed = true;
+    const VantageVisTarget* vis_targets = nullptr;
+    std::size_t             vis_count = 0u;
+};
+
+struct VantageLaneAimOut {
+    bool           valid = false;
+    botbtc1::Vec3f look_pt{};
+    bool           used_vis_zone = false;
+    bool           ducked_behind_sill = false;
+};
+
+template <class ClearWallFn>
+inline VantageLaneAimOut compute_vantage_lane_aim(const VantageLaneAimIn& in,
+                                                  ClearWallFn&& is_look_clear_of_wall) noexcept {
+    VantageLaneAimOut out{};
+    if (!std::isfinite(in.eye.x) || !std::isfinite(in.eye.y) || !std::isfinite(in.eye.z) ||
+        !std::isfinite(in.window_aim_pos.x) || !std::isfinite(in.window_aim_pos.y) ||
+        !std::isfinite(in.window_aim_pos.z)) {
+        return out;
+    }
+
+#ifdef TACT_MUTANT_VANTAGE_RAW_WINDOW_AIM
+    (void)is_look_clear_of_wall;
+    out.valid = true;
+    out.look_pt = in.window_aim_pos;
+    return out;
+#else
+    constexpr float kPi = 3.14159265358979323846f;
+    constexpr float kDegToRad = kPi / 180.0f;
+    constexpr float kRadToDeg = 180.0f / kPi;
+
+    float dir_x = in.window_aim_pos.x - in.stand_pos.x;
+    float dir_y = in.window_aim_pos.y - in.stand_pos.y;
+    float dir_len = std::hypot(dir_x, dir_y);
+    if (dir_len < 1.0f) {
+        dir_x = in.window_aim_pos.x - in.eye.x;
+        dir_y = in.window_aim_pos.y - in.eye.y;
+        dir_len = std::hypot(dir_x, dir_y);
+    }
+    if (dir_len < 1.0f || !std::isfinite(dir_len)) {
+        return out;
+    }
+    dir_x /= dir_len;
+    dir_y /= dir_len;
+    const float dir_yaw_deg = std::atan2(dir_y, dir_x) * kRadToDeg;
+
+    // Ducked behind solid sill (reloading / low-HP duck): hold level at eye.z along outward dir.
+    if (in.hold_crouch && !in.fire_allowed) {
+        out.valid = true;
+        out.ducked_behind_sill = true;
+        out.look_pt = botbtc1::Vec3f{
+            in.eye.x + dir_x * kVantageFallbackProjDistU,
+            in.eye.y + dir_y * kVantageFallbackProjDistU,
+            in.eye.z
+        };
+        return out;
+    }
+
+    // Primary: aperture-clamped (+-30 deg), pitch-clamped ([-15 deg, +22 deg]),
+    // ray-verified .btc1 vis_zones ordered by belief heat + vis_frac.
+    if (in.vis_targets != nullptr && in.vis_count > 0u) {
+        constexpr std::size_t kMaxLocalVis = 32u;
+        const std::size_t n = (std::min)(in.vis_count, kMaxLocalVis);
+        std::array<std::size_t, kMaxLocalVis> order{};
+        for (std::size_t i = 0u; i < n; ++i) order[i] = i;
+        auto score_of = [&](std::size_t idx) noexcept -> float {
+            const auto& vt = in.vis_targets[idx];
+            const float heat = std::isfinite(vt.belief_heat) ? (std::max)(0.0f, vt.belief_heat) : 0.0f;
+            const float vf = std::isfinite(vt.vis_frac) ? clamp01(vt.vis_frac) : 0.0f;
+            return heat * 2.0f + vf;
+        };
+        for (std::size_t i = 0u; i < n; ++i) {
+            for (std::size_t j = i + 1u; j < n; ++j) {
+                if (score_of(order[j]) > score_of(order[i])) {
+                    const std::size_t tmp = order[i];
+                    order[i] = order[j];
+                    order[j] = tmp;
+                }
+            }
+        }
+
+        const float tan_up = std::tan(kVantageMaxUpPitchDeg * kDegToRad);
+        const float tan_down = std::tan(kVantageMaxDownPitchDeg * kDegToRad);
+
+        for (std::size_t k = 0u; k < n; ++k) {
+            const auto& vt = in.vis_targets[order[k]];
+            if (!std::isfinite(vt.center.x) || !std::isfinite(vt.center.y) || !std::isfinite(vt.center.z)) {
+                continue;
+            }
+            const float raw_dx = vt.center.x - in.eye.x;
+            const float raw_dy = vt.center.y - in.eye.y;
+            const float raw_d2 = std::hypot(raw_dx, raw_dy);
+            if (raw_d2 < 16.0f) continue;
+
+            const float raw_yaw_deg = std::atan2(raw_dy, raw_dx) * kRadToDeg;
+            float delta_deg = std::fmod(raw_yaw_deg - dir_yaw_deg + 180.0f, 360.0f);
+            if (delta_deg < 0.0f) delta_deg += 360.0f;
+            delta_deg -= 180.0f;
+
+#ifdef TACT_MUTANT_VANTAGE_UNCLAMPED_VIS_ZONE
+            const float use_yaw_deg = raw_yaw_deg;
+#else
+            const float use_yaw_deg = dir_yaw_deg + std::clamp(delta_deg, -kVantageApertureHalfDeg, kVantageApertureHalfDeg);
+#endif
+            const float use_d2 = (std::max)(raw_d2, kVantageMinLaneProjDistU);
+            const float raw_dz = (vt.center.z + kVantageTargetChestZ) - in.eye.z;
+            // Scale dz proportionally if projected farther, then clamp strictly inside [-15 deg up, +22 deg down]
+            const float scaled_dz = raw_dz * (use_d2 / raw_d2);
+            const float clamped_dz = std::clamp(scaled_dz, -use_d2 * tan_down, use_d2 * tan_up);
+
+            const float yr = use_yaw_deg * kDegToRad;
+            const botbtc1::Vec3f cand{
+                in.eye.x + std::cos(yr) * use_d2,
+                in.eye.y + std::sin(yr) * use_d2,
+                in.eye.z + clamped_dz
+            };
+            if (!is_look_clear_of_wall(in.eye, cand)) continue;
+
+            out.valid = true;
+            out.used_vis_zone = true;
+            out.look_pt = cand;
+            return out;
+        }
+    }
+
+    // Fallback: project 420 u horizontally along outward dir at eye.z
+    // (or gentle 0..+10 deg downward pitch on kVantageFlagHighGround with drop_height_u >= 80 u, never upward).
+    float fallback_dz = 0.0f;
+    if ((in.post_flags & botbtc1::kVantageFlagHighGround) != 0u &&
+        std::isfinite(in.drop_height_u) && in.drop_height_u >= kVantageHighGroundMinDropU) {
+        const float down_deg = std::clamp(4.0f + (in.drop_height_u - kVantageHighGroundMinDropU) * (6.0f / 160.0f),
+                                          0.0f, 10.0f);
+        fallback_dz = -kVantageFallbackProjDistU * std::tan(down_deg * kDegToRad);
+    }
+    out.valid = true;
+    out.used_vis_zone = false;
+    out.look_pt = botbtc1::Vec3f{
+        in.eye.x + dir_x * kVantageFallbackProjDistU,
+        in.eye.y + dir_y * kVantageFallbackProjDistU,
+        in.eye.z + fallback_dz
+    };
+    return out;
+#endif
+}
+
+inline VantageLaneAimOut compute_vantage_lane_aim(const VantageLaneAimIn& in) noexcept {
+    return compute_vantage_lane_aim(in, [](const botbtc1::Vec3f&, const botbtc1::Vec3f&) noexcept { return true; });
 }
 
 }  // namespace bottact

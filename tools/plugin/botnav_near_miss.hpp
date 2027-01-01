@@ -44,7 +44,8 @@ constexpr float kAlongMaxU = 4000.0f;
 constexpr float kEarZ = 40.0f;              // above the feet
 constexpr float kHearU = 2200.0f;           // bots_senses_gunfire
 constexpr float kHearLoudU = 2860.0f;       // x 1.3: MG, sniper, shotgun
-constexpr float kHearSilencedU = 800.0f;    // bots_senses_silenced
+constexpr float kHearSilencedU = 800.0f;    // bots_senses_silenced (muzzle sound)
+constexpr float kWhizSilencedU = 2000.0f;   // supersonic crack / wall snap (~50 m)
 constexpr std::int32_t kShotEveryMs = 150;  // per shooter
 constexpr std::uint32_t kFrameTraces = 8u;  // for all shots in one frame together
 
@@ -69,6 +70,52 @@ inline float hear_range(bool silenced, bool loud, float gunfire_u, float silence
     }
     const float base = (std::isfinite(gunfire_u) && gunfire_u > 0.0f) ? gunfire_u : 0.0f;
     return loud ? (base * 1.3f) : base;
+}
+
+// Bullet-whiz detection range (supersonic crack / wall snap, decoupled from suppressed muzzle audio).
+inline float whiz_range(bool silenced, bool loud, float gunfire_u) noexcept {
+    const float base = (std::isfinite(gunfire_u) && gunfire_u > 0.0f) ? gunfire_u : 0.0f;
+    if (base <= 0.0f) return 0.0f;
+    if (silenced) return (base < kWhizSilencedU) ? base : kWhizSilencedU;
+    return loud ? (base * 1.3f) : base;
+}
+
+// Monotonic directional uncertainty for near-miss looks:
+// distant scaling (1.20x, cap 45 deg) applies equally to loud & silenced first,
+// then silenced multiplier (1.15x, cap 50 deg, non-Unfair) applies on top so
+// silenced_yaw_err >= loud_yaw_err across every tier and distance.
+inline float compute_near_miss_yaw_err(float base_yaw_err,
+                                       bool soften_distant,
+                                       bool distant,
+                                       bool silenced,
+                                       bool unfair) noexcept {
+    float err = base_yaw_err;
+    if (soften_distant && distant) {
+        err *= 1.20f;
+        if (err > 45.0f) err = 45.0f;
+    }
+    if (silenced && !unfair) {
+        err *= 1.15f;
+        if (err > 50.0f) err = 50.0f;
+    }
+    return err;
+}
+
+inline float compute_burst_yaw_err(float base_yaw_err,
+                                   float game_sense,
+                                   bool soften_distant,
+                                   bool distant,
+                                   bool silenced,
+                                   bool unfair) noexcept {
+    float err = compute_near_miss_yaw_err(base_yaw_err, soften_distant, distant, silenced, unfair) * 0.5f;
+    if (silenced && !unfair) {
+        if (game_sense <= 30.0f && err < 20.0f) {
+            err = 20.0f;
+        } else if (game_sense <= 55.0f && err < 14.0f) {
+            err = 14.0f;
+        }
+    }
+    return err;
 }
 
 // The unit direction of view angles (pitch down is positive, as in the game)
@@ -187,12 +234,15 @@ public:
             if (q.live && s.now_ms >= q.t_ms && s.now_ms < q.end_ms) {
                 // Sustained burst sharpens incoming direction & extends end_ms
                 // without restarting q.ready_ms or burning extra wall traces!
-                float burst_yaw_err = kYawErrorDeg;
+                float burst_yaw_err = kYawErrorDeg * 0.5f;
                 if (e.skill_sheet_on) {
                     const botskill::NearMissSkillParams nm = botskill::near_miss_params(e.game_sense, e.unfair_override);
-                    burst_yaw_err = nm.yaw_error_deg;
+                    const bool distant = dot(v, v) >= nm.distant_min_u * nm.distant_min_u;
+                    burst_yaw_err = compute_burst_yaw_err(
+                        nm.yaw_error_deg, e.game_sense, nm.soften_distant_or_silenced,
+                        distant, s.silenced, e.unfair_override);
                 }
-                const V3 refine = back_along(s.dir, burst_yaw_err * 0.5f);
+                const V3 refine = back_along(s.dir, burst_yaw_err);
                 const V3 sum{q.dir.x + refine.x, q.dir.y + refine.y, q.dir.z + refine.z};
                 const float sl2 = dot(sum, sum);
                 if (sl2 > 1e-4f) {
@@ -222,20 +272,23 @@ public:
 #else
             (void)line_clear;
 #endif
-            // Skill-scaled yaw uncertainty & distant/silenced single-shot softening (bots_skill_sheet == 1).
+            // Skill-scaled yaw uncertainty & distant single-shot softening (bots_skill_sheet == 1).
             float yaw_err_deg = kYawErrorDeg;
             std::int32_t extra_delay_ms = 0;
             if (e.skill_sheet_on) {
                 const botskill::NearMissSkillParams nm = botskill::near_miss_params(e.game_sense, e.unfair_override);
-                yaw_err_deg = nm.yaw_error_deg;
                 const float dist_sq = dot(v, v);
-                const bool far_or_silenced = s.silenced || (dist_sq >= nm.distant_min_u * nm.distant_min_u);
-                if (nm.soften_distant_or_silenced && far_or_silenced) {
-                    extra_delay_ms = nm.distant_extra_delay_ms;
-                    yaw_err_deg *= 1.30f;
-                    if (yaw_err_deg > 55.0f) yaw_err_deg = 55.0f;
-                    // On Rookie/Casual (game_sense <= 30), a single lone silenced whiff only primes awareness;
-                    // a follow-up shot within 1500 ms triggers the turn.
+                const bool distant = dist_sq >= nm.distant_min_u * nm.distant_min_u;
+                yaw_err_deg = compute_near_miss_yaw_err(
+                    nm.yaw_error_deg, nm.soften_distant_or_silenced, distant, s.silenced, e.unfair_override);
+                if (nm.soften_distant_or_silenced && distant) {
+                    const float raw_extra = botskill::curve3(e.game_sense, 260.0f, 150.0f, 0.0f);
+                    const float clamped_extra = (raw_extra < 0.0f) ? 0.0f : ((raw_extra > 260.0f) ? 260.0f : raw_extra);
+                    const std::int32_t max_extra = static_cast<std::int32_t>(std::lround(clamped_extra));
+                    extra_delay_ms = (nm.distant_extra_delay_ms < max_extra) ? nm.distant_extra_delay_ms : max_extra;
+                    // On Rookie/Casual (game_sense <= 30), a single lone DISTANT silenced whiff (>= 700 u)
+                    // only primes awareness; a follow-up shot within 1500 ms triggers the turn.
+                    // Close silenced shots (< 700 u) trigger on the first shot.
                     if (s.silenced && e.game_sense <= 30.0f) {
                         SoftWarn& sw = soft_warn_[static_cast<std::size_t>(bot)];
                         const bool repeat_soon = sw.set && s.now_ms >= sw.t_ms && (s.now_ms - sw.t_ms) <= 1500;

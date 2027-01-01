@@ -1425,18 +1425,280 @@ bot_tdm_team_cap_watch()
 	}
 }
 
+bot_effective_lean_name()
+{
+	if ( !isdefined( self.name ) || self.name == "" )
+	{
+		return "";
+	}
+
+	tag = "";
+	if ( isdefined( self.bot_clantag ) && self.bot_clantag != "" )
+	{
+		tag = self.bot_clantag;
+	}
+	else if ( isdefined( self.pers ) && isdefined( self.pers[ "bot_clantag" ] ) && self.pers[ "bot_clantag" ] != "" )
+	{
+		tag = self.pers[ "bot_clantag" ];
+		self.bot_clantag = tag;
+	}
+	else
+	{
+		lobby = self maps\mp\bots\_bot_identity::identity_lobby_lookup();
+		if ( isdefined( lobby ) && isdefined( lobby.clantag ) && lobby.clantag != "" )
+		{
+			tag = lobby.clantag;
+			self.bot_clantag = tag;
+			if ( isdefined( self.pers ) )
+			{
+				self.pers[ "bot_clantag" ] = tag;
+			}
+		}
+	}
+
+	if ( tag != "" && !maps\mp\bots\_bot_identity::identity_name_has_clantag_prefix( self.name, tag ) )
+	{
+		return "[" + tag + "] " + self.name;
+	}
+
+	return self.name;
+}
+
+personality_lobby_archetypes_stale()
+{
+	if ( getdvar( "bw_lobby_bot1" ) == "" )
+	{
+		return true;
+	}
+
+	// Match-1-only guard: game[] survives multi-round map_restart(true) (S&D/Demo/Sab)
+	// and clears on Match 2+ map load, while bw_lobby_arch_consumed persists on the server.
+	if ( !isdefined( game[ "bw_lobby_arch_match1" ] ) )
+	{
+		if ( getdvarint( "bw_lobby_arch_consumed" ) )
+		{
+			game[ "bw_lobby_arch_match1" ] = false;
+		}
+		else
+		{
+			game[ "bw_lobby_arch_match1" ] = true;
+			setdvar( "bw_lobby_arch_consumed", 1 );
+		}
+	}
+
+	if ( !game[ "bw_lobby_arch_match1" ] )
+	{
+		return true;
+	}
+
+	if ( getdvarint( "bots_lobby_arch_stale" ) )
+	{
+		return true;
+	}
+
+	cur_map = tolower( getdvar( "mapname" ) );
+	cur_gt = tolower( getdvar( "g_gametype" ) );
+	if ( isdefined( level.gametype ) && level.gametype != "" )
+	{
+		cur_gt = tolower( level.gametype );
+	}
+	exp_map = tolower( getdvar( "bw_lobby_chem_map" ) );
+	exp_gt = tolower( getdvar( "bw_lobby_chem_gt" ) );
+	if ( exp_map != "" && cur_map != "" && exp_map != cur_map )
+	{
+		setdvar( "bots_lobby_arch_stale", 1 );
+		return true;
+	}
+	if ( exp_gt != "" && cur_gt != "" && exp_gt != cur_gt )
+	{
+		setdvar( "bots_lobby_arch_stale", 1 );
+		return true;
+	}
+
+	cur_pm = "" + getdvarint( "bots_personality" );
+	cur_chem = getdvar( "bots_brain_chemistry" );
+	if ( cur_chem == "" ) cur_chem = "-1";
+	cur_skill = tolower( getdvar( "bots_skill" ) );
+	if ( getdvar( "bots_lobby_init_pmode" ) == "" )
+		setdvar( "bots_lobby_init_pmode", cur_pm );
+	if ( getdvar( "bots_lobby_init_chem" ) == "" )
+		setdvar( "bots_lobby_init_chem", cur_chem );
+	if ( getdvar( "bots_lobby_init_arch_skill" ) == "" )
+		setdvar( "bots_lobby_init_arch_skill", cur_skill );
+
+	if ( getdvar( "bots_lobby_init_pmode" ) != cur_pm ||
+		getdvar( "bots_lobby_init_chem" ) != cur_chem ||
+		tolower( getdvar( "bots_lobby_init_arch_skill" ) ) != cur_skill )
+	{
+		setdvar( "bots_lobby_arch_stale", 1 );
+		return true;
+	}
+
+	return false;
+}
+
+personality_lobby_archetype()
+{
+	if ( getdvarint( "bots_personality_roster" ) )
+	{
+		return undefined;
+	}
+	if ( getdvarint( "bots_personality" ) != 1 )
+	{
+		return undefined;
+	}
+	if ( isdefined( self.bot_forced_personality ) || isdefined( self.bot_hash_offset ) )
+	{
+		return undefined;
+	}
+	if ( personality_lobby_archetypes_stale() )
+	{
+		return undefined;
+	}
+
+	lobby = self maps\mp\bots\_bot_identity::identity_lobby_lookup();
+	if ( !isdefined( lobby ) || !isdefined( lobby.archetype ) || lobby.archetype == "" )
+	{
+		return undefined;
+	}
+
+	arch = lobby.archetype;
+	if ( !bot_personality_exists( arch ) )
+	{
+		return undefined;
+	}
+
+	if ( getdvarint( "bots_skill_sheet" ) >= 1 && self maps\mp\bots\_bot_difficulty::diff_bot_unc_roster() && bot_is_unc_excluded( arch ) )
+	{
+		return undefined;
+	}
+
+	if ( arch == "femboy" && ( getdvarint( "bots_personality_femboy" ) == 0 || !self bot_is_femboy_name() ) )
+	{
+		return undefined;
+	}
+
+	if ( arch == "bot" && getdvarint( "bots_skill_sheet" ) >= 1 )
+	{
+		prof = undefined;
+		lname = self maps\mp\bots\_bot_difficulty::bot_skill_get( "level_name" );
+		if ( isdefined( lname ) && lname != "" )
+		{
+			prof = self maps\mp\bots\_bot_difficulty::diff_profile();
+		}
+		else
+		{
+			res = self maps\mp\bots\_bot_difficulty::diff_effective_resolved();
+			if ( isdefined( res ) && isdefined( res.spec ) )
+			{
+				prof = res.spec;
+			}
+			else
+			{
+				prof = self maps\mp\bots\_bot_difficulty::diff_profile();
+			}
+		}
+		if ( isdefined( prof ) && prof.preset_id > 2 )
+		{
+			return undefined;
+		}
+	}
+
+	return arch;
+}
+
+bot_is_ascii_alpha( ch )
+{
+	return ch.size == 1 && issubstr( "abcdefghijklmnopqrstuvwxyz", ch );
+}
+
+bot_match_short_femboy_frag( low, frag )
+{
+	flen = frag.size;
+	nlen = low.size;
+	if ( flen <= 0 || nlen < flen )
+	{
+		return false;
+	}
+	for ( pos = 0; pos + flen <= nlen; pos++ )
+	{
+		if ( getsubstr( low, pos, pos + flen ) != frag )
+		{
+			continue;
+		}
+		if ( pos > 0 && bot_is_ascii_alpha( getsubstr( low, pos - 1, pos ) ) )
+		{
+			continue;
+		}
+		if ( frag == "nya" )
+		{
+			return true;
+		}
+		end = pos + flen;
+		if ( end >= nlen || !bot_is_ascii_alpha( getsubstr( low, end, end + 1 ) ) )
+		{
+			return true;
+		}
+		tail = getsubstr( low, end, nlen );
+		if ( ( tail.size >= 3 && getsubstr( tail, 0, 3 ) == "boy" ) ||
+			( tail.size >= 4 && getsubstr( tail, 0, 4 ) == "girl" ) )
+		{
+			return true;
+		}
+		if ( frag == "cat" )
+		{
+			c0 = getsubstr( tail, 0, 1 );
+			if ( ( c0 == "s" || c0 == "z" ) &&
+				( tail.size == 1 || !bot_is_ascii_alpha( getsubstr( tail, 1, 2 ) ) ) )
+			{
+				return true;
+			}
+		}
+		if ( frag == "fox" )
+		{
+			c0 = getsubstr( tail, 0, 1 );
+			if ( c0 == "y" && ( tail.size == 1 || !bot_is_ascii_alpha( getsubstr( tail, 1, 2 ) ) ) )
+			{
+				return true;
+			}
+			if ( tail.size >= 2 )
+			{
+				t2 = getsubstr( tail, 0, 2 );
+				if ( ( t2 == "ie" || t2 == "es" ) &&
+					( tail.size == 2 || !bot_is_ascii_alpha( getsubstr( tail, 2, 3 ) ) ) )
+				{
+					return true;
+				}
+			}
+		}
+	}
+	return false;
+}
+
+bot_contains_lean_frag( low, frag )
+{
+	if ( frag == "fox" || frag == "cat" || frag == "nya" )
+	{
+		return bot_match_short_femboy_frag( low, frag );
+	}
+	return issubstr( low, frag );
+}
+
 bot_is_femboy_name()
 {
-	if ( !isdefined( self.name ) )
+	raw = self bot_effective_lean_name();
+	if ( raw == "" )
 	{
 		return false;
 	}
 
-	n = tolower( self.name );
+	n = tolower( raw );
 
-	return issubstr( n, "uwu" ) || issubstr( n, "owo" ) || issubstr( n, "nya" ) ||
-		issubstr( n, "fox" ) || issubstr( n, "cat" ) || issubstr( n, "_boy" ) ||
-		issubstr( n, "nasenbluten" );
+	return issubstr( n, "uwu" ) || issubstr( n, "owo" ) || issubstr( n, "_boy" ) ||
+		issubstr( n, "nasenbluten" ) ||
+		bot_match_short_femboy_frag( n, "fox" ) ||
+		bot_match_short_femboy_frag( n, "cat" ) ||
+		bot_match_short_femboy_frag( n, "nya" );
 }
 
 bot_personality_available( id )
@@ -1619,7 +1881,15 @@ bot_repick_on_name()
 
 		if ( !isdefined( self.bot_forced_personality ) )
 		{
-			self.pers[ "bots" ][ "personality" ] = pick_personality_id();
+			lobby_arch = self personality_lobby_archetype();
+			if ( isdefined( lobby_arch ) )
+			{
+				self.pers[ "bots" ][ "personality" ] = lobby_arch;
+			}
+			else
+			{
+				self.pers[ "bots" ][ "personality" ] = pick_personality_id();
+			}
 		}
 
 		self.bot_name_picked = true;
@@ -1987,7 +2257,8 @@ bot_apply_personality()
 	react_mult = BotPF( p, "react_mult" );
 	rem_mult = BotPF( p, "remember_mult" );
 
-	// Enforce soft tier-envelope react_mult clamp when bots_skill_sheet >= 1 (mirrors botnav_skill_sheet.hpp:865-866; Actual Bot exempt from slow clamp).
+	// Enforce soft tier-envelope react_mult & aim_mult clamps when bots_skill_sheet >= 1
+	// (mirrors botnav_skill_sheet.hpp:865-868 & botnav_skill_script.hpp:237-244; Actual Bot exempt from slow clamp, Unfair exempt from fast clamp).
 	if ( getdvarint( "bots_skill_sheet" ) >= 1 )
 	{
 		dprof = self maps\mp\bots\_bot_difficulty::diff_profile();
@@ -2002,6 +2273,16 @@ bot_apply_personality()
 			if ( p != "bot" && react_mult > r_max )
 			{
 				react_mult = r_max;
+			}
+			a_min = maps\mp\bots\_bot_difficulty::diff_clamp( maps\mp\bots\_bot_difficulty::diff_curve3( dprof.aim, 0.90, 0.82, 0.76 ), 0.72, 0.95 );
+			a_max = maps\mp\bots\_bot_difficulty::diff_clamp( maps\mp\bots\_bot_difficulty::diff_curve3( dprof.aim, 1.32, 1.24, 1.18 ), 1.10, 1.40 );
+			if ( !dprof.unfair_override && aim_mult < a_min )
+			{
+				aim_mult = a_min;
+			}
+			if ( p != "bot" && aim_mult > a_max )
+			{
+				aim_mult = a_max;
 			}
 		}
 	}
@@ -2726,12 +3007,13 @@ bot_name_multi_table()
 		mult[ level.bot_personality_ids[ i ] ] = 1.0;
 	}
 
-	if ( !getdvarint( "bots_personality_names" ) || !isdefined( self.name ) )
+	raw = self bot_effective_lean_name();
+	if ( !getdvarint( "bots_personality_names" ) || raw == "" )
 	{
 		return mult;
 	}
 
-	name = tolower( self.name );
+	name = tolower( raw );
 
 	if ( isdefined( level.bot_name_leans_native ) && level.bot_name_leans_native &&
 		isdefined( level.bot_builtins ) && isdefined( level.bot_builtins[ "botnav_op_v1" ] ) )
@@ -2752,7 +3034,7 @@ bot_name_multi_table()
 	{
 		l = level.bot_name_leans[ i ];
 
-		if ( !issubstr( name, l.frag ) )
+		if ( !bot_contains_lean_frag( name, l.frag ) )
 		{
 			continue;
 		}
@@ -2796,12 +3078,13 @@ bot_name_multi_table()
 */
 bot_name_hash()
 {
-	if ( !isdefined( self.name ) )
+	raw = self bot_effective_lean_name();
+	if ( raw == "" )
 	{
 		return undefined;
 	}
 
-	name = tolower( self.name );
+	name = tolower( raw );
 
 	h = 0;
 	hits = 0;

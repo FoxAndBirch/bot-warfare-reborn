@@ -120,6 +120,8 @@ CUSTOM_SYSTEMS_DVARS = frozenset({
     "bots_sky_shadow",
     "bots_rides",
     "bots_nade_tempo",
+    "bots_launcher_tempo",
+    "bots_mine_tempo",
     "bots_living_rework",
     "bots_hearing_v2",
     "bots_quiet_approach",
@@ -1070,10 +1072,10 @@ def warfare_lua_problems(
                 counts[cat] = counts.get(cat, 0) + 1
                 if cat == "Personalities & Chat" and dv == "bots_personality":
                     has_personality = True
-    # Mirror BW_rows_for_tab() injected rows: BW_RandomNamesSetting on Lobby & Bots,
+    # Mirror BW_rows_for_tab() injected virtual rows on Lobby & Bots,
     # and bots_personality_force moved right under bots_personality on Personalities & Chat.
-    if "Lobby & Bots" in counts or "BW_RandomNamesSetting" in source:
-        if "BW_RandomNamesSetting" in source:
+    for v_sym in ("BW_RandomNamesSetting", "BW_LobbyShowArchSetting", "BW_LobbyShowChemSetting"):
+        if v_sym in source:
             counts["Lobby & Bots"] = counts.get("Lobby & Bots", 0) + 1
     if has_pf_in_lobby and has_personality:
         counts["Personalities & Chat"] = counts.get("Personalities & Chat", 0) + 1

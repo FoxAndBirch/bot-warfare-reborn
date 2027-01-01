@@ -140,6 +140,7 @@ enum class BotOp : int {
     kS4KitGetV1               = 619,
     kS4SbSetV2                = 620,
     kS4SbGetV1                = 621,
+    kS4BotSetClantagV1        = 622,
 
     // 625..628: S5b reaper
     kS5bInitV1                = 625,
@@ -299,7 +300,7 @@ inline constexpr auto kOpTable = std::to_array<OpEntry>({
     {BotOp::kFmProgPollV1,             Subsystem::kFastMove,   "fm_prog_poll_v1"},
     {BotOp::kFmProgAbortV1,            Subsystem::kFastMove,   "fm_prog_abort_v1"},
 
-    // 600..621: S4
+    // 600..622: S4
     {BotOp::kS4PingV1,                 Subsystem::kS4,         "s4_ping_v1"},
     {BotOp::kS4TokAllocV1,             Subsystem::kS4,         "s4_tok_alloc_v1"},
     {BotOp::kS4DelivStageV2,           Subsystem::kS4,         "s4_deliv_stage_v2"},
@@ -322,6 +323,7 @@ inline constexpr auto kOpTable = std::to_array<OpEntry>({
     {BotOp::kS4KitGetV1,               Subsystem::kS4,         "s4_kit_get_v1"},
     {BotOp::kS4SbSetV2,                Subsystem::kS4,         "s4_sb_set_v2"},
     {BotOp::kS4SbGetV1,                Subsystem::kS4,         "s4_sb_get_v1"},
+    {BotOp::kS4BotSetClantagV1,        Subsystem::kS4,         "bot_set_clantag_v1"},
 
     // 625..628: S5b
     {BotOp::kS5bInitV1,                Subsystem::kS5b,        "s5b_init_v1"},

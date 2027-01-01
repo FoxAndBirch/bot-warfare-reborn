@@ -1711,11 +1711,11 @@ ks_world_refresh()
 			{
 				if ( !isdefined( m.bot_betty_watched ) )
 					level thread ks_watch_betty_trigger( m );
-				haz = ks_hazard_add( haz, m, "betty", 6, 160, false, false, true );
+				haz = ks_hazard_add( haz, m, "betty", 1.5, 160, false, false, true );
 			}
 			else if ( wn == "claymore_mp" || wn == "claymore" )
 			{
-				haz = ks_hazard_add( haz, m, "claymore", 8, 192, false, false, false );
+				haz = ks_hazard_add( haz, m, "claymore", 5, 192, false, false, false );
 			}
 		}
 	}
@@ -1733,7 +1733,7 @@ ks_world_refresh()
 					if ( !isdefined( c4 ) || !isdefined( c4.origin ) ) continue;
 					if ( !( isdefined( c4.activated ) && c4.activated ) ) continue;
 					if ( isdefined( c4.disabled ) && c4.disabled ) continue;
-					haz = ks_hazard_add( haz, c4, "c4", 4, 210, false, false, false );
+					haz = ks_hazard_add( haz, c4, "c4", 1.0, 210, false, false, false );
 				}
 			}
 			if ( isdefined( p.setspawnpoint ) && isdefined( p.setspawnpoint.origin ) &&
@@ -2254,6 +2254,8 @@ ks_interact_step( a, now )
 ks_hazard_aim_pt( h )
 {
 	if ( !isdefined( h ) || !isdefined( h.ent ) ) return undefined;
+	if ( ( h.kind == "betty" || h.kind == "c4" ) && isdefined( h.ent.angles ) )
+		return h.ent.origin + anglestoup( h.ent.angles ) * h.aim_z;
 	return h.ent.origin + ( 0, 0, h.aim_z );
 }
 
@@ -2272,6 +2274,25 @@ ks_hazard_alive( h )
 ks_hazard_is_mine( kind )
 {
 	return kind == "claymore" || kind == "betty" || kind == "c4";
+}
+
+ks_hazard_is_small( kind )
+{
+	return kind == "betty" || kind == "claymore" || kind == "c4" || kind == "ti" || kind == "gear";
+}
+
+/* Returns false for lock-on launchers (Stinger/Javelin) or explosive launchers/UB-GLs too close or FF-unsafe. */
+ks_hazard_weapon_ok( curw, aim_pt, d )
+{
+	if ( !isdefined( curw ) || curw == "none" ) return false;
+	if ( curw == "stinger_mp" || curw == "javelin_mp" ) return false;
+	if ( t2d_is_offensive_launcher( curw ) || t2d_is_ub_gl( curw ) )
+	{
+		b = t2d_launcher_bands( curw, t2d_is_hardcore() );
+		if ( d < b.min_d ) return false;
+		if ( !self ride_ff_safe( aim_pt, 240 ) ) return false;
+	}
+	return true;
 }
 
 /* Highest-priority survival check: crouch-duck any triggered/bouncing enemy Bouncing Betty within blast radius!
@@ -2347,9 +2368,12 @@ ks_hazard_los( h, aim_pt )
 {
 	eye = self geteye();
 	tr = bullettrace( eye, aim_pt, true, self );
-	if ( tr[ "fraction" ] >= 0.92 ) return true;
 	if ( isdefined( tr[ "entity" ] ) && tr[ "entity" ] == h.ent ) return true;
-	return false;
+	if ( h.kind == "gear" )
+		return tr[ "fraction" ] >= 0.98 || distancesquared( tr[ "position" ], aim_pt ) <= 16 * 16;
+	if ( ks_hazard_is_small( h.kind ) )
+		return tr[ "fraction" ] >= 0.98 || distancesquared( tr[ "position" ], aim_pt ) <= 10 * 10;
+	return tr[ "fraction" ] >= 0.92;
 }
 
 /* Computes a lateral evade point out of a Sentry Gun's forward 80-deg cone, or backs away from an IMS/mine. */
@@ -2394,12 +2418,18 @@ ks_pick_enemy_hazard( now )
 	if ( !getdvarint( "bots_play_target_other" ) ) return undefined;
 	if ( !isdefined( level.bot_hazards ) || !level.bot_hazards.size ) return undefined;
 	if ( !isalive( self ) || self sc_has_enemy_in_view() ) return undefined;
+	if ( self sc_recently_hurt( now ) ) return undefined;
 	if ( self isusingremote() || ( isdefined( self.iscarrying ) && self.iscarrying ) ) return undefined;
 	if ( self inLastStand() || self isPlanting() || self isDefusing() ) return undefined;
 
 	eye = self geteye();
 	ang = self getplayerangles();
+	me_ent = self getentitynumber();
 	has_sitrep = self maps\mp\_utility::_hasperk( "specialty_detectexplosive" );
+	in_ads = ( self playerads() >= 0.5 );
+	recent_enemy_vis = isdefined( self.bot_last_enemy_vis_t ) && ( now - self.bot_last_enemy_vis_t < 2500 );
+	small_dwell_ms = 400;
+	if ( has_sitrep ) small_dwell_ms = 300;
 	sheet_on = getdvarint( "bots_skill_sheet" ) >= 1;
 	small_r_scale = 1.0;
 	small_near = 180;
@@ -2448,6 +2478,21 @@ ks_pick_enemy_hazard( now )
 		if ( !aware ) continue;
 		if ( !self ks_hazard_los( h, aim_pt ) ) continue;
 
+		if ( is_small )
+		{
+			if ( !isdefined( h.ent.bot_haz_first_t ) ) h.ent.bot_haz_first_t = [];
+			if ( !isdefined( h.ent.bot_haz_last_t ) ) h.ent.bot_haz_last_t = [];
+			if ( !isdefined( h.ent.bot_haz_first_t[ me_ent ] ) || !isdefined( h.ent.bot_haz_last_t[ me_ent ] ) ||
+			     now - h.ent.bot_haz_last_t[ me_ent ] > 1000 )
+			{
+				h.ent.bot_haz_first_t[ me_ent ] = now;
+			}
+			h.ent.bot_haz_last_t[ me_ent ] = now;
+			if ( recent_enemy_vis ) continue;
+			if ( in_ads ) continue;
+			if ( now - h.ent.bot_haz_first_t[ me_ent ] < small_dwell_ms ) continue;
+		}
+
 		sc = prio - int( sqrt( d2 ) );
 		if ( sc > best_score )
 		{
@@ -2475,6 +2520,7 @@ ks_hazard_start( now )
 	is_mine = ks_hazard_is_mine( h.kind );
 	has_emp = getdvarint( "bots_play_nade" ) && h.emp_ok && self hasweapon( "emp_grenade_mp" ) && self getammocount( "emp_grenade_mp" ) > 0;
 	has_ammo = !is_shield && curw != "none" && self getweaponammoclip( curw ) > 0;
+	weap_ok = has_ammo && self ks_hazard_weapon_ok( curw, aim_pt, d );
 
 	mode = "shoot";
 	if ( is_mine && d < 175 )
@@ -2490,9 +2536,15 @@ ks_hazard_start( now )
 	{
 		mode = "emp";
 	}
-	else if ( !has_ammo || !getdvarint( "bots_play_fire" ) )
+	else if ( !weap_ok || !getdvarint( "bots_play_fire" ) )
 	{
-		// Cannot shoot right now: if in Sentry front cone, IMS radius, or mine danger zone, peel off instead of feeding!
+		// Cannot shoot right now (empty, shield, lock-on launcher, or explosive launcher too close / FF-unsafe):
+		// stow unsafe/lock-on launchers if a fallback gun is available; peel off if inside danger cone!
+		if ( has_ammo && !weap_ok && ( curw == "stinger_mp" || curw == "javelin_mp" || t2d_is_offensive_launcher( curw ) ) )
+		{
+			fb = self t2d_ol_fallback_gun( curw );
+			if ( isdefined( fb ) ) self switchtoweapon( fb );
+		}
 		in_cone = ( h.kind == "sentry" && getConeDot( self.origin, h.ent.origin, h.angles ) > 0.25 ) ||
 		          ( h.kind == "ims" && d <= 260 ) ||
 		          ( is_mine && d <= 210 );
@@ -2510,12 +2562,15 @@ ks_hazard_start( now )
 	a.stage = 0;
 	a.h = h;
 	a.mode = mode;
-	a.aim_pt = aim_pt;
-	if ( mode == "emp" ) a.aim_pt = aim_pt + ( 0, 0, int( d * 0.08 ) );
+	if ( mode == "evade" ) a.aim_pt = undefined;
+	else if ( mode == "emp" ) a.aim_pt = aim_pt + ( 0, 0, int( d * 0.08 ) );
+	else a.aim_pt = aim_pt;
 	a.hp0 = self.health;
 	a.los_t = now;
 	if ( mode == "evade" || ( h.kind == "ims" && d < 220 ) )
 		a.move_pt = self ks_hazard_evade_pt( h );
+	else if ( mode == "shoot" && is_mine && d <= 220 )
+		a.move_pt = self.origin;
 	return a;
 }
 
@@ -2537,7 +2592,16 @@ ks_hazard_step( a, now )
 
 	if ( !getdvarint( "bots_play_target_other" ) ) return true;
 	if ( !ks_hazard_alive( a.h ) ) return true;
-	if ( self sc_has_enemy_in_view() ) return true;
+	if ( self sc_has_enemy_in_view() )
+	{
+		self.ks_haz_cd = now + 2000;
+		return true;
+	}
+	if ( a.h.kind != "sentry" && self sc_hurt_since( a.t0, a.hp0 ) )
+	{
+		self.ks_haz_cd = now + 2000;
+		return true;
+	}
 
 	dt = now - a.t0;
 	if ( dt > 4500 )
@@ -2549,7 +2613,8 @@ ks_hazard_step( a, now )
 	aim_pt = ks_hazard_aim_pt( a.h );
 	if ( !isdefined( aim_pt ) ) return true;
 	d = distance( self geteye(), aim_pt );
-	if ( a.mode == "emp" ) a.aim_pt = aim_pt + ( 0, 0, int( d * 0.08 ) );
+	if ( a.mode == "evade" ) a.aim_pt = undefined;
+	else if ( a.mode == "emp" ) a.aim_pt = aim_pt + ( 0, 0, int( d * 0.08 ) );
 	else a.aim_pt = aim_pt;
 
 	if ( self ks_hazard_los( a.h, aim_pt ) ) a.los_t = now;
@@ -2586,10 +2651,16 @@ ks_hazard_step( a, now )
 		if ( self.health < a.hp0 - 35 )
 		{
 			a.mode = "evade";
+			a.aim_pt = undefined;
 			if ( isdefined( a.held_key ) )
 			{
 				self maps\mp\bots\_bot_engine::engine_brain_key( "-" + a.held_key );
 				a.held_key = undefined;
+			}
+			if ( isdefined( a.held_ads ) && a.held_ads )
+			{
+				self maps\mp\bots\_bot_engine::engine_brain_key( "-ads" );
+				a.held_ads = undefined;
 			}
 		}
 	}
@@ -2649,27 +2720,93 @@ ks_hazard_step( a, now )
 			self maps\mp\bots\_bot_engine::engine_brain_key( "-" + a.held_key );
 			a.held_key = undefined;
 		}
+		if ( isdefined( a.held_ads ) && a.held_ads )
+		{
+			self maps\mp\bots\_bot_engine::engine_brain_key( "-ads" );
+			a.held_ads = undefined;
+		}
 		a.mode = "evade";
+		a.aim_pt = undefined;
 		a.move_pt = self ks_hazard_evade_pt( a.h );
 		return false;
 	}
 	curw = self getcurrentweapon();
-	if ( curw == "none" || issubstr( curw, "riotshield" ) || self getweaponammoclip( curw ) <= 0 || !getdvarint( "bots_play_fire" ) )
+	if ( curw == "none" || issubstr( curw, "riotshield" ) || self getweaponammoclip( curw ) <= 0 ||
+	     !getdvarint( "bots_play_fire" ) || !self ks_hazard_weapon_ok( curw, aim_pt, d ) )
 	{
+		if ( isdefined( a.held_key ) )
+		{
+			self maps\mp\bots\_bot_engine::engine_brain_key( "-" + a.held_key );
+			a.held_key = undefined;
+		}
+		if ( isdefined( a.held_ads ) && a.held_ads )
+		{
+			self maps\mp\bots\_bot_engine::engine_brain_key( "-ads" );
+			a.held_ads = undefined;
+		}
+		if ( ks_hazard_is_mine( a.h.kind ) && d <= 210 )
+		{
+			a.mode = "evade";
+			a.aim_pt = undefined;
+			a.move_pt = self ks_hazard_evade_pt( a.h );
+			return false;
+		}
 		self.ks_haz_cd = now + 800;
 		return true;
 	}
 
 	if ( a.h.kind == "ims" && d < 220 && !isdefined( a.move_pt ) )
 		a.move_pt = self ks_hazard_evade_pt( a.h );
+	else if ( ks_hazard_is_mine( a.h.kind ) )
+	{
+		if ( d <= 220 )
+		{
+			if ( !isdefined( a.move_pt ) ) a.move_pt = self.origin;
+		}
+		else if ( isdefined( a.move_pt ) )
+		{
+			a.move_pt = undefined;
+		}
+	}
 
-	want_ads = getdvarint( "bots_play_ads" ) && d > 180 && !issubstr( curw, "_akimbo" ) && weaponclass( curw ) != "spread";
+	want_ads = getdvarint( "bots_play_ads" ) && ( d > 180 || ks_hazard_is_small( a.h.kind ) ) && !issubstr( curw, "_akimbo" ) && weaponclass( curw ) != "spread";
 	if ( want_ads && !( isdefined( a.held_ads ) && a.held_ads ) && dot > 0.85 )
 	{
 		self maps\mp\bots\_bot_engine::engine_brain_key( "+ads" );
 		a.held_ads = true;
 	}
-	if ( dot > 0.94 )
+	if ( ks_hazard_is_small( a.h.kind ) )
+	{
+		lined_up = ( dot > 0.995 ) && ( !want_ads || self playerads() >= 0.80 );
+		if ( lined_up )
+		{
+			if ( !isdefined( a.burst_t0 ) ) a.burst_t0 = now;
+			cycle_ms = ( now - a.burst_t0 ) % 220;
+			if ( cycle_ms < 120 )
+			{
+				if ( !( isdefined( a.held_key ) && a.held_key == "fire" ) )
+				{
+					self maps\mp\bots\_bot_engine::engine_brain_key( "+fire" );
+					a.held_key = "fire";
+				}
+			}
+			else if ( isdefined( a.held_key ) && a.held_key == "fire" )
+			{
+				self maps\mp\bots\_bot_engine::engine_brain_key( "-fire" );
+				a.held_key = undefined;
+			}
+		}
+		else
+		{
+			a.burst_t0 = undefined;
+			if ( isdefined( a.held_key ) && a.held_key == "fire" )
+			{
+				self maps\mp\bots\_bot_engine::engine_brain_key( "-fire" );
+				a.held_key = undefined;
+			}
+		}
+	}
+	else if ( dot > 0.94 )
 	{
 		if ( !( isdefined( a.held_key ) && a.held_key == "fire" ) )
 		{
@@ -4373,10 +4510,18 @@ t2d_exec_secondary_swap( reason, now )
     cur_wc = maps\mp\_utility::getweaponclass( curw );
     if ( reason == 6 || cur_wc == "weapon_projectile" || t2d_is_offensive_launcher( curw ) )
     {
-        // Close-rush / launcher bailout: clear swap_from/swap_to so out-of-combat swap-back never bounces back to a launcher.
+        // Close-rush / launcher bailout: clear swap_from/swap_to so out-of-combat swap-back never bounces back to a launcher,
+        // and finalize offensive launcher draw state + split cooldown cleanly.
+        fired = isdefined( self.bot_ol_ammo0 ) && self getammocount( curw ) < self.bot_ol_ammo0;
+        tempo = t2d_launcher_tempo();
         self.bot_swap_from = undefined;
         self.bot_swap_to = undefined;
+        self.bot_ol_ammo0 = undefined;
+        self.bot_ol_draw_t = undefined;
+        self.bot_ol_predraw = undefined;
+        self.bot_ol_predraw_contact = undefined;
         self.bot_ol_t = now;
+        self.bot_ol_cd_until = now + t2d_ol_cooldown_ms( tempo, fired );
     }
     else
     {
@@ -4400,9 +4545,253 @@ t2d_is_ub_gl( w )
            ( issubstr( w, "_gl" ) || issubstr( w, "_gp25" ) || issubstr( w, "_m320" ) );
 }
 
+t2d_is_hardcore()
+{
+    return ( isdefined( level.hardcoremode ) && level.hardcoremode ) || getdvarint( "scr_hardcore" ) == 1;
+}
+
+/* Effective offensive launcher & underbarrel GL tempo (0=off, 1=low, 2=normal, 3=heavy).
+   Legacy bots_offensive_launcher_play == 0 forces effective tempo 0. Never gates Masterkey shotguns. */
+t2d_launcher_tempo()
+{
+    if ( getdvar( "bots_offensive_launcher_play" ) != "" && getdvarint( "bots_offensive_launcher_play" ) <= 0 )
+        return 0;
+    if ( getdvar( "bots_launcher_tempo" ) == "" )
+        return 2;
+    t = getdvarint( "bots_launcher_tempo" );
+    if ( t < 0 ) return 0;
+    if ( t > 3 ) return 3;
+    return t;
+}
+
+t2d_ol_tempo_mult( tempo )
+{
+    if ( tempo <= 0 ) return 0.0;
+    if ( tempo == 1 ) return 0.5;
+    if ( tempo == 2 ) return 1.0;
+    return 1.6;
+}
+
+t2d_ol_cooldown_ms( tempo, fired )
+{
+    if ( fired )
+    {
+        if ( tempo <= 1 ) return 6000;
+        if ( tempo == 2 ) return 3000;
+        return 1800;
+    }
+    if ( tempo <= 1 ) return 2000;
+    if ( tempo == 2 ) return 1200;
+    return 800;
+}
+
+/* Per-weapon safe draw/stow bands with Hardcore 30 HP safety floor (>= 280 u draw, < 260 u stow). */
+t2d_launcher_bands( w, hc )
+{
+    b = spawnstruct();
+    if ( t2d_is_ub_gl( w ) )
+    {
+        b.min_d = 250;
+        b.max_d = 1100;
+        b.stow_d = 210;
+    }
+    else if ( isdefined( w ) && w == "m320_mp" )
+    {
+        b.min_d = 250;
+        b.max_d = 950;
+        b.stow_d = 210;
+    }
+    else if ( isdefined( w ) && w == "xm25_mp" )
+    {
+        b.min_d = 260;
+        b.max_d = 1400;
+        b.stow_d = 210;
+    }
+    else
+    {
+        // RPG-7 / SMAW
+        b.min_d = 280;
+        b.max_d = 1500;
+        b.stow_d = 240;
+    }
+    if ( isdefined( hc ) && hc )
+    {
+        if ( b.min_d < 280 ) b.min_d = 280;
+        if ( b.stow_d < 260 ) b.stow_d = 260;
+    }
+    return b;
+}
+
+t2d_enemy_aircraft_active()
+{
+    if ( isdefined( level.chopper ) && self sc_is_enemy_ent( level.chopper ) ) return true;
+    if ( isdefined( level.ac130inuse ) && level.ac130inuse &&
+         isdefined( level.ac130player ) && self sc_is_enemy_ent( level.ac130player ) )
+        return true;
+    if ( self sc_any_enemy_in( level.littlebirds ) ) return true;
+    if ( isdefined( level.remote_mortar ) && self sc_is_enemy_ent( level.remote_mortar ) ) return true;
+    if ( self sc_any_enemy_in( level.remote_uav ) ) return true;
+    if ( isdefined( level.teambased ) && level.teambased )
+    {
+        if ( isdefined( level.otherteam ) && isdefined( level.otherteam[ self.team ] ) )
+        {
+            et = level.otherteam[ self.team ];
+            if ( isdefined( level.activecounteruavs ) && isdefined( level.activecounteruavs[ et ] ) && level.activecounteruavs[ et ] > 0 ) return true;
+            if ( isdefined( level.activeuavs ) && isdefined( level.activeuavs[ et ] ) && level.activeuavs[ et ] > 0 ) return true;
+        }
+        return false;
+    }
+    if ( isdefined( level.uavmodels ) )
+    {
+        keys = getarraykeys( level.uavmodels );
+        for ( i = 0; i < keys.size; i++ )
+        {
+            u = level.uavmodels[ keys[ i ] ];
+            if ( isdefined( u ) && self sc_is_enemy_ent( u ) ) return true;
+        }
+    }
+    return false;
+}
+
+/* True when bot is within [min_d, max_d] of an actively contested or enemy/neutral objective.
+   Strictly excludes uncontested friendly-owned flags/sites so bots never pre-draw walking past safe friendly caps. */
+t2d_near_hot_objective( min_d, max_d )
+{
+    min_d2 = min_d * min_d;
+    max_d2 = max_d * max_d;
+    if ( isdefined( level.flags ) )
+    {
+        for ( i = 0; i < level.flags.size; i++ )
+        {
+            f = level.flags[ i ];
+            if ( !isdefined( f ) || !isdefined( f.origin ) ) continue;
+            if ( isdefined( f.useobj ) && isdefined( self.team ) &&
+                 isdefined( f.useobj.ownerteam ) && f.useobj.ownerteam == self.team )
+            {
+                contested = ( isdefined( f.useobj.claimteam ) && f.useobj.claimteam != "none" && f.useobj.claimteam != self.team ) ||
+                            ( isdefined( f.useobj.curprogress ) && f.useobj.curprogress > 0 );
+                if ( !contested ) continue;
+            }
+            d2 = distancesquared( self.origin, f.origin );
+            if ( d2 >= min_d2 && d2 <= max_d2 ) return true;
+        }
+    }
+    if ( isdefined( level.bombzones ) )
+    {
+        bz_keys = getarraykeys( level.bombzones );
+        for ( i = 0; i < bz_keys.size; i++ )
+        {
+            bz = level.bombzones[ bz_keys[ i ] ];
+            if ( !isdefined( bz ) || !isdefined( bz.curorigin ) ) continue;
+            if ( isdefined( self.team ) && isdefined( bz.ownerteam ) && bz.ownerteam == self.team )
+            {
+                hot_site = ( isdefined( bz.bombplanted ) && bz.bombplanted ) ||
+                           ( isdefined( level.bombplanted ) && level.bombplanted ) ||
+                           ( isdefined( bz.claimteam ) && bz.claimteam != "none" && bz.claimteam != self.team ) ||
+                           ( isdefined( bz.curprogress ) && bz.curprogress > 0 );
+                if ( !hot_site ) continue;
+            }
+            d2 = distancesquared( self.origin, bz.curorigin );
+            if ( d2 >= min_d2 && d2 <= max_d2 ) return true;
+        }
+    }
+    if ( isdefined( level.radioobject ) && isdefined( level.radioobject.curorigin ) )
+    {
+        ro = level.radioobject;
+        skip_ro = false;
+        if ( isdefined( self.team ) && isdefined( ro.ownerteam ) && ro.ownerteam == self.team )
+        {
+            contested = ( isdefined( ro.claimteam ) && ro.claimteam != "none" && ro.claimteam != self.team ) ||
+                        ( isdefined( ro.curprogress ) && ro.curprogress > 0 );
+            if ( !contested ) skip_ro = true;
+        }
+        if ( !skip_ro )
+        {
+            d2 = distancesquared( self.origin, ro.curorigin );
+            if ( d2 >= min_d2 && d2 <= max_d2 ) return true;
+        }
+    }
+    if ( isdefined( level.grnd_zone ) && isdefined( level.grnd_zone.origin ) )
+    {
+        d2 = distancesquared( self.origin, level.grnd_zone.origin );
+        if ( d2 >= min_d2 && d2 <= max_d2 ) return true;
+    }
+    if ( isdefined( level.sabbomb ) && isdefined( level.sabbomb.curorigin ) )
+    {
+        friendly_carry = isdefined( level.sabbomb.carrier ) && isdefined( self.team ) &&
+                         isdefined( level.sabbomb.carrier.team ) && level.sabbomb.carrier.team == self.team;
+        if ( !friendly_carry )
+        {
+            d2 = distancesquared( self.origin, level.sabbomb.curorigin );
+            if ( d2 >= min_d2 && d2 <= max_d2 ) return true;
+        }
+    }
+    if ( isdefined( level.arenaflag ) && isdefined( level.arenaflag.curorigin ) )
+    {
+        af = level.arenaflag;
+        skip_af = false;
+        if ( isdefined( self.team ) && isdefined( af.ownerteam ) && af.ownerteam == self.team )
+        {
+            contested = ( isdefined( af.claimteam ) && af.claimteam != "none" && af.claimteam != self.team ) ||
+                        ( isdefined( af.curprogress ) && af.curprogress > 0 );
+            if ( !contested ) skip_af = true;
+        }
+        if ( !skip_af )
+        {
+            d2 = distancesquared( self.origin, af.curorigin );
+            if ( d2 >= min_d2 && d2 <= max_d2 ) return true;
+        }
+    }
+    return false;
+}
+
+/* Shared responsive draw roll for offensive launchers and underbarrel GLs. */
+t2d_ol_calc_rate( la, tgt, tempo )
+{
+    tgt_w = tgt getcurrentweapon();
+    vs_shield = isdefined( tgt_w ) && issubstr( tgt_w, "riotshield" );
+    is_cluster = self t2d_ol_enemy_cluster( tgt, 260 ) >= 2;
+    near_obj = maps\mp\bots\_bot_episode::equip_near_objective( tgt.origin, 260 );
+    is_dug_in = lengthsquared( tgt getvelocity() ) < 55 * 55;
+
+    if ( vs_shield || is_cluster ) rate = 0.90;
+    else if ( near_obj ) rate = 0.85;
+    else if ( is_dug_in ) rate = 0.65;
+    else rate = 0.45;
+
+    if ( getdvarint( "bots_skill_sheet" ) >= 1 )
+    {
+        prof = self maps\mp\bots\_bot_difficulty::diff_profile();
+        rate *= maps\mp\bots\_bot_difficulty::diff_curve3( prof.habits, 0.35, 1.0, 1.35 );
+    }
+
+    arch = self maps\mp\bots\_bot_personality::BotPersonality();
+    if ( arch == "demolitionist" ) rate += 0.25;
+    else if ( arch == "heavy" || arch == "rambo" || arch == "gremlin" ) rate += 0.15;
+    else if ( arch == "bot" ) rate *= 0.35;
+
+    rate *= t2d_ol_tempo_mult( tempo );
+
+    // SMAW acts like RPG in respawn modes; in limited-life modes (S&D / finite lives),
+    // apply conservative discipline on casual single-moving-enemy pokes while firing freely on high-value targets.
+    if ( isdefined( la ) && la == "iw5_smaw_mp" && !vs_shield && !is_cluster && !is_dug_in && !near_obj )
+    {
+        limited_life = ( isdefined( level.gametype ) && level.gametype == "sd" ) || maps\mp\_utility::getgametypenumlives() > 0;
+        if ( limited_life )
+        {
+            if ( self t2d_enemy_aircraft_active() ) rate *= 0.40;
+            else rate *= 0.55;
+        }
+    }
+
+    if ( rate < 0.05 ) rate = 0.05;
+    if ( rate > 0.95 ) rate = 0.95;
+    return rate;
+}
+
 /* Opportunistic underbarrel alt-fire:
-   - _shotgun: switch in at <=320 u with live target; return to main rifle when empty, >480 u, or quiet >1.5 s.
-   - _gl/_gp25/_m320: switch in at 380..1100 u (Hardcore-FF safe 240 u); return when empty, <320 u, or quiet >1.5 s.
+   - _shotgun: switch in at <=320 u with live target; return when empty, >480 u, or quiet >1.5 s (NEVER gated by bots_launcher_tempo).
+   - _gl/_gp25/_m320: gated by bots_launcher_tempo; draw 250..1100 u (280..1100 HC), stow <210 u (<260 HC), Hardcore-FF safe 240 u.
    Never touches hybrid optics. */
 t2d_underbarrel_step( now, tgt_ent )
 {
@@ -4433,16 +4822,56 @@ t2d_underbarrel_step( now, tgt_ent )
         if ( isdefined( tgt ) ) self.bot_ub_seen_t = now;
         if ( !isdefined( self.bot_ub_seen_t ) ) self.bot_ub_seen_t = now;
 
-        want_back = ( self getammocount( curw ) <= 0 ) || ( now - self.bot_ub_seen_t >= 1500 );
-        if ( !want_back && isdefined( tgt ) )
+        ammo = self getammocount( curw );
+        if ( is_sg )
         {
-            d2 = distancesquared( self.origin, tgt.origin );
-            if ( is_sg && d2 > 480 * 480 ) want_back = true;
-            if ( is_gl && d2 < 320 * 320 ) want_back = true;
+            want_back = ( ammo <= 0 ) || ( now - self.bot_ub_seen_t >= 1500 );
+            if ( !want_back && isdefined( tgt ) && distancesquared( self.origin, tgt.origin ) > 480 * 480 )
+                want_back = true;
+            if ( want_back && self hasweapon( altw ) )
+            {
+                self.bot_ub_t = now;
+                self switchtoweapon( altw );
+                return true;
+            }
+            return false;
+        }
+
+        // Underbarrel GL stow & follow-up retention
+        tempo = t2d_launcher_tempo();
+        if ( !isdefined( self.bot_ub_ammo0 ) ) self.bot_ub_ammo0 = ammo;
+        fired = ( ammo < self.bot_ub_ammo0 );
+        b = t2d_launcher_bands( curw, t2d_is_hardcore() );
+
+        want_back = ( tempo <= 0 ) || ( ammo <= 0 ) || ( now - self.bot_ub_seen_t >= 1500 );
+        if ( !want_back && isdefined( tgt ) && distancesquared( self.origin, tgt.origin ) < b.stow_d * b.stow_d )
+            want_back = true;
+        if ( !want_back && fired )
+        {
+            keep = false;
+            if ( isdefined( tgt ) )
+            {
+                d2 = distancesquared( self.origin, tgt.origin );
+                if ( d2 >= b.min_d * b.min_d && d2 <= b.max_d * b.max_d && self ride_ff_safe( tgt.origin, 240 ) )
+                {
+                    if ( tempo >= 3 ) keep = true;
+                    else if ( tempo >= 2 )
+                    {
+                        tgt_w = tgt getcurrentweapon();
+                        if ( ( isdefined( tgt_w ) && issubstr( tgt_w, "riotshield" ) ) ||
+                             self t2d_ol_enemy_cluster( tgt, 260 ) >= 2 ||
+                             lengthsquared( tgt getvelocity() ) < 55 * 55 )
+                            keep = true;
+                    }
+                }
+            }
+            if ( !keep ) want_back = true;
         }
         if ( want_back && self hasweapon( altw ) )
         {
             self.bot_ub_t = now;
+            self.bot_ub_cd_until = now + t2d_ol_cooldown_ms( tempo, fired );
+            self.bot_ub_ammo0 = undefined;
             self switchtoweapon( altw );
             return true;
         }
@@ -4451,25 +4880,24 @@ t2d_underbarrel_step( now, tgt_ent )
 
     // Currently holding main rifle -> opportunistically engage underbarrel if ammo & target fit.
     if ( !isdefined( tgt ) ) return false;
-    if ( isdefined( self.bot_ub_t ) && now - self.bot_ub_t < 2500 ) return false;
     if ( !self hasweapon( altw ) || self getammocount( altw ) <= 0 ) return false;
-
-    // Difficulty v3.2 Sec 5.1 #9: scale underbarrel alt-fire adoption via curve3(habits) when bots_skill_sheet >= 1.
-    if ( getdvarint( "bots_skill_sheet" ) >= 1 )
-    {
-        if ( !isdefined( self.bot_ub_roll_t ) || now - self.bot_ub_roll_t >= 1500 )
-        {
-            self.bot_ub_roll_t = now;
-            prof = self maps\mp\bots\_bot_difficulty::diff_profile();
-            ub_rate = maps\mp\bots\_bot_difficulty::diff_clamp( maps\mp\bots\_bot_difficulty::diff_curve3( prof.habits, 0.10, 0.55, 0.92 ), 0.05, 1.0 );
-            self.bot_ub_roll_ok = ( randomfloat( 1.0 ) < ub_rate );
-        }
-        if ( !self.bot_ub_roll_ok ) return false;
-    }
 
     d2 = distancesquared( self.origin, tgt.origin );
     if ( t2d_is_ub_shotgun( altw ) )
     {
+        // Underbarrel Masterkey shotgun: untouched by bots_launcher_tempo!
+        if ( isdefined( self.bot_ub_t ) && now - self.bot_ub_t < 2500 ) return false;
+        if ( getdvarint( "bots_skill_sheet" ) >= 1 )
+        {
+            if ( !isdefined( self.bot_ub_roll_t ) || now - self.bot_ub_roll_t >= 1500 )
+            {
+                self.bot_ub_roll_t = now;
+                prof = self maps\mp\bots\_bot_difficulty::diff_profile();
+                ub_rate = maps\mp\bots\_bot_difficulty::diff_clamp( maps\mp\bots\_bot_difficulty::diff_curve3( prof.habits, 0.10, 0.55, 0.92 ), 0.05, 1.0 );
+                self.bot_ub_roll_ok = ( randomfloat( 1.0 ) < ub_rate );
+            }
+            if ( !self.bot_ub_roll_ok ) return false;
+        }
         if ( d2 <= 320 * 320 )
         {
             self.bot_ub_t = now;
@@ -4479,15 +4907,29 @@ t2d_underbarrel_step( now, tgt_ent )
         }
         return false;
     }
+
     if ( t2d_is_ub_gl( altw ) )
     {
-        if ( d2 >= 380 * 380 && d2 <= 1100 * 1100 && self ride_ff_safe( tgt.origin, 240 ) )
+        tempo = t2d_launcher_tempo();
+        if ( tempo <= 0 ) return false;
+        if ( isdefined( self.bot_ub_cd_until ) && now < self.bot_ub_cd_until ) return false;
+        b = t2d_launcher_bands( altw, t2d_is_hardcore() );
+        if ( d2 < b.min_d * b.min_d || d2 > b.max_d * b.max_d ) return false;
+        if ( !self ride_ff_safe( tgt.origin, 240 ) ) return false;
+
+        if ( !isdefined( self.bot_ub_roll_t ) || now - self.bot_ub_roll_t >= 700 )
         {
-            self.bot_ub_t = now;
-            self.bot_ub_seen_t = now;
-            self switchtoweapon( altw );
-            return true;
+            self.bot_ub_roll_t = now;
+            ub_rate = self t2d_ol_calc_rate( altw, tgt, tempo );
+            self.bot_ub_roll_ok = ( randomfloat( 1.0 ) < ub_rate );
         }
+        if ( !self.bot_ub_roll_ok ) return false;
+
+        self.bot_ub_t = now;
+        self.bot_ub_seen_t = now;
+        self.bot_ub_ammo0 = self getammocount( altw );
+        self switchtoweapon( altw );
+        return true;
     }
     return false;
 }
@@ -4533,19 +4975,27 @@ t2d_ol_enemy_cluster( tgt, rad )
     return cnt;
 }
 
-/* Tactical offensive launcher draw & stow (bots_offensive_launcher_play >= 1, OFF by default):
-   Draws RPG/SMAW/M320/XM25 in safe mid-range bands against clusters, riot shields, contested objectives,
-   or dug-in enemies (Hardcore-FF safe >=240 u), then stows back cleanly after firing, on close rush (<300 u),
-   or on target loss/timeout. Never touches Gun Game, Infected, or One in the Chamber. */
-t2d_offensive_launcher_step( now, tgt_ent )
+/* Tactical offensive launcher draw, smart cover pre-draw & stow (controlled by bots_launcher_tempo 0..3):
+   Draws RPG/SMAW/M320/XM25 in per-weapon safe bands (Hardcore 30 HP floor >=280 u draw / <260 u stow,
+   Hardcore-FF safe >=240 u), pre-draws on 3 honest cues when tempo >= 2, retains follow-ups on tempo >= 2,
+   and stows with split post-shot vs abort cooldowns. Never touches Gun Game, Infected, or One in the Chamber. */
+t2d_offensive_launcher_step( now, tgt_ent, hot_room )
 {
-    if ( getdvarint( "bots_offensive_launcher_play" ) < 1 ) return false;
+    if ( !isdefined( hot_room ) ) hot_room = false;
     if ( isdefined( self.bot_brain_act ) ) return false;
     if ( isdefined( level.gametype ) && ( level.gametype == "gun" || level.gametype == "infect" || level.gametype == "oic" ) ) return false;
+
+    if ( isdefined( self.bot_ol_hp_prev ) && self.health < self.bot_ol_hp_prev )
+        self.bot_ol_hurt_t = now;
+    self.bot_ol_hp_prev = self.health;
 
     curw = self getcurrentweapon();
     if ( !isdefined( curw ) || curw == "" || curw == "none" ) return false;
     if ( maps\mp\_utility::iskillstreakweapon( curw ) || issubstr( curw, "riotshield" ) || issubstr( curw, "alt_" ) ) return false;
+
+    tempo = t2d_launcher_tempo();
+    holding_la = t2d_is_offensive_launcher( curw );
+    if ( tempo <= 0 && !holding_la ) return false;
 
     tgt = undefined;
     if ( isdefined( tgt_ent ) && tgt_ent >= 0 && isdefined( level.players ) )
@@ -4556,44 +5006,80 @@ t2d_offensive_launcher_step( now, tgt_ent )
             if ( isdefined( p ) && p getentitynumber() == tgt_ent && isalive( p ) ) { tgt = p; break; }
         }
     }
+    if ( isdefined( tgt ) )
+    {
+        self.bot_ol_last_tgt_pt = tgt.origin;
+        self.bot_ol_last_tgt_t = now;
+    }
+
+    hc = t2d_is_hardcore();
 
     // Currently holding an offensive launcher -> decide whether to stow back to primary.
-    if ( t2d_is_offensive_launcher( curw ) )
+    if ( holding_la )
     {
-        if ( isdefined( tgt ) ) self.bot_ol_seen_t = now;
+        if ( isdefined( tgt ) )
+        {
+            self.bot_ol_seen_t = now;
+            self.bot_ol_predraw = false;
+        }
         if ( !isdefined( self.bot_ol_seen_t ) ) self.bot_ol_seen_t = now;
         if ( !isdefined( self.bot_ol_draw_t ) ) self.bot_ol_draw_t = now;
         ammo = self getammocount( curw );
         if ( !isdefined( self.bot_ol_ammo0 ) ) self.bot_ol_ammo0 = ammo;
+        fired = ( ammo < self.bot_ol_ammo0 );
+        b = t2d_launcher_bands( curw, hc );
 
         want_back = false;
-        if ( ammo <= 0 ) want_back = true;
-        else if ( isdefined( tgt ) && distancesquared( self.origin, tgt.origin ) < 300 * 300 ) want_back = true;
+        if ( tempo <= 0 || ammo <= 0 ) want_back = true;
+        else if ( isdefined( tgt ) && distancesquared( self.origin, tgt.origin ) < b.stow_d * b.stow_d ) want_back = true;
         else if ( curw == "xm25_mp" )
         {
             if ( self getweaponammoclip( curw ) <= 0 ) want_back = true;
-            else if ( ammo < self.bot_ol_ammo0 && now - self.bot_ol_seen_t >= 1500 ) want_back = true;
+            else if ( fired && now - self.bot_ol_seen_t >= 1500 ) want_back = true;
         }
-        else if ( ammo < self.bot_ol_ammo0 )
+        else if ( fired )
         {
             keep = false;
             if ( isdefined( tgt ) )
             {
                 d2 = distancesquared( self.origin, tgt.origin );
-                max_r2 = 1400 * 1400;
-                if ( curw == "m320_mp" ) max_r2 = 750 * 750;
-                if ( d2 >= 360 * 360 && d2 <= max_r2 && self ride_ff_safe( tgt.origin, 240 ) )
+                if ( d2 >= b.min_d * b.min_d && d2 <= b.max_d * b.max_d && self ride_ff_safe( tgt.origin, 240 ) )
                 {
-                    tgt_w = tgt getcurrentweapon();
-                    if ( ( isdefined( tgt_w ) && issubstr( tgt_w, "riotshield" ) ) || self t2d_ol_enemy_cluster( tgt, 220 ) >= 2 )
-                        keep = true;
+                    if ( tempo >= 3 ) keep = true;
+                    else if ( tempo >= 2 )
+                    {
+                        tgt_w = tgt getcurrentweapon();
+                        if ( ( isdefined( tgt_w ) && issubstr( tgt_w, "riotshield" ) ) ||
+                             self t2d_ol_enemy_cluster( tgt, 260 ) >= 2 ||
+                             lengthsquared( tgt getvelocity() ) < 55 * 55 )
+                            keep = true;
+                    }
                 }
             }
             if ( !keep ) want_back = true;
         }
 
-        if ( !want_back && ( now - self.bot_ol_seen_t >= 2000 || ( now - self.bot_ol_draw_t >= 5000 && ammo >= self.bot_ol_ammo0 ) ) )
-            want_back = true;
+        if ( !want_back )
+        {
+            if ( isdefined( self.bot_ol_predraw ) && self.bot_ol_predraw )
+            {
+                max_hold = 3500;
+                if ( isdefined( self.bot_ol_predraw_contact ) && self.bot_ol_predraw_contact ) max_hold = 2500;
+                max_hp = 100;
+                if ( isdefined( self.maxhealth ) && self.maxhealth > 0 ) max_hp = self.maxhealth;
+                else if ( hc ) max_hp = 30;
+                hf_pd = undefined;
+                if ( isdefined( self.pers ) ) hf_pd = self.pers[ "hit_from" ];
+                took_fire = ( isdefined( hf_pd ) && now - hf_pd[ 0 ] < 1000 ) ||
+                            ( isdefined( self.bot_ol_hurt_t ) && now - self.bot_ol_hurt_t < 1000 );
+                if ( now - self.bot_ol_draw_t >= max_hold || self.health * 100 < max_hp * 65 || took_fire )
+                    want_back = true;
+            }
+            else if ( now - self.bot_ol_seen_t >= 2500 || ( now - self.bot_ol_draw_t >= 5000 && !fired ) )
+            {
+                want_back = true;
+            }
+        }
 
         if ( want_back )
         {
@@ -4610,7 +5096,10 @@ t2d_offensive_launcher_step( now, tgt_ent )
                 self.bot_swap_to = undefined;
                 self.bot_ol_ammo0 = undefined;
                 self.bot_ol_draw_t = undefined;
+                self.bot_ol_predraw = undefined;
+                self.bot_ol_predraw_contact = undefined;
                 self.bot_ol_t = now;
+                self.bot_ol_cd_until = now + t2d_ol_cooldown_ms( tempo, fired );
                 self switchtoweapon( retw );
                 return true;
             }
@@ -4618,9 +5107,8 @@ t2d_offensive_launcher_step( now, tgt_ent )
         return false;
     }
 
-    // Currently holding primary -> opportunistically draw offensive launcher if ammo & target fit.
-    if ( !isdefined( tgt ) ) return false;
-    if ( isdefined( self.bot_ol_t ) && now - self.bot_ol_t < 4500 ) return false;
+    // Currently holding primary -> opportunistically draw or smart pre-draw offensive launcher.
+    if ( isdefined( self.bot_ol_cd_until ) && now < self.bot_ol_cd_until ) return false;
 
     la = undefined;
     prims = self getweaponslistprimaries();
@@ -4632,39 +5120,103 @@ t2d_offensive_launcher_step( now, tgt_ent )
     }
     if ( !isdefined( la ) ) return false;
 
-    d2 = distancesquared( self.origin, tgt.origin );
-    max_r2 = 1400 * 1400;
-    if ( la == "m320_mp" ) max_r2 = 750 * 750;
-    if ( d2 < 360 * 360 || d2 > max_r2 ) return false;
-    if ( !self ride_ff_safe( tgt.origin, 240 ) ) return false;
+    b = t2d_launcher_bands( la, hc );
 
-    if ( !isdefined( self.bot_ol_roll_t ) || now - self.bot_ol_roll_t >= 1500 )
+    // Live-target draw path
+    if ( isdefined( tgt ) )
+    {
+        d2 = distancesquared( self.origin, tgt.origin );
+        if ( d2 < b.min_d * b.min_d || d2 > b.max_d * b.max_d ) return false;
+        if ( !self ride_ff_safe( tgt.origin, 240 ) ) return false;
+
+        if ( !isdefined( self.bot_ol_roll_t ) || now - self.bot_ol_roll_t >= 700 )
+        {
+            self.bot_ol_roll_t = now;
+            rate = self t2d_ol_calc_rate( la, tgt, tempo );
+            self.bot_ol_roll_ok = ( randomfloat( 1.0 ) < rate );
+        }
+        if ( !self.bot_ol_roll_ok ) return false;
+
+        self.bot_swap_from = curw;
+        self.bot_swap_to = la;
+        self.bot_ol_ammo0 = self getammocount( la );
+        self.bot_ol_t = now;
+        self.bot_ol_draw_t = now;
+        self.bot_ol_seen_t = now;
+        self.bot_ol_predraw = false;
+        self.bot_ol_predraw_contact = false;
+        self switchtoweapon( la );
+        return true;
+    }
+
+    // Smart Middle-Ground Pre-Draw (tempo >= 2, !isdefined(tgt)):
+    // Hard guards: not first 6 s of life, no fire < 1.0 s, health >= 65% of maxhealth (Core 65 / Hardcore 20).
+    if ( tempo < 2 ) return false;
+    if ( !isdefined( self.bot_spawn_t ) || now - self.bot_spawn_t < 6000 ) return false;
+    max_hp_pre = 100;
+    if ( isdefined( self.maxhealth ) && self.maxhealth > 0 ) max_hp_pre = self.maxhealth;
+    else if ( hc ) max_hp_pre = 30;
+    if ( self.health * 100 < max_hp_pre * 65 ) return false;
+    hf = undefined;
+    if ( isdefined( self.pers ) ) hf = self.pers[ "hit_from" ];
+    if ( isdefined( hf ) && now - hf[ 0 ] < 1000 ) return false;
+    if ( isdefined( self.bot_ol_hurt_t ) && now - self.bot_ol_hurt_t < 1000 ) return false;
+
+    pre_min = b.min_d;
+    if ( pre_min < 260 ) pre_min = 260;
+
+    // Cue 1: recent-contact cover flush (<= 2.5 s ago, 260..1100 u)
+    cue1 = false;
+    if ( isdefined( self.bot_ol_last_tgt_t ) && now - self.bot_ol_last_tgt_t <= 2500 &&
+         isdefined( self.bot_ol_last_tgt_pt ) )
+    {
+        cd2 = distancesquared( self.origin, self.bot_ol_last_tgt_pt );
+        if ( cd2 >= pre_min * pre_min && cd2 <= 1100 * 1100 && self ride_ff_safe( self.bot_ol_last_tgt_pt, 240 ) )
+            cue1 = true;
+    }
+    // Cue 2: approaching contested or enemy-owned objective (260..750 u, strictly excludes safe friendly caps)
+    cue2 = !cue1 && self t2d_near_hot_objective( pre_min, 750 );
+    // Cue 3: hot room / imminent doorway breach from C++ body_state_v1[11]
+    cue3 = !cue1 && !cue2 && hot_room;
+
+    if ( !cue1 && !cue2 && !cue3 ) return false;
+
+    if ( !isdefined( self.bot_ol_roll_t ) || now - self.bot_ol_roll_t >= 700 )
     {
         self.bot_ol_roll_t = now;
-        rate = 0.45;
+        arch = self maps\mp\bots\_bot_personality::BotPersonality();
+        if ( cue1 ) prate = 0.65;
+        else if ( cue2 ) prate = 0.55;
+        else
+        {
+            // Cue 3 at normal tempo leans explosive/breacher archetypes; heavy tempo rolls eagerly across all carriers.
+            if ( tempo == 2 && arch != "demolitionist" && arch != "heavy" && arch != "rambo" && arch != "gremlin" )
+                prate = 0.20;
+            else
+                prate = 0.45;
+        }
         if ( getdvarint( "bots_skill_sheet" ) >= 1 )
         {
             prof = self maps\mp\bots\_bot_difficulty::diff_profile();
-            rate = maps\mp\bots\_bot_difficulty::diff_curve3( prof.habits, 0.12, 0.45, 0.78 );
+            prate *= maps\mp\bots\_bot_difficulty::diff_curve3( prof.habits, 0.35, 1.0, 1.35 );
         }
-        arch = self maps\mp\bots\_bot_personality::BotPersonality();
-        if ( arch == "demolitionist" ) rate += 0.25;
-        else if ( arch == "heavy" || arch == "rambo" ) rate += 0.12;
-        else if ( arch == "bot" ) rate *= 0.25;
+        if ( arch == "demolitionist" ) prate += 0.25;
+        else if ( arch == "heavy" || arch == "rambo" || arch == "gremlin" ) prate += 0.15;
+        else if ( arch == "bot" ) prate *= 0.35;
 
-        tgt_w = tgt getcurrentweapon();
-        vs_shield = isdefined( tgt_w ) && issubstr( tgt_w, "riotshield" );
-        is_cluster = self t2d_ol_enemy_cluster( tgt, 220 ) >= 2;
-        near_obj = maps\mp\bots\_bot_episode::equip_near_objective( tgt.origin, 260 );
-        is_dug_in = lengthsquared( tgt getvelocity() ) < 45 * 45;
-        if ( vs_shield || is_cluster ) rate += 0.20;
-        else if ( near_obj ) rate += 0.10;
-        else if ( is_dug_in ) rate *= 0.75;
-        else rate *= 0.40;
-
-        if ( rate < 0.04 ) rate = 0.04;
-        if ( rate > 0.92 ) rate = 0.92;
-        self.bot_ol_roll_ok = ( randomfloat( 1.0 ) < rate );
+        prate *= t2d_ol_tempo_mult( tempo );
+        if ( la == "iw5_smaw_mp" && cue3 )
+        {
+            limited_life = ( isdefined( level.gametype ) && level.gametype == "sd" ) || maps\mp\_utility::getgametypenumlives() > 0;
+            if ( limited_life )
+            {
+                if ( self t2d_enemy_aircraft_active() ) prate *= 0.40;
+                else prate *= 0.55;
+            }
+        }
+        if ( prate < 0.05 ) prate = 0.05;
+        if ( prate > 0.90 ) prate = 0.90;
+        self.bot_ol_roll_ok = ( randomfloat( 1.0 ) < prate );
     }
     if ( !self.bot_ol_roll_ok ) return false;
 
@@ -4674,6 +5226,8 @@ t2d_offensive_launcher_step( now, tgt_ent )
     self.bot_ol_t = now;
     self.bot_ol_draw_t = now;
     self.bot_ol_seen_t = now;
+    self.bot_ol_predraw = true;
+    self.bot_ol_predraw_contact = cue1;
     self switchtoweapon( la );
     return true;
 }

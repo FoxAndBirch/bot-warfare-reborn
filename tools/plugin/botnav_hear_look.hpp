@@ -61,8 +61,10 @@ constexpr float kLatchRadiusU = 120.0f;
 constexpr float kLatchLouderRatio = 1.35f;
 constexpr float kMinLookClearDistU = 48.0f;
 constexpr float kCoverEdgeMaxProbeU = 180.0f;
+constexpr float kCoverEdgeAltarProbeU = 140.0f;
 constexpr float kCoverEdgeAngleRad = 25.0f * (3.14159265358979323846f / 180.0f);
 constexpr float kCoverEdgeWideAngleRad = 45.0f * (3.14159265358979323846f / 180.0f);
+constexpr float kCoverEdgeAltarAngleRad = 65.0f * (3.14159265358979323846f / 180.0f);
 constexpr std::int32_t kStaleLostSightMs = 800;
 
 inline bool is_holder_archetype(std::uint8_t archetype) noexcept {
@@ -203,17 +205,28 @@ inline ResolveOut resolve_look_target(const V3& eye,
 #ifdef HEARLOOK_MUTANT_V2_NO_45DEG_COVER_EDGE
             const float angles[1] = {kCoverEdgeAngleRad};
             constexpr int n_rings = 1;
-#else
+#elif defined(HEARLOOK_MUTANT_V2_NARROW_ALTAR_EDGE)
             const float angles[2] = {kCoverEdgeAngleRad, kCoverEdgeWideAngleRad};
             constexpr int n_rings = 2;
+#else
+            const float angles[3] = {kCoverEdgeAngleRad, kCoverEdgeWideAngleRad, kCoverEdgeAltarAngleRad};
+            constexpr int n_rings = 3;
 #endif
             for (int r_idx = 0; r_idx < n_rings; ++r_idx) {
+                const bool altar_ring = (r_idx >= 2);
+                const float ring_probe_d = altar_ring
+                    ? ((flat_d < kCoverEdgeAltarProbeU) ? flat_d : kCoverEdgeAltarProbeU)
+                    : probe_d;
+                const float rscale = ring_probe_d / flat_d;
+                const float rpx = vx * rscale;
+                const float rpy = vy * rscale;
                 const float ca = std::cos(angles[r_idx]);
                 const float sa = std::sin(angles[r_idx]);
                 for (int k = 0; k < 2; ++k) {
                     const float s = signs[k] * sa;
-                    const V3 edge_pt{eye.x + (px * ca - py * s), eye.y + (px * s + py * ca), blurred_pos.z + eye_dz};
-                    if (dist3(eye, edge_pt) >= kMinLookClearDistU && is_clear_fn(eye, edge_pt)) {
+                    const V3 edge_pt{eye.x + (rpx * ca - rpy * s), eye.y + (rpx * s + rpy * ca), blurred_pos.z + eye_dz};
+                    if (dist3(eye, edge_pt) >= kMinLookClearDistU && is_clear_fn(eye, edge_pt) &&
+                        (!altar_ring || is_clear_fn(edge_pt, direct_pt))) {
                         out.ok = true;
                         out.kind = ResolveKind::kCoverEdge;
                         out.target = edge_pt;
@@ -230,13 +243,21 @@ inline ResolveOut resolve_look_target(const V3& eye,
     (void)fwd_y;
 #endif
 
-    // Case B -- Different zone: collect and sort candidate doorways by (score, eye_dist) BEFORE
+    // Case B -- Different zone: collect and sort candidate doorways by (score, -sound_dot, eye_dist) BEFORE
     // calling is_clear_fn() so the first clear exit terminates immediately (1 trace instead of 6-10).
     constexpr std::size_t kMaxLocalExits = 64u;
     std::array<PortalExit, kMaxLocalExits> exits{};
     const std::size_t n_ex = exit_slice_fn(bot_zone, exits.data(), kMaxLocalExits);
+    const float svx = blurred_pos.x - eye.x;
+    const float svy = blurred_pos.y - eye.y;
+    const float s_flat = std::sqrt(svx * svx + svy * svy);
+    const bool has_sound_dir = (s_flat > 1.0f);
+    const float sux = has_sound_dir ? (svx / s_flat) : 0.0f;
+    const float suy = has_sound_dir ? (svy / s_flat) : 0.0f;
+
     struct DoorCand {
         std::uint32_t score = 0xFFFFFFFFu;
+        float sound_dot = -2.0f;
         float pd = 1e30f;
         V3 pt{};
         std::uint8_t via = kNoZone;
@@ -258,22 +279,42 @@ inline ResolveOut resolve_look_target(const V3& eye,
         const V3 portal_pt{ex.center.x, ex.center.y, ex.center.z + eye_dz};
         const float pd = dist3(eye, portal_pt);
         if (pd < kMinLookClearDistU) continue;
-        cands[n_cand++] = DoorCand{score, pd, portal_pt, ex.to_zone};
+        float sdot = 0.0f;
+        if (has_sound_dir) {
+            const float dx = portal_pt.x - eye.x;
+            const float dy = portal_pt.y - eye.y;
+            const float dl = std::sqrt(dx * dx + dy * dy);
+            if (dl > 1.0f) sdot = (dx * sux + dy * suy) / dl;
+        }
+        cands[n_cand++] = DoorCand{score, sdot, pd, portal_pt, ex.to_zone};
     }
 
-    // Insertion-sort tiny candidate array (<= 64) by (score, eye_dist) ascending.
+    // Insertion-sort tiny candidate array (<= 64) by (score asc, sound_dot desc on tie, eye_dist asc).
     for (std::size_t i = 1u; i < n_cand; ++i) {
         const DoorCand key = cands[i];
         std::size_t j = i;
-        while (j > 0u && (key.score < cands[j - 1u].score ||
-                          (key.score == cands[j - 1u].score && key.pd < cands[j - 1u].pd))) {
-            cands[j] = cands[j - 1u];
+        while (j > 0u) {
+            const DoorCand& prev = cands[j - 1u];
+            const bool better =
+                (key.score < prev.score) ||
+                (key.score == prev.score &&
+                 (key.sound_dot > prev.sound_dot + 1e-4f ||
+                  (std::fabs(key.sound_dot - prev.sound_dot) <= 1e-4f && key.pd < prev.pd)));
+            if (!better) break;
+            cands[j] = prev;
             --j;
         }
         cands[j] = key;
     }
 
     for (std::size_t i = 0u; i < n_cand; ++i) {
+#ifndef HEARLOOK_MUTANT_V2_DOORWAY_180_FALLBACK
+        // Keep best walkable exit tier (score <= cands[0].score + 15 ds) eligible regardless of
+        // straight-line angle (L-hall safe), and reject slow secondary fallbacks pointing >90 deg away.
+        if (i > 0u && has_sound_dir && cands[i].score > cands[0].score + 20u && cands[i].sound_dot < 0.0f) {
+            continue;
+        }
+#endif
 #ifndef HEARLOOK_MUTANT_V2_NO_DOORWAY_SIGHT_CHECK
         if (!is_clear_fn(eye, cands[i].pt)) continue;
 #endif
@@ -283,6 +324,146 @@ inline ResolveOut resolve_look_target(const V3& eye,
         out.via_zone = cands[i].via;
         return out;
     }
+    return out;
+}
+
+// Silenced-fire / teammate-death Rev 2.1: pure zero-alloc close-ally threat sightline resolver.
+// Called when a teammate is hit/killed shoulder-to-shoulder (< 48 u) or < 120 u in the same zone
+// without a resolved bearing: scans exit_slice_fn(bot_zone) (max 3 clear-ray checks) for the
+// highest-exposure open doorway/portal entering bot_zone (walkable return path, clear from eye,
+// dist >= kMinLookClearDistU), falling back to a 180 u clear ray along the bot->victim radial
+// (or forward hemisphere) so shoulder-to-shoulder cues never collapse to kBlocked.
+constexpr float kCloseAllyFallbackRayU = 180.0f;
+
+template <class IsClearFn, class ExitSliceFn, class WalkTimeFn>
+inline ResolveOut resolve_close_ally_threat_sightline(const V3& eye,
+                                                      const V3& bot_origin,
+                                                      const V3& victim_pos,
+                                                      std::uint8_t bot_zone,
+                                                      IsClearFn&& is_clear_fn,
+                                                      ExitSliceFn&& exit_slice_fn,
+                                                      WalkTimeFn&& walk_time_fn,
+                                                      float fwd_x = 0.0f,
+                                                      float fwd_y = 0.0f) {
+    ResolveOut out{};
+    if (!finite(eye) || !finite(bot_origin) || !finite(victim_pos)) return out;
+
+    // Reference threat direction: bot->victim radial when >= 4 u, else bot facing, else +X.
+    float rx = victim_pos.x - eye.x;
+    float ry = victim_pos.y - eye.y;
+    const float rlen = std::sqrt(rx * rx + ry * ry);
+    bool has_ref_dir = false;
+    if (rlen >= 4.0f) {
+        rx /= rlen;
+        ry /= rlen;
+        has_ref_dir = true;
+    } else if (std::isfinite(fwd_x) && std::isfinite(fwd_y)) {
+        const float fl = std::sqrt(fwd_x * fwd_x + fwd_y * fwd_y);
+        if (fl > 1e-4f) {
+            rx = fwd_x / fl;
+            ry = fwd_y / fl;
+            has_ref_dir = true;
+        }
+    }
+    if (!has_ref_dir) {
+        rx = 1.0f;
+        ry = 0.0f;
+    }
+
+    // 1. Scan open portals entering bot_zone (max 3 clear-ray checks; walkable return path required).
+#ifndef HEARLOOK_MUTANT_CLOSE_ALLY_NO_PORTAL_SCAN
+    const float eye_dz = eye.z - bot_origin.z;
+    if (bot_zone != kNoZone) {
+        constexpr std::size_t kMaxLocalExits = 64u;
+        std::array<PortalExit, kMaxLocalExits> exits{};
+        const std::size_t n_ex = exit_slice_fn(bot_zone, exits.data(), kMaxLocalExits);
+
+        struct AllyDoorCand {
+            bool  return_walkable = false;
+            float exposure_score  = -1e30f;
+            float pd              = 0.0f;
+            V3    pt{};
+            std::uint8_t via      = kNoZone;
+        };
+        std::array<AllyDoorCand, kMaxLocalExits> cands{};
+        std::size_t n_cand = 0u;
+
+        for (std::size_t i = 0u; i < n_ex; ++i) {
+            const PortalExit& ex = exits[i];
+            if (ex.to_zone == kNoZone || ex.to_zone == bot_zone || !finite(ex.center)) continue;
+            const bool ret_walk = (walk_time_fn(ex.to_zone, bot_zone) != kWalkUnreachable);
+            const V3 portal_pt{ex.center.x, ex.center.y, ex.center.z + eye_dz};
+            const float pd = dist3(eye, portal_pt);
+            if (pd < kMinLookClearDistU) continue;
+            const float dx = portal_pt.x - eye.x;
+            const float dy = portal_pt.y - eye.y;
+            const float dl = std::sqrt(dx * dx + dy * dy);
+            const float align = (dl > 1.0f) ? ((dx * rx + dy * ry) / dl) : 0.0f;
+            const float dist_term = (pd < 450.0f ? pd : 450.0f) * 0.002f;
+            const float travel_pen = static_cast<float>(ex.travel_ds) * 0.02f;
+            const float score = (align * 1.5f) + dist_term - travel_pen;
+            cands[n_cand++] = AllyDoorCand{ret_walk, score, pd, portal_pt, ex.to_zone};
+        }
+
+        for (std::size_t i = 1u; i < n_cand; ++i) {
+            const AllyDoorCand key = cands[i];
+            std::size_t j = i;
+            while (j > 0u) {
+                const AllyDoorCand& prev = cands[j - 1u];
+                const bool better =
+                    (key.return_walkable && !prev.return_walkable) ||
+                    (key.return_walkable == prev.return_walkable &&
+                     (key.exposure_score > prev.exposure_score + 1e-4f ||
+                      (std::fabs(key.exposure_score - prev.exposure_score) <= 1e-4f && key.pd < prev.pd)));
+                if (!better) break;
+                cands[j] = prev;
+                --j;
+            }
+            cands[j] = key;
+        }
+
+        constexpr std::size_t kMaxSightChecks = 3u;
+        std::size_t checks = 0u;
+        for (std::size_t i = 0u; i < n_cand && checks < kMaxSightChecks; ++i) {
+            if (!cands[i].return_walkable) break;
+            ++checks;
+            if (!is_clear_fn(eye, cands[i].pt)) continue;
+            out.ok = true;
+            out.kind = ResolveKind::kDoorway;
+            out.target = cands[i].pt;
+            out.via_zone = cands[i].via;
+            return out;
+        }
+    }
+#else
+    (void)exit_slice_fn;
+    (void)walk_time_fn;
+#endif
+
+    // 2. Fallback: 180 u clear ray along bot->victim radial (or forward hemisphere).
+#ifndef HEARLOOK_MUTANT_CLOSE_ALLY_NO_RADIAL_FALLBACK
+    constexpr float kAngles[5] = {
+        0.0f,
+        kCoverEdgeWideAngleRad,
+        -kCoverEdgeWideAngleRad,
+        90.0f * (3.14159265358979323846f / 180.0f),
+        -90.0f * (3.14159265358979323846f / 180.0f),
+    };
+    for (int k = 0; k < 5; ++k) {
+        const float ca = std::cos(kAngles[k]);
+        const float sa = std::sin(kAngles[k]);
+        const float dx = rx * ca - ry * sa;
+        const float dy = rx * sa + ry * ca;
+        const V3 ray_pt{eye.x + dx * kCloseAllyFallbackRayU, eye.y + dy * kCloseAllyFallbackRayU, eye.z};
+        if (is_clear_fn(eye, ray_pt)) {
+            out.ok = true;
+            out.kind = ResolveKind::kDirect;
+            out.target = ray_pt;
+            out.via_zone = bot_zone;
+            return out;
+        }
+    }
+#endif
     return out;
 }
 
@@ -667,6 +848,9 @@ public:
         bool is_close_turn = false;
         bool want_sprint_drop = false;
         bool want_pre_ads = false;
+        bool same_zone = false;
+        bool adjacent_zone = false;
+        V3 raw_cue_pos{};
     };
 
     // Noise v2 Sec 3.3, 3.4, 3.5 combined step: doorway-smart full-segment resolution,
@@ -742,6 +926,12 @@ public:
             return (k == ResolveKind::kDoorway) || (k == ResolveKind::kCoverEdge);
 #endif
         };
+        const auto fill_zone_meta = [&](const ResolveOut& r, const V3& cue_raw_pt) noexcept {
+            out.same_zone = (q.heard_zone != kNoZone && q.heard_zone == in2.bot_zone);
+            out.adjacent_zone = (r.kind == ResolveKind::kDoorway && q.heard_zone != kNoZone &&
+                                 q.heard_zone != in2.bot_zone && r.via_zone == q.heard_zone);
+            out.raw_cue_pos = cue_raw_pt;
+        };
 
         // If look_free is false (brain look or stale lost_sight override), use close reaction window.
         if (!in.look_free || in2.lost_sight_active) {
@@ -764,6 +954,7 @@ public:
                     out.resolve_kind = r.kind;
                     out.target = r.target;
                     out.is_close_turn = (cl.active == 2u);
+                    fill_zone_meta(r, cl.pt);
                     const bool stationary = (in.vel.x * in.vel.x + in.vel.y * in.vel.y) < (kStandingUps * kStandingUps);
                     out.want_pre_ads = out.is_close_turn && resolve_allows_pre_ads(r.kind) &&
                                        effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
@@ -793,6 +984,7 @@ public:
             out.resolve_kind = r.kind;
             out.target = r.target;
             out.is_close_turn = want_turn;
+            fill_zone_meta(r, q.pos);
             const bool stationary = (in.vel.x * in.vel.x + in.vel.y * in.vel.y) < (kStandingUps * kStandingUps);
             out.want_pre_ads = want_turn && resolve_allows_pre_ads(r.kind) &&
                                effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);
@@ -818,6 +1010,7 @@ public:
         out.resolve_kind = r.kind;
         out.target = r.target;
         out.is_close_turn = loud_turn_ready;
+        fill_zone_meta(r, q.pos);
         const bool stationary = (in.vel.x * in.vel.x + in.vel.y * in.vel.y) < (kStandingUps * kStandingUps);
         out.want_pre_ads = loud_turn_ready && resolve_allows_pre_ads(r.kind) &&
                            effective_wants_pre_ads(in, in2.weapon_allows_ads, stationary);

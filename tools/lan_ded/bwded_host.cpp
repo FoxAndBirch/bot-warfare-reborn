@@ -11,12 +11,28 @@
 #include "bwded_host_core.hpp"
 #include "bwded_report.hpp"
 
+#include <psapi.h>
+
 #include <cstdio>
 #include <iostream>
 
 namespace {
 
 using namespace bwded;
+
+// Selftest-only fallback override for pack_playtest_report()'s output directory so
+// selftest runs never write into or prune the real %LOCALAPPDATA%/BotWarfareReborn/reports dir.
+fs::path g_selftest_reports_dir;
+
+struct ScopedSelftestReportsDir {
+    fs::path prev;
+    explicit ScopedSelftestReportsDir(fs::path dir) : prev(std::move(g_selftest_reports_dir)) {
+        g_selftest_reports_dir = std::move(dir);
+    }
+    ~ScopedSelftestReportsDir() {
+        g_selftest_reports_dir = std::move(prev);
+    }
+};
 
 std::string timestamp_dir() {
     SYSTEMTIME st = {};
@@ -107,6 +123,408 @@ void log_host_problem(const SessionLayout& l, const std::string& msg) {
     }
 }
 
+void append_problem_log(const fs::path& log_path, const std::string& msg) {
+    if (log_path.empty()) return;
+    try {
+        std::error_code ec;
+        if (log_path.has_parent_path()) fs::create_directories(log_path.parent_path(), ec);
+        std::ofstream out(log_path, std::ios::binary | std::ios::app);
+        if (out) {
+            out << timestamp_dir() << " " << msg << "\n";
+        }
+    } catch (...) {
+    }
+}
+
+bool has_pending_report_jobs(const fs::path& pending_dir) {
+    std::error_code ec;
+    if (pending_dir.empty() || !fs::is_directory(pending_dir, ec)) return false;
+    for (const auto& e : fs::directory_iterator(pending_dir, ec)) {
+        if (!e.is_directory(ec)) continue;
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind("job_", 0) == 0 && fs::is_regular_file(e.path() / "job.json", ec)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Fast (<10 ms) pre-take_out handoff into storage/iw5/bwded/pending_reports/job_<stamp>_<port>_<pid>/.
+// Commits job.json atomically LAST so incomplete folders are ignored on crash/reboot.
+bool stage_pending_report_job(const SessionLayout& l,
+                              const SessionRequest& req,
+                              const HostIniConfig& host_cfg,
+                              uint32_t server_pid,
+                              fs::file_time_type session_start_ft,
+                              const fs::path& effective_reports_dir,
+                              std::string* err) {
+    std::error_code ec;
+    const std::string stamp = make_report_datestamp();
+    const std::string base_name = "job_" + stamp + "_" + std::to_string(req.port) + "_" +
+                                  std::to_string(GetCurrentProcessId());
+    fs::path job_dir = l.pending_reports_dir / base_name;
+    for (int suf = 2; fs::exists(job_dir, ec) && suf < 100; ++suf) {
+        job_dir = l.pending_reports_dir / (base_name + "_" + std::to_string(suf));
+    }
+    fs::create_directories(job_dir, ec);
+    if (ec || !fs::is_directory(job_dir, ec)) {
+        if (err) *err = "could not create pending report job dir: " + ec.message();
+        return false;
+    }
+
+    // 1. Snapshot small logs (~100-300 KB) so take_out() still keeps its own copy under bwded-logs/<ts>/.
+    std::string glog_file;
+    std::string mod_glog_file;
+    std::string botnav_log_file;
+    std::string demo_file;
+
+    if (fs::is_regular_file(l.glog_path, ec)) {
+        if (fs::copy_file(l.glog_path, job_dir / l.glog_name, fs::copy_options::overwrite_existing, ec) && !ec) {
+            glog_file = l.glog_name;
+        }
+        ec.clear();
+    }
+    if (!l.mod_glog_path.empty() && l.mod_glog_path != l.glog_path && fs::is_regular_file(l.mod_glog_path, ec)) {
+        const std::string mname = "mod_" + l.glog_name;
+        if (fs::copy_file(l.mod_glog_path, job_dir / mname, fs::copy_options::overwrite_existing, ec) && !ec) {
+            mod_glog_file = mname;
+        }
+        ec.clear();
+    }
+    const std::string nav_log = read_botnav_logs(l, server_pid);
+    if (!nav_log.empty() && write_file_atomic(job_dir / "botnav.log", nav_log)) {
+        botnav_log_file = "botnav.log";
+    }
+    if (req.playtest_feedback) {
+        const fs::path demo = find_recent_theater_demo(l.storage, fs::path(req.game_dir), session_start_ft);
+        if (!demo.empty() && fs::is_regular_file(demo, ec)) {
+            const fs::path dst_demo = job_dir / "theater.demo";
+            if (CreateHardLinkW(dst_demo.c_str(), demo.c_str(), nullptr)) {
+                demo_file = "theater.demo";
+            } else if (fs::copy_file(demo, dst_demo, fs::copy_options::overwrite_existing, ec) && !ec) {
+                demo_file = "theater.demo";
+            }
+            ec.clear();
+        }
+    }
+
+    // 2. O(1) same-volume MoveFileExW of trace_<port>/ -> job_dir/trace (WITHOUT pre-creating job_dir/trace).
+    // Fallback on Defender/AV handle lock: create job_dir/trace and move each file with 5x50 ms retry + copy_file.
+    bool moved_any_trace = false;
+    if (fs::is_directory(l.trace_dir, ec)) {
+        const fs::path dst_trace = job_dir / "trace";
+        if (MoveFileExW(l.trace_dir.c_str(), dst_trace.c_str(), 0)) {
+            moved_any_trace = true;
+        } else {
+            fs::create_directories(dst_trace, ec);
+            ec.clear();
+            for (const auto& fe : fs::directory_iterator(l.trace_dir, ec)) {
+                if (!fe.is_regular_file(ec)) continue;
+                if (move_or_copy_file_retry(fe.path(), dst_trace / fe.path().filename(),
+                                            /*move_source=*/true, 5, 50)) {
+                    moved_any_trace = true;
+                }
+            }
+        }
+    }
+
+    if (!req.playtest_feedback && !moved_any_trace && glog_file.empty() && mod_glog_file.empty()) {
+        fs::remove_all(job_dir, ec);
+        return false;
+    }
+
+    // 3. Commit job.json atomically LAST.
+    JsonVal j = JsonVal::make_obj();
+    j.obj["version"] = JsonVal::make_int(1);
+    j.obj["map_name"] = JsonVal::make_str(req.map_name);
+    j.obj["gametype"] = JsonVal::make_str(req.gametype);
+    j.obj["fs_game"] = JsonVal::make_str(req.fs_game);
+    j.obj["date_stamp"] = JsonVal::make_str(stamp);
+    j.obj["glog_name"] = JsonVal::make_str(l.glog_name);
+    j.obj["glog_file"] = JsonVal::make_str(glog_file);
+    j.obj["mod_glog_file"] = JsonVal::make_str(mod_glog_file);
+    j.obj["botnav_log_file"] = JsonVal::make_str(botnav_log_file);
+    j.obj["demo_file"] = JsonVal::make_str(demo_file);
+    j.obj["playtest_feedback"] = JsonVal::make_bool(req.playtest_feedback);
+    j.obj["blackbox_keep_dir"] = JsonVal::make_str(host_cfg.blackbox_keep_dir.string());
+    j.obj["reports_dir"] = JsonVal::make_str(effective_reports_dir.string());
+    JsonVal bd = JsonVal::make_obj();
+    for (const auto& [k, v] : req.bot_dvars) {
+        bd.obj[k] = JsonVal::make_str(v);
+    }
+    j.obj["bot_dvars"] = std::move(bd);
+
+    if (!write_file_atomic(job_dir / "job.json", json_dump(j) + "\n")) {
+        if (err) *err = "failed writing pending report job.json";
+        return false;
+    }
+    return true;
+}
+
+// Spawn a %TEMP% self-copy worker (--drain-report-jobs) so plugins/bwded/bwded-host.exe is never locked
+// while reports/blackboxes finish packing in the background.
+bool spawn_temp_report_packer(const fs::path& pending_dir,
+                              const fs::path& problem_log_path,
+                              std::string* err) {
+    char self_buf[MAX_PATH] = {};
+    if (GetModuleFileNameA(nullptr, self_buf, MAX_PATH) == 0) {
+        if (err) *err = "GetModuleFileNameA failed";
+        return false;
+    }
+    const fs::path self_exe(self_buf);
+    std::error_code ec;
+    const fs::path temp_dir = fs::temp_directory_path(ec);
+    if (ec || temp_dir.empty()) {
+        if (err) *err = "temp_directory_path failed";
+        return false;
+    }
+
+    // Best-effort cleanup of stale numbered fallback copies when unlocked.
+    for (const auto& e : fs::directory_iterator(temp_dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind("bwr-report-packer-", 0) == 0 && fn.size() > 4 &&
+            fn.compare(fn.size() - 4, 4, ".exe") == 0) {
+            std::error_code rm_ec;
+            fs::remove(e.path(), rm_ec);
+        }
+    }
+    ec.clear();
+
+    fs::path target = temp_dir / "bwr-report-packer.exe";
+    bool need_copy = true;
+    if (fs::is_regular_file(target, ec)) {
+        const uint64_t s1 = fs::file_size(self_exe, ec);
+        const uint64_t s2 = fs::file_size(target, ec);
+        if (!ec && s1 == s2 && sha256_file(self_exe) == sha256_file(target)) {
+            need_copy = false;
+        }
+    }
+    ec.clear();
+    if (need_copy) {
+        if (!fs::copy_file(self_exe, target, fs::copy_options::overwrite_existing, ec) || ec) {
+            target = temp_dir / ("bwr-report-packer-" + std::to_string(GetCurrentProcessId()) + ".exe");
+            ec.clear();
+            if (!fs::copy_file(self_exe, target, fs::copy_options::overwrite_existing, ec) || ec) {
+                if (err) *err = "could not copy bwded-host.exe to %TEMP%: " + ec.message();
+                return false;
+            }
+        }
+    }
+
+    std::vector<std::string> argv = {
+        target.string(),
+        "--drain-report-jobs", pending_dir.string(),
+    };
+    if (!problem_log_path.empty()) {
+        argv.push_back("--log-problem");
+        argv.push_back(problem_log_path.string());
+    }
+    // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP | BELOW_NORMAL_PRIORITY_CLASS;
+    // NO DETACHED_PROCESS (Win32 ignores CREATE_NO_WINDOW with it), NO kill-on-close Job Object.
+    return spawn_hidden(argv, temp_dir, /*job_handle=*/nullptr, nullptr, err, BELOW_NORMAL_PRIORITY_CLASS);
+}
+
+int drain_report_jobs_dir(const fs::path& pending_dir,
+                          const fs::path& problem_log_path,
+                          bool use_mutex = true) {
+    HANDLE mu = nullptr;
+    bool holds_mutex = false;
+    auto try_acquire_mutex = [&]() -> bool {
+        if (!use_mutex) return true;
+        if (!mu) {
+            mu = CreateMutexW(nullptr, FALSE, L"Local\\BwrReportPackerMutex");
+            if (!mu) return true;
+        }
+        const DWORD w = WaitForSingleObject(mu, 0);
+        if (w == WAIT_OBJECT_0 || w == WAIT_ABANDONED) {
+            holds_mutex = true;
+            return true;
+        }
+        return false;
+    };
+    auto release_mutex_now = [&]() {
+        if (mu && holds_mutex) {
+            ReleaseMutex(mu);
+            holds_mutex = false;
+        }
+    };
+
+    if (!try_acquire_mutex()) {
+        if (mu) CloseHandle(mu);
+        return 0;
+    }
+
+    struct MutexGuard {
+        HANDLE* h = nullptr;
+        bool* held = nullptr;
+        ~MutexGuard() {
+            if (h && *h) {
+                if (held && *held) {
+                    ReleaseMutex(*h);
+                    *held = false;
+                }
+                CloseHandle(*h);
+                *h = nullptr;
+            }
+        }
+    } mutex_guard{&mu, &holds_mutex};
+
+    std::error_code ec;
+    if (pending_dir.empty() || !fs::is_directory(pending_dir, ec)) {
+        return 0;
+    }
+
+    // Prune uncommitted orphan job_* folders (no job.json) older than 24 hours BEFORE draining.
+    const auto cutoff = fs::file_time_type::clock::now() - std::chrono::hours(24);
+    for (const auto& e : fs::directory_iterator(pending_dir, ec)) {
+        if (!e.is_directory(ec)) continue;
+        const std::string fn = e.path().filename().string();
+        if (fn.rfind("job_", 0) != 0) continue;
+        std::error_code jec, mtec;
+        if (fs::is_regular_file(e.path() / "job.json", jec)) continue;
+        const auto mt = e.last_write_time(mtec);
+        if (!mtec && mt < cutoff) {
+            std::error_code rm_ec;
+            fs::remove_all(e.path(), rm_ec);
+        }
+    }
+    ec.clear();
+
+    auto find_next_job = [&]() -> fs::path {
+        std::vector<std::pair<std::string, fs::path>> jobs;
+        std::error_code dec;
+        for (const auto& e : fs::directory_iterator(pending_dir, dec)) {
+            if (!e.is_directory(dec)) continue;
+            const std::string fn = e.path().filename().string();
+            if (fn.rfind("job_", 0) == 0 && fs::is_regular_file(e.path() / "job.json", dec)) {
+                jobs.emplace_back(fn, e.path());
+            }
+        }
+        if (jobs.empty()) return {};
+        std::sort(jobs.begin(), jobs.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        return jobs.front().second;
+    };
+
+    while (true) {
+        const fs::path job_dir = find_next_job();
+        if (job_dir.empty()) {
+            // Release mutex and re-check once so a job committed right as we exited is never stranded.
+            release_mutex_now();
+            if (has_pending_report_jobs(pending_dir) && try_acquire_mutex()) {
+                continue;
+            }
+            break;
+        }
+
+        std::string raw;
+        JsonVal j;
+        if (!read_file_text(job_dir / "job.json", &raw) || !json_parse(raw, &j) || j.type != JsonVal::kObj) {
+            append_problem_log(problem_log_path, "corrupt pending report job.json in " + job_dir.filename().string());
+            fs::remove_all(job_dir, ec);
+            continue;
+        }
+
+        const std::string map_name = j.str_or("map_name");
+        const std::string gametype = j.str_or("gametype");
+        const std::string fs_game = j.str_or("fs_game");
+        const std::string date_stamp = j.str_or("date_stamp");
+        const std::string glog_name = j.str_or("glog_name");
+        const std::string glog_file = j.str_or("glog_file");
+        const std::string mod_glog_file = j.str_or("mod_glog_file");
+        const std::string botnav_log_file = j.str_or("botnav_log_file");
+        const std::string demo_file = j.str_or("demo_file");
+        const bool playtest_feedback = j.bool_or("playtest_feedback", false);
+        const fs::path keep_dir = j.str_or("blackbox_keep_dir");
+        const fs::path reports_dir = j.str_or("reports_dir");
+
+        std::map<std::string, std::string> bot_dvars;
+        if (auto it = j.obj.find("bot_dvars"); it != j.obj.end() && it->second.type == JsonVal::kObj) {
+            for (const auto& [k, v] : it->second.obj) {
+                if (v.type == JsonVal::kStr) bot_dvars[k] = v.s;
+            }
+        }
+
+        std::vector<std::pair<fs::path, std::string>> glog_sources;
+        if (!glog_file.empty() && fs::is_regular_file(job_dir / glog_file, ec)) {
+            glog_sources.emplace_back(job_dir / glog_file, glog_name.empty() ? glog_file : glog_name);
+        }
+        ec.clear();
+        if (!mod_glog_file.empty() && fs::is_regular_file(job_dir / mod_glog_file, ec)) {
+            const std::string dst_n = glog_sources.empty()
+                ? (glog_name.empty() ? mod_glog_file : glog_name)
+                : mod_glog_file;
+            glog_sources.emplace_back(job_dir / mod_glog_file, dst_n);
+        }
+        ec.clear();
+
+        BlackboxArchiveResult arch;
+        if (!keep_dir.empty()) {
+            try {
+                arch = archive_blackbox_from_sources(
+                    job_dir / "trace", glog_sources, keep_dir, map_name,
+                    date_stamp, kDefaultBlackboxKeepSessions, /*move_trace_files=*/true);
+                if (!arch.error.empty()) {
+                    append_problem_log(problem_log_path, "archive_blackbox_session failed: " + arch.error);
+                }
+            } catch (const std::exception& e) {
+                append_problem_log(problem_log_path, std::string("archive_blackbox_session exception: ") + e.what());
+            } catch (...) {
+                append_problem_log(problem_log_path, "archive_blackbox_session exception: unknown");
+            }
+        }
+
+        // Dynamically skip redundant .bbox.jsonl.gz ONLY when every expected trace archived cleanly.
+        const bool all_archived = arch.archived && arch.all_traces_archived && arch.failed_files == 0;
+        const bool want_full_gz = !all_archived;
+        if (playtest_feedback) {
+            try {
+                PackReportOptions ropts;
+                ropts.reports_dir = reports_dir;
+                ropts.trace_dir = all_archived ? arch.session_dir : (job_dir / "trace");
+                if (!demo_file.empty() && fs::is_regular_file(job_dir / demo_file, ec)) {
+                    ropts.demo_path = job_dir / demo_file;
+                }
+                ec.clear();
+                ropts.map_name = map_name;
+                ropts.gametype = gametype;
+                ropts.fs_game = fs_game;
+                ropts.date_stamp = date_stamp;
+                if (!mod_glog_file.empty()) read_file_text(job_dir / mod_glog_file, &ropts.glog_text);
+                if (ropts.glog_text.empty() && !glog_file.empty()) read_file_text(job_dir / glog_file, &ropts.glog_text);
+                if (!botnav_log_file.empty()) read_file_text(job_dir / botnav_log_file, &ropts.botnav_log_text);
+                ropts.bot_dvars = std::move(bot_dvars);
+                ropts.write_full_trace_gz = want_full_gz;
+
+                const PackReportResult pr = pack_playtest_report(ropts);
+                if (!pr.ok && !pr.error.empty()) {
+                    append_problem_log(problem_log_path, "pack_playtest_report failed: " + pr.error);
+                }
+            } catch (const std::exception& e) {
+                append_problem_log(problem_log_path, std::string("pack_playtest_report exception: ") + e.what());
+            } catch (...) {
+                append_problem_log(problem_log_path, "pack_playtest_report exception: unknown");
+            }
+        }
+
+        bool removed = false;
+        for (int attempt = 0; attempt < 5 && !removed; ++attempt) {
+            ec.clear();
+            fs::remove_all(job_dir, ec);
+            if (!ec && !fs::exists(job_dir, ec)) {
+                removed = true;
+                break;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+        }
+        if (!removed) {
+            append_problem_log(problem_log_path, "could not remove completed job dir " + job_dir.filename().string());
+            MoveFileExW((job_dir / "job.json").c_str(), (job_dir / "job.done").c_str(), MOVEFILE_REPLACE_EXISTING);
+        }
+    }
+    return 0;
+}
+
 // Cleans up first, so the popup's "failed" comes when the files are already out.
 int fail_before_server(const SessionLayout& l, const SessionRequest& req, const SessionMarker& marker,
                        const char* stage, std::string what, bool claim_no_server = true) {
@@ -118,7 +536,8 @@ int fail_before_server(const SessionLayout& l, const SessionRequest& req, const 
 }
 
 int run_session_body(const fs::path& root, int port, uint32_t cli_game_pid,
-                     const std::vector<std::string>* test_server_argv, std::string* active_nonce_out = nullptr) {
+                     const std::vector<std::string>* test_server_argv, std::string* active_nonce_out = nullptr,
+                     const fs::path& test_reports_dir = {}) {
     // Load request.json from storage/iw5/bwded/request.json
     const fs::path req_path = root / "storage" / "iw5" / "bwded" / "request.json";
     SessionRequest req;
@@ -268,7 +687,8 @@ int run_session_body(const fs::path& root, int port, uint32_t cli_game_pid,
         if (job) CloseHandle(job);
         if (!host_cfg.blackbox_keep_dir.empty()) {
             try {
-                archive_blackbox_session(l, host_cfg.blackbox_keep_dir, req.map_name);
+                archive_blackbox_session(l, host_cfg.blackbox_keep_dir, req.map_name,
+                                         "", kDefaultBlackboxKeepSessions, /*move_trace_files=*/true);
             } catch (const std::exception& e) {
                 log_host_problem(l, std::string("archive_blackbox_session failed: ") + e.what());
             } catch (...) {
@@ -276,7 +696,7 @@ int run_session_body(const fs::path& root, int port, uint32_t cli_game_pid,
             }
         }
         const bool keep_rec = request_has_newer_session_with_recipe(req_path, req.nonce, marker.recipe_name);
-        take_out(l, marker, l.logs_keep_root / timestamp_dir(), 10, 200, keep_rec);
+        take_out(l, marker, l.logs_keep_root / timestamp_dir(), 10, 200, keep_rec, false, req.nonce);
         prune_old_log_dirs(l.logs_keep_root);
         // Report "failed" AFTER take_out() completes so the shim never sees "failed" while staged files remain.
         write_status(l, "failed", "Server boot failed", err, req.port, 0, req.nonce);
@@ -306,42 +726,47 @@ int run_session_body(const fs::path& root, int port, uint32_t cli_game_pid,
     }
     if (job) CloseHandle(job);
 
-    // Optional extras. They must never stop the clean-up below: an uncaught exception here (bad_alloc while packing a
-    // long match's playtest trace in this 32-bit process) aborted the host and left the session staged (2026-12-19).
-    if (req.playtest_feedback) {
+    // Fast (<10 ms) handoff into pending_reports/ so take_out() releases plugins/bwded.session.json immediately
+    // and heavy blackbox archival + playtest report packing run asynchronously in %TEMP%/bwr-report-packer.exe.
+    const fs::path effective_reports_dir = !test_reports_dir.empty() ? test_reports_dir
+                                         : !host_cfg.reports_dir.empty() ? host_cfg.reports_dir
+                                         : g_selftest_reports_dir;
+    bool staged_report_job = false;
+    if (req.playtest_feedback || !host_cfg.blackbox_keep_dir.empty()) {
         try {
-            PackReportOptions ropts;
-            ropts.trace_dir = l.trace_dir;
-            ropts.demo_path = find_recent_theater_demo(l.storage, fs::path(req.game_dir), session_start_ft);
-            ropts.map_name = req.map_name;
-            ropts.gametype = req.gametype;
-            ropts.fs_game = req.fs_game;
-            ropts.glog_text = read_session_glog(l);
-            ropts.botnav_log_text = read_botnav_logs(l, server_pid);
-            ropts.bot_dvars = req.bot_dvars;
-            const PackReportResult pr = pack_playtest_report(ropts);
-            if (!pr.ok && !pr.error.empty()) {
-                log_host_problem(l, "pack_playtest_report failed: " + pr.error);
+            std::string handoff_err;
+            staged_report_job = stage_pending_report_job(
+                l, req, host_cfg, server_pid, session_start_ft, effective_reports_dir, &handoff_err);
+            if (!staged_report_job && !handoff_err.empty()) {
+                log_host_problem(l, "stage_pending_report_job failed: " + handoff_err);
             }
         } catch (const std::exception& e) {
-            log_host_problem(l, std::string("pack_playtest_report exception: ") + e.what());
+            log_host_problem(l, std::string("stage_pending_report_job exception: ") + e.what());
         } catch (...) {
-            log_host_problem(l, "pack_playtest_report exception: unknown");
-        }
-    }
-    if (!host_cfg.blackbox_keep_dir.empty()) {
-        try {
-            archive_blackbox_session(l, host_cfg.blackbox_keep_dir, req.map_name);
-        } catch (const std::exception& e) {
-            log_host_problem(l, std::string("archive_blackbox_session exception: ") + e.what());
-        } catch (...) {
-            log_host_problem(l, "archive_blackbox_session exception: unknown");
+            log_host_problem(l, "stage_pending_report_job exception: unknown");
         }
     }
 
     const bool keep_rec = request_has_newer_session_with_recipe(req_path, req.nonce, marker.recipe_name);
-    const TakeOutReport rep = take_out(l, marker, l.logs_keep_root / timestamp_dir(), 10, 200, keep_rec);
+    const TakeOutReport rep = take_out(l, marker, l.logs_keep_root / timestamp_dir(), 10, 200,
+                                       keep_rec, false, req.nonce);
     prune_old_log_dirs(l.logs_keep_root);
+
+    if (staged_report_job || has_pending_report_jobs(l.pending_reports_dir)) {
+        try {
+            std::string spawn_err;
+            if (!spawn_temp_report_packer(l.pending_reports_dir,
+                                          l.logs_keep_root / "last_report_problem.txt",
+                                          &spawn_err)) {
+                log_host_problem(l, "spawn_temp_report_packer failed: " + spawn_err);
+            }
+        } catch (const std::exception& e) {
+            log_host_problem(l, std::string("spawn_temp_report_packer exception: ") + e.what());
+        } catch (...) {
+            log_host_problem(l, "spawn_temp_report_packer exception: unknown");
+        }
+    }
+
     if (!rep.errors.empty()) {
         write_status(l, "failed", "Cleanup had errors", rep.errors.front(), req.port, 0, req.nonce);
         return 1;
@@ -358,11 +783,12 @@ int run_session_body(const fs::path& root, int port, uint32_t cli_game_pid,
 // Last line of defence: whatever throws inside a session, the staged files still come out (sweep_root accepts this
 // process's own marker) and the popup gets a plain answer instead of a stuck "Starting...".
 int run_session(const fs::path& root, int port, uint32_t cli_game_pid,
-                const std::vector<std::string>* test_server_argv = nullptr) {
+                const std::vector<std::string>* test_server_argv = nullptr,
+                const fs::path& test_reports_dir = {}) {
     std::string what;
     std::string my_nonce;
     try {
-        return run_session_body(root, port, cli_game_pid, test_server_argv, &my_nonce);
+        return run_session_body(root, port, cli_game_pid, test_server_argv, &my_nonce, test_reports_dir);
     } catch (const std::exception& e) {
         what = e.what();
     } catch (...) {
@@ -557,6 +983,45 @@ std::string refusal_problem(const fs::path& root, int port, const std::string& m
     return out.empty() ? out : out + " error was: " + error;
 }
 
+struct DirEntrySnapshot {
+    bool is_regular = false;
+    uint64_t size = 0;
+    int64_t mtime_ticks = 0;
+    bool operator==(const DirEntrySnapshot&) const = default;
+};
+
+struct DirSnapshot {
+    bool exists = false;
+    bool is_dir = false;
+    std::map<std::string, DirEntrySnapshot> entries;
+    bool operator==(const DirSnapshot&) const = default;
+};
+
+DirSnapshot snapshot_dir_state(const fs::path& dir) {
+    DirSnapshot s;
+    std::error_code ec;
+    s.exists = fs::exists(dir, ec);
+    if (ec || !s.exists) return s;
+    s.is_dir = fs::is_directory(dir, ec);
+    if (ec || !s.is_dir) return s;
+    for (auto it = fs::recursive_directory_iterator(dir, ec);
+         !ec && it != fs::recursive_directory_iterator(); it.increment(ec)) {
+        std::error_code rel_ec, reg_ec, sz_ec, mt_ec;
+        const std::string rel = fs::relative(it->path(), dir, rel_ec).generic_string();
+        if (rel_ec) continue;
+        DirEntrySnapshot info;
+        info.is_regular = it->is_regular_file(reg_ec) && !reg_ec;
+        if (info.is_regular) {
+            const uint64_t sz = it->file_size(sz_ec);
+            info.size = sz_ec ? 0 : sz;
+        }
+        const auto mt = it->last_write_time(mt_ec);
+        info.mtime_ticks = mt_ec ? 0 : static_cast<int64_t>(mt.time_since_epoch().count());
+        s.entries[rel] = info;
+    }
+    return s;
+}
+
 int run_selftest() {
     int fails = 0;
     auto check = [&](const char* label, bool ok, const std::string& detail = "") {
@@ -569,6 +1034,10 @@ int run_selftest() {
                          ("bwded_host_selftest_" + std::to_string(GetCurrentProcessId()));
     std::error_code ec;
     fs::remove_all(tmp, ec);
+
+    const fs::path real_reports_dir = default_reports_dir();
+    const DirSnapshot real_reports_before = snapshot_dir_state(real_reports_dir);
+    const ScopedSelftestReportsDir reports_guard(tmp / "selftest_reports");
 
     auto make_fake_root = [&](const fs::path& root, bool include_botnav = true,
                               bool corrupt_botnav = false, bool add_queue_lock = false) {
@@ -1657,7 +2126,8 @@ int run_selftest() {
                              (classify_name_family("nasenbluten") == fem_fam) &&
                              (classify_name_family("Nasenbluten") == fem_fam) &&
                              (classify_name_family("[TTV] Nasenbluten") == fem_fam) &&
-                             (classify_name_family("KnifeCat") == fem_fam) &&
+                             (classify_name_family("Knife_Cat") == fem_fam) &&
+                             (classify_name_family("KnifeUwU") == fem_fam) &&
                              !is_femboy_name("Kowalski");
         // 0% -> 0 femboy names across 50 seeds (even with Nasenbluten in owner_pool)
         for (int t = 0; t < 50 && fem_policy_ok; ++t) {
@@ -1769,6 +2239,51 @@ int run_selftest() {
         const TakeOutReport rep3 = take_out(l3, mark3, {}, 2, 10);
         check("c19c-s7-opt-out-leaves-bots-txt-untouched",
               untouched_during && rep3.errors.empty() && sha256_file(l3.bots_txt) == orig_sha);
+
+        // (d) 512-line staged bots.txt headroom for BOTH random_names=true and random_names=false
+        //     (with 30-line custom bots.txt + lobby_bots), <= 1 femboy, byte-identical owner restore,
+        //     plus boundary-aware fox/cat/nya guard (Hellcat/Wildcat/Tomcat/Foxhole/Foxtrot/Tanya)!
+        const bool fox_ok = !is_femboy_name("MuddyFoxhole") && !is_femboy_name("FoxholePhil") &&
+                            !is_femboy_name("Hellcat") && !is_femboy_name("HellCat") &&
+                            !is_femboy_name("Wildcat") && !is_femboy_name("WildCat") &&
+                            !is_femboy_name("Tomcat") && !is_femboy_name("TomCat") &&
+                            !is_femboy_name("DesertFox") && !is_femboy_name("RedFox") &&
+                            !is_femboy_name("GrayFox") && !is_femboy_name("Foxtrot") &&
+                            !is_femboy_name("Foxhound") && !is_femboy_name("Tanya") &&
+                            is_femboy_name("fluffy fox") && is_femboy_name("uwu catboy") &&
+                            is_femboy_name("CatboyKevlar") && is_femboy_name("NyaKitten");
+        const fs::path r4 = tmp / "c19d";
+        make_fake_root(r4);
+        SessionRequest req4 = req;
+        req4.port = 27551; req4.recipe_name = "bw_session_27551"; req4.nonce = "n19d";
+        req4.random_names = false;
+        req4.lobby_bots = {"CustomAlpha|10", "CustomBeta|12", "FloofyUwU|20"};
+        const SessionLayout l4 = make_layout(r4, req4.port, req4.map_name, req4.recipe_name);
+        std::string custom30;
+        for (int ci = 1; ci <= 29; ++ci) custom30 += "CustomLine" + std::to_string(ci) + "\r\n";
+        custom30 += "uwu_extra\r\n";
+        write_file_atomic(l4.bots_txt, custom30);
+        const std::string custom30_sha = sha256_file(l4.bots_txt);
+        Manifest mf4; SessionMarker mark4; std::string err4;
+        const bool st4 = preflight(l4, req4, &mf4, &err4) && stage_session(l4, req4, mf4, &mark4, &err4);
+        std::string staged_raw4;
+        read_file_text(l4.bots_txt, &staged_raw4);
+        std::istringstream ss4(staged_raw4);
+        std::string ln4;
+        size_t staged_lines4 = 0;
+        size_t fem_lines4 = 0;
+        while (std::getline(ss4, ln4)) {
+            if (!ln4.empty() && ln4.back() == '\r') ln4.pop_back();
+            if (ln4.empty()) continue;
+            ++staged_lines4;
+            if (is_femboy_name(ln4)) ++fem_lines4;
+        }
+        const TakeOutReport rep4 = take_out(l4, mark4, {}, 2, 10);
+        const bool restored4 = rep4.errors.empty() && sha256_file(l4.bots_txt) == custom30_sha &&
+                               !fs::exists(l4.bots_txt_bak);
+        check("c19d-512-headroom-custom-cycle-and-foxhole-guard",
+              fox_ok && st4 && staged_lines4 == kStagedBotsTxtSize && fem_lines4 == 1 && restored4,
+              "lines=" + std::to_string(staged_lines4) + " fem=" + std::to_string(fem_lines4));
     }
 
     // Case 20 (S7 N1): External edit to bots.txt during session is never clobbered
@@ -2525,16 +3040,18 @@ int run_selftest() {
         }
     }
 
-    // Case 34: Graceful console "quit" flushes buffered stuck-log + blackbox end summary BEFORE archive & take_out;
+    // Case 34: Graceful console "quit" flushes buffered stuck-log + blackbox end summary BEFORE handoff & take_out;
     // hung server ignoring "quit" falls back cleanly to kill_pid.
     {
         const fs::path r = tmp / "c34a";
         const fs::path keep_root = tmp / "c34a_keep";
+        const fs::path c34a_reports = tmp / "c34a_reports";
         make_fake_root(r);
         const int p = 27566;
         write_file_atomic(r / "plugins" / "bwded" / "host.ini",
             "playtest_feedback=1\n"
-            "blackbox_keep_dir=" + keep_root.generic_string() + "\n");
+            "blackbox_keep_dir=" + keep_root.generic_string() + "\n"
+            "reports_dir=" + c34a_reports.generic_string() + "\n");
         write_test_req(r, p, "n34a", 0, false);
         const SessionLayout l = make_layout(r, p, "mp_paris", "bw_session_27566");
         const std::vector<std::string> fake_argv = {
@@ -2545,9 +3062,22 @@ int run_selftest() {
         int sess_rc = -1;
         std::thread th([&]() { sess_rc = run_session(r, p, 0, &fake_argv); });
         const bool reached_ready = wait_status_state(l.status_file, "ready", 5000);
-        // Trigger clean stop: run_session must send console "quit" -> fake server flushes 0-byte stuck log + bbox end -> archive -> take_out.
+        // Trigger clean stop: run_session must send console "quit" -> fake server flushes 0-byte stuck log + bbox end -> handoff -> take_out -> %TEMP% drain.
         write_test_req(r, p, "n34a", 0, true);
         th.join();
+
+        // Wait for async %TEMP%\bwr-report-packer.exe to drain pending_reports/
+        const auto drain_dl = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+        while (std::chrono::steady_clock::now() < drain_dl) {
+            bool any_job = false;
+            if (fs::is_directory(l.pending_reports_dir, ec)) {
+                for (const auto& je : fs::directory_iterator(l.pending_reports_dir, ec)) {
+                    if (je.is_directory(ec)) { any_job = true; break; }
+                }
+            }
+            if (!any_job) break;
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
 
         std::string archived_stuck, archived_bbox, archived_glog;
         if (fs::is_directory(keep_root, ec)) {
@@ -2561,12 +3091,29 @@ int run_selftest() {
                 }
             }
         }
+        size_t c34a_report_zips = 0;
+        size_t c34a_report_gzs = 0;
+        if (fs::is_directory(c34a_reports, ec)) {
+            for (const auto& fe : fs::directory_iterator(c34a_reports, ec)) {
+                if (!fe.is_regular_file(ec)) continue;
+                const std::string fn = fe.path().filename().string();
+                if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".zip" && fe.file_size(ec) > 0) {
+                    ++c34a_report_zips;
+                } else if (fn.size() > 14 && fn.substr(fn.size() - 14) == ".bbox.jsonl.gz") {
+                    ++c34a_report_gzs;
+                }
+            }
+        }
         check("c34a-graceful-quit-flushes-logs-before-archive",
               reached_ready && sess_rc == 0 && root_has_zero_staged(l) &&
+              c34a_report_zips == 1 && c34a_report_gzs == 0 &&
               archived_stuck.find("end game-shutdown") != std::string::npos &&
               archived_bbox.find("\"type\":\"end\"") != std::string::npos &&
               archived_glog.find("InitGame") != std::string::npos,
-              archived_stuck.empty() ? "stuck log empty/missing" : "flushed+archived");
+              archived_stuck.empty()
+                  ? "stuck log empty/missing"
+                  : ("flushed+archived report_zips=" + std::to_string(c34a_report_zips) +
+                     " report_gzs=" + std::to_string(c34a_report_gzs)));
 
         // 34b. Hung server that ignores "quit" still falls back cleanly to kill_pid after graceful timeout.
         uint32_t hung_pid = 0;
@@ -2713,6 +3260,280 @@ int run_selftest() {
               ok35d && mf35d.version == 1 && !mf35d.has_data_manifest && v1_chat_ok, err35d);
     }
 
+    // Case 36: Fast shutdown lock release (<2 s) + %TEMP%\bwr-report-packer.exe async drain,
+    // chronological multi-map sort, archival failure dynamic fallback, and 256 MB cap + orphan .tmp prune.
+    {
+        // 36a. Fast lock release + real %TEMP%\bwr-report-packer.exe drain on ~12 MB synthetic trace
+        const fs::path r = tmp / "c36a";
+        const fs::path keep_root = tmp / "c36a_keep";
+        const fs::path rep_dir = tmp / "c36a_reports";
+        make_fake_root(r);
+        const int p = 27571;
+        write_file_atomic(r / "plugins" / "bwded" / "host.ini",
+            "playtest_feedback=1\n"
+            "blackbox_keep_dir=" + keep_root.generic_string() + "\n"
+            "reports_dir=" + rep_dir.generic_string() + "\n");
+        write_test_req(r, p, "n36a", 0, false);
+        const SessionLayout l = make_layout(r, p, "mp_paris", "bw_session_27571");
+        const std::vector<std::string> fake_argv = {
+            self_exe, "--fake-server", "15000",
+            "--ready-root", r.string(), "--port", std::to_string(p), "--map", "mp_paris",
+        };
+        int sess_rc = -1;
+        std::thread th([&]() { sess_rc = run_session(r, p, 0, &fake_argv); });
+        const bool reached_ready = wait_status_state(l.status_file, "ready", 5000);
+        // Drop a ~12 MB synthetic trace into trace_<port>/ before stopping.
+        if (reached_ready) {
+            fs::create_directories(l.trace_dir, ec);
+            std::ofstream tf(l.trace_dir / "mp_paris-100-1-001.bbox.jsonl", std::ios::binary | std::ios::trunc);
+            tf << "{\"k\":\"head\",\"map\":\"mp_paris\",\"gametype\":\"dom\"}\n";
+            tf << "{\"k\":\"lobby\",\"seed\":9001,\"chemistry\":\"sweaty\"}\n";
+            const std::string line = "{\"k\":\"step\",\"step\":1,\"ms\":1000,\"bot\":1,\"pos\":[10,20,30],\"pad\":\"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ\"}\n";
+            for (int k = 0; k < 100000; ++k) tf.write(line.data(), static_cast<std::streamsize>(line.size()));
+        }
+        const auto t_stop0 = std::chrono::steady_clock::now();
+        write_test_req(r, p, "n36a", 0, true);
+        th.join();
+        const auto release_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::steady_clock::now() - t_stop0).count();
+        const bool marker_gone_fast = !fs::exists(l.marker, ec) && root_has_zero_staged(l);
+
+        // Verify %TEMP%\bwr-report-packer.exe was populated and bwded-host.exe itself is unlocked (can be opened for read/write share check).
+        const fs::path temp_packer = fs::temp_directory_path(ec) / "bwr-report-packer.exe";
+        const bool temp_packer_exists = fs::is_regular_file(temp_packer, ec);
+
+        // Wait up to 20 s for async background packer to drain pending_reports/.
+        bool drained = false;
+        const auto dl = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+        while (std::chrono::steady_clock::now() < dl) {
+            bool any_job = false;
+            if (fs::is_directory(l.pending_reports_dir, ec)) {
+                for (const auto& je : fs::directory_iterator(l.pending_reports_dir, ec)) {
+                    if (je.is_directory(ec)) { any_job = true; break; }
+                }
+            }
+            if (!any_job) { drained = true; break; }
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+
+        bool archived_big_bbox = false;
+        if (fs::is_directory(keep_root, ec)) {
+            for (const auto& de : fs::directory_iterator(keep_root, ec)) {
+                if (!de.is_directory(ec)) continue;
+                const fs::path bf = de.path() / "mp_paris-100-1-001.bbox.jsonl";
+                if (fs::is_regular_file(bf, ec) && fs::file_size(bf, ec) > 10000000) {
+                    archived_big_bbox = true;
+                }
+            }
+        }
+        size_t rep_zips = 0, rep_gzs = 0;
+        if (fs::is_directory(rep_dir, ec)) {
+            for (const auto& fe : fs::directory_iterator(rep_dir, ec)) {
+                if (!fe.is_regular_file(ec)) continue;
+                const std::string fn = fe.path().filename().string();
+                if (fn.size() > 4 && fn.substr(fn.size() - 4) == ".zip" && fe.file_size(ec) < kMaxDiscordZipBytes) ++rep_zips;
+                else if (fn.size() > 14 && fn.substr(fn.size() - 14) == ".bbox.jsonl.gz") ++rep_gzs;
+            }
+        }
+        check("c36a-fast-lock-release-and-temp-packer-drain",
+              reached_ready && sess_rc == 0 && marker_gone_fast && release_ms < 2000 &&
+              temp_packer_exists && drained && archived_big_bbox && rep_zips == 1 && rep_gzs == 0,
+              "release_ms=" + std::to_string(release_ms) + " drained=" + std::to_string(drained) +
+              " zips=" + std::to_string(rep_zips) + " gzs=" + std::to_string(rep_gzs));
+
+        // 36b. Chronological (series_num, part_num) sort beats alphabetical map-name sort
+        const fs::path mm_dir = tmp / "c36b_sort";
+        fs::create_directories(mm_dir, ec);
+        write_file_atomic(mm_dir / "mp_terminal_cls-100-1-001.bbox.jsonl", "{\"k\":\"head\",\"map\":\"mp_terminal_cls\"}\n");
+        write_file_atomic(mm_dir / "mp_alpha-100-2-001.bbox.jsonl", "{\"k\":\"head\",\"map\":\"mp_alpha\"}\n");
+        write_file_atomic(mm_dir / "mp_dome-100-3-001.bbox.jsonl", "{\"k\":\"head\",\"map\":\"mp_dome\"}\n");
+        write_file_atomic(mm_dir / "mp_dome-100-3-002.bbox.jsonl", "{\"k\":\"step\",\"ms\":190000}\n");
+        const auto sorted_bb = collect_sorted_bbox_files(mm_dir);
+        const bool sort_ok = sorted_bb.size() == 4 &&
+                             sorted_bb[0].filename == "mp_terminal_cls-100-1-001.bbox.jsonl" &&
+                             sorted_bb[1].filename == "mp_alpha-100-2-001.bbox.jsonl" &&
+                             sorted_bb[2].filename == "mp_dome-100-3-001.bbox.jsonl" &&
+                             sorted_bb[3].filename == "mp_dome-100-3-002.bbox.jsonl";
+        check("c36b-chronological-series-part-sort", sort_ok,
+              sorted_bb.size() == 4 ? (sorted_bb[0].filename + " -> " + sorted_bb[3].filename) : "wrong count");
+
+        // 36c. Archival failure (unwritable keep_dir blocked by regular file) keeps write_full_trace_gz=true dynamically
+        const fs::path p36c = tmp / "c36c_pending";
+        const fs::path job36c = p36c / "job_20261231_191500_27572_1";
+        const fs::path rep36c = tmp / "c36c_reports";
+        const fs::path bad_keep_file = tmp / "c36c_blocked_file";
+        const fs::path prob36c = tmp / "c36c_problems.txt";
+        fs::create_directories(job36c / "trace", ec);
+        write_file_atomic(bad_keep_file, "blocker file\n");
+        write_file_atomic(job36c / "trace" / "mp_dome-100-1-001.bbox.jsonl",
+                          "{\"k\":\"head\",\"map\":\"mp_dome\"}\n{\"k\":\"step\",\"ms\":1000}\n");
+        write_file_atomic(job36c / "bwded_27572.log", "  0:00 InitGame\n");
+        {
+            JsonVal jj = JsonVal::make_obj();
+            jj.obj["version"] = JsonVal::make_int(1);
+            jj.obj["map_name"] = JsonVal::make_str("mp_dome");
+            jj.obj["gametype"] = JsonVal::make_str("dom");
+            jj.obj["fs_game"] = JsonVal::make_str("");
+            jj.obj["date_stamp"] = JsonVal::make_str("20261231_191500");
+            jj.obj["glog_name"] = JsonVal::make_str("bwded_27572.log");
+            jj.obj["glog_file"] = JsonVal::make_str("bwded_27572.log");
+            jj.obj["playtest_feedback"] = JsonVal::make_bool(true);
+            jj.obj["blackbox_keep_dir"] = JsonVal::make_str(bad_keep_file.string());
+            jj.obj["reports_dir"] = JsonVal::make_str(rep36c.string());
+            write_file_atomic(job36c / "job.json", json_dump(jj) + "\n");
+        }
+        drain_report_jobs_dir(p36c, prob36c, /*use_mutex=*/false);
+        const bool zip36c = fs::is_regular_file(rep36c / "match_20261231_191500_mp_dome_dom.zip", ec);
+        const bool gz36c = fs::is_regular_file(rep36c / "match_20261231_191500_mp_dome_dom.bbox.jsonl.gz", ec);
+        const bool job36c_cleaned = !fs::exists(job36c, ec);
+        check("c36c-archival-failure-keeps-full-trace-gz",
+              zip36c && gz36c && job36c_cleaned,
+              "zip=" + std::to_string(zip36c) + " gz=" + std::to_string(gz36c) +
+              " cleaned=" + std::to_string(job36c_cleaned));
+
+        // 36d. Default max_full_trace_raw_bytes == 0 (unlimited) keeps full .bbox.jsonl.gz;
+        // explicit non-zero cap skips .bbox.jsonl.gz while still producing Discord ZIP; prune removes orphan .tmp.
+        const fs::path tr36d = tmp / "c36d_trace";
+        const fs::path rep36d = tmp / "c36d_reports";
+        fs::create_directories(tr36d, ec);
+        write_file_atomic(tr36d / "mp_dome-100-1-001.bbox.jsonl",
+                          "{\"k\":\"head\",\"map\":\"mp_dome\"}\n" + std::string(12000, ' ') + "\n{\"k\":\"step\",\"ms\":5000}\n");
+        PackReportOptions o36d_def;
+        o36d_def.reports_dir = rep36d;
+        o36d_def.trace_dir = tr36d;
+        o36d_def.map_name = "mp_dome";
+        o36d_def.gametype = "dom";
+        o36d_def.date_stamp = "20261231_191559";
+        o36d_def.write_full_trace_gz = true;
+        const PackReportResult pr36d_def = pack_playtest_report(o36d_def);
+
+        PackReportOptions o36d;
+        o36d.reports_dir = rep36d;
+        o36d.trace_dir = tr36d;
+        o36d.map_name = "mp_dome";
+        o36d.gametype = "dom";
+        o36d.date_stamp = "20261231_191600";
+        o36d.write_full_trace_gz = true;
+        o36d.max_full_trace_raw_bytes = 4096;  // explicit opt-in cap threshold
+        const PackReportResult pr36d = pack_playtest_report(o36d);
+        const fs::path orphan_tmp = rep36d / "match_20261231_190000_mp_dome_dom.bbox.jsonl.gz.tmp";
+        write_file_atomic(orphan_tmp, "partial-interrupted-gz");
+        prune_reports_dir(rep36d);
+        check("c36d-raw-cap-skips-gz-keeps-zip-and-prunes-orphan-tmp",
+              kDefaultMaxFullTraceRawBytes == 0 &&
+              pr36d_def.ok && !pr36d_def.full_trace_gz_skipped_cap && fs::is_regular_file(pr36d_def.full_trace_gz_path, ec) &&
+              pr36d.ok && pr36d.full_trace_gz_skipped_cap && pr36d.full_trace_gz_path.empty() &&
+              fs::is_regular_file(pr36d.zip_path, ec) && !fs::exists(orphan_tmp, ec),
+              pr36d.error);
+
+        // 36e. Partial archive failure (1 of 2 traces locked exclusively while glog + trace 1 succeed):
+        // must report archived=false, failed_files=1, error naming failed file, AND roll back trace 1
+        // into trace_dir so both traces remain intact for Discord ZIP + fallback .bbox.jsonl.gz!
+        {
+            const fs::path tr36e = tmp / "c36e_trace";
+            const fs::path keep36e = tmp / "c36e_keep";
+            const fs::path glog36e = tmp / "c36e_bwded.log";
+            fs::create_directories(tr36e, ec);
+            const fs::path f1 = tr36e / "mp_alpha-100-1-001.bbox.jsonl";
+            const fs::path f2 = tr36e / "mp_dome-100-2-001.bbox.jsonl";
+            write_file_atomic(f1, "{\"k\":\"head\",\"map\":\"mp_alpha\"}\n{\"k\":\"step\",\"ms\":1000}\n");
+            write_file_atomic(f2, "{\"k\":\"head\",\"map\":\"mp_dome\"}\n{\"k\":\"step\",\"ms\":2000}\n");
+            write_file_atomic(glog36e, "  0:00 InitGame\n");
+            // Hold exclusive non-shared handle on f2 so MoveFileExW and copy_file both fail on f2
+            // while f1 and glog36e succeed.
+            HANDLE lock_h = CreateFileW(f2.c_str(), GENERIC_READ | GENERIC_WRITE, 0, nullptr,
+                                        OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+            BlackboxArchiveResult partial = archive_blackbox_from_sources(
+                tr36e, {{glog36e, "bwded_27573.log"}}, keep36e, "mp_dome", "20261231_191700",
+                kDefaultBlackboxKeepSessions, /*move_trace_files=*/true);
+            if (lock_h != INVALID_HANDLE_VALUE) CloseHandle(lock_h);
+            const bool both_intact_in_staging = fs::is_regular_file(f1, ec) && fs::is_regular_file(f2, ec);
+            check("c36e-partial-archive-failure-rolls-back-and-reports-error",
+                  lock_h != INVALID_HANDLE_VALUE &&
+                  !partial.archived && !partial.all_traces_archived &&
+                  partial.failed_files == 1 && partial.glog_count == 1 &&
+                  partial.error.find("mp_dome-100-2-001.bbox.jsonl") != std::string::npos &&
+                  both_intact_in_staging,
+                  "err=" + partial.error + " intact=" + std::to_string(both_intact_in_staging));
+        }
+
+        // 36f. Real Blackbox v2 schema ("type":"head/rules/phase/lobby/end" with "ms": +
+        // "type":"step" -> "type":"players"/"row" WITHOUT "ms": inheriting cur_ms) AND
+        // fair multi-bookmark core +-10 s retention (Bookmark #1 never starves Bookmark #2).
+        {
+            const bool meta_ok =
+                is_header_or_meta_jsonl("{\"type\":\"head\",\"v\":2,\"ms\":0,\"map\":\"mp_alpha\"}") &&
+                is_header_or_meta_jsonl("{\"type\":\"rules\",\"ms\":0}") &&
+                is_header_or_meta_jsonl("{\"type\":\"phase\",\"ms\":50}") &&
+                is_header_or_meta_jsonl("{\"type\":\"lobby\",\"ms\":100,\"seed\":555}") &&
+                is_header_or_meta_jsonl("{\"type\":\"end\",\"ms\":400000}") &&
+                !is_header_or_meta_jsonl("{\"type\":\"step\",\"ms\":1000}") &&
+                !is_header_or_meta_jsonl("{\"type\":\"players\",\"p\":[[0,1,2,3]]}") &&
+                !is_header_or_meta_jsonl("{\"type\":\"row\",\"bot\":1,\"pos\":[10,20,30]}");
+
+            std::vector<std::string> v2_lines;
+            v2_lines.push_back("{\"type\":\"head\",\"v\":2,\"ms\":0,\"map\":\"mp_alpha\"}");
+            v2_lines.push_back("{\"type\":\"rules\",\"ms\":0,\"maxclients\":18}");
+            v2_lines.push_back("{\"type\":\"phase\",\"ms\":50,\"phase\":\"playing\"}");
+            v2_lines.push_back("{\"type\":\"lobby\",\"ms\":100,\"seed\":555,\"chemistry\":\"sweaty\"}");
+            for (int sec = 0; sec <= 240; ++sec) {
+                v2_lines.push_back("{\"type\":\"step\",\"ms\":" + std::to_string(sec * 1000) + "}");
+                v2_lines.push_back("{\"type\":\"players\",\"p\":[[0,10,20,30]],\"tag\":\"P_" + std::to_string(sec) + "\"}");
+                v2_lines.push_back("{\"type\":\"row\",\"bot\":1,\"tag\":\"R_" + std::to_string(sec) + "\"}");
+            }
+            v2_lines.push_back("{\"type\":\"end\",\"ms\":240000,\"why\":\"game-shutdown\"}");
+            const auto bms_v2 = parse_bookmarks_from_glog(
+                "  2:00 Bot Warfare bookmark: t 120000 map mp_alpha mode dom pos 1,2,3 bot 1 ref viewed note v2 check\n");
+            const SliceResult sl_v2 = slice_bbox_lines(v2_lines, bms_v2, 10000, 1024 * 1024);
+            const bool v2_inherit_ok =
+                sl_v2.jsonl.find("\"type\":\"head\"") != std::string::npos &&
+                sl_v2.jsonl.find("\"type\":\"lobby\"") != std::string::npos &&
+                sl_v2.jsonl.find("\"type\":\"end\"") != std::string::npos &&
+                sl_v2.jsonl.find("\"tag\":\"P_120\"") != std::string::npos &&
+                sl_v2.jsonl.find("\"tag\":\"R_120\"") != std::string::npos &&
+                sl_v2.jsonl.find("\"tag\":\"R_110\"") != std::string::npos &&
+                sl_v2.jsonl.find("\"tag\":\"R_130\"") != std::string::npos &&
+                sl_v2.jsonl.find("\"tag\":\"R_10\"") == std::string::npos &&
+                sl_v2.jsonl.find("\"tag\":\"R_230\"") == std::string::npos;
+
+            // Also verify centered per-bookmark selection under tight overflow cap:
+            // On a busy window [t-2000 .. t+2000] where total bytes >> raw_cap, BOTH bookmarks must
+            // keep their exact bug moment (t=100000 & t=320000) and drop outer edges (t-2000) first!
+            std::vector<report_stream_detail::CandidateLine> fb_cands;
+            uint64_t fseq = 0;
+            for (int off = -2000; off <= 2000; off += 100) {
+                fb_cands.push_back(report_stream_detail::CandidateLine{
+                    0, 0, fseq++, 100000 + off, true, false,
+                    "{\"type\":\"row\",\"bm\":1,\"off\":" + std::to_string(off) + ",\"p\":\"" + std::string(120, 'a') + "\"}"});
+            }
+            for (int off = -2000; off <= 2000; off += 100) {
+                fb_cands.push_back(report_stream_detail::CandidateLine{
+                    0, 1, fseq++, 320000 + off, true, false,
+                    "{\"type\":\"row\",\"bm\":2,\"off\":" + std::to_string(off) + ",\"p\":\"" + std::string(120, 'b') + "\"}"});
+            }
+            const auto bms2 = parse_bookmarks_from_glog(
+                "  1:40 Bot Warfare bookmark: t 100000 map mp_alpha mode dom pos 1,2,3 bot 1 ref viewed note bm1\n"
+                "  5:20 Bot Warfare bookmark: t 320000 map mp_alpha mode dom pos 4,5,6 bot 2 ref viewed note bm2\n");
+            const SliceResult fb_sl = report_stream_detail::slice_candidates_in_memory(
+                fb_cands, fb_cands.size(), bms2, {{0, 1}}, {0, 0}, 2000, 1600, {});
+            const bool fb_fair_ok = fb_sl.overflowed_raw_cap &&
+                                    fb_sl.jsonl.find("\"bm\":1,\"off\":0") != std::string::npos &&
+                                    fb_sl.jsonl.find("\"bm\":2,\"off\":0") != std::string::npos &&
+                                    fb_sl.jsonl.find("\"off\":-2000") == std::string::npos;
+
+            check("c36f-blackbox-v2-schema-and-inherited-ms",
+                  meta_ok && v2_inherit_ok && fb_fair_ok,
+                  "meta_ok=" + std::to_string(meta_ok) + " inherit_ok=" + std::to_string(v2_inherit_ok) +
+                  " fb_fair=" + std::to_string(fb_fair_ok));
+        }
+    }
+
+    const DirSnapshot real_reports_after = snapshot_dir_state(real_reports_dir);
+    check("c34c-selftest-never-touches-real-reports-dir",
+          real_reports_after == real_reports_before,
+          "before=" + std::to_string(real_reports_before.entries.size()) +
+          " after=" + std::to_string(real_reports_after.entries.size()));
+
     fs::remove_all(tmp, ec);
     std::printf("SELFTEST: %s (%d failures)\n", fails == 0 ? "PASS" : "FAIL", fails);
     return fails == 0 ? 0 : 1;
@@ -2737,6 +3558,7 @@ int run_bundle_selftest(const fs::path& source) {
     std::error_code ec;
     const fs::path root = fs::temp_directory_path() /
                           ("bwded_bundle_selftest_" + std::to_string(GetCurrentProcessId()));
+    const ScopedSelftestReportsDir reports_guard(root / "selftest_reports");
     const fs::path bundle = root / "plugins" / "bwded";
     fs::remove_all(root, ec);
     const auto source_before = tree_hashes(source);
@@ -2864,6 +3686,12 @@ int run_bundle_selftest(const fs::path& source) {
 int main(int argc, char** argv) {
     fs::path selftest_bundle;
     fs::path selftest_report_dir;
+    fs::path selftest_report_mm_dir;
+    fs::path selftest_report_multimap_dir;
+    fs::path bench_report_dir;
+    int bench_report_mb = 200;
+    fs::path drain_jobs_dir;
+    fs::path problem_log_path;
     fs::path root;
     int port = 0;
     uint32_t game_pid = 0;
@@ -2884,6 +3712,14 @@ int main(int argc, char** argv) {
         if (a == "--selftest") do_selftest = true;
         else if (a == "--selftest-bundle" && i + 1 < argc) selftest_bundle = argv[++i];
         else if (a == "--selftest-report" && i + 1 < argc) selftest_report_dir = argv[++i];
+        else if (a == "--selftest-report-multimember" && i + 1 < argc) selftest_report_mm_dir = argv[++i];
+        else if (a == "--selftest-report-multimap" && i + 1 < argc) selftest_report_multimap_dir = argv[++i];
+        else if (a == "--bench-report" && i + 1 < argc) {
+            bench_report_dir = argv[++i];
+            if (i + 1 < argc && argv[i + 1][0] != '-') bench_report_mb = std::clamp(std::atoi(argv[++i]), 1, 512);
+        }
+        else if (a == "--drain-report-jobs" && i + 1 < argc) drain_jobs_dir = argv[++i];
+        else if (a == "--log-problem" && i + 1 < argc) problem_log_path = argv[++i];
         else if (a == "--check-game-running") check_game_running = true;
         else if (a == "--sweep") do_sweep = true;
         else if (a == "--selftest-fake-ready") fake_ready_mode = true;
@@ -2902,6 +3738,9 @@ int main(int argc, char** argv) {
         else if (a == "--game-pid" && i + 1 < argc) game_pid = static_cast<uint32_t>(std::strtoul(argv[++i], nullptr, 10));
     }
 
+    if (!drain_jobs_dir.empty()) {
+        return drain_report_jobs_dir(drain_jobs_dir, problem_log_path, /*use_mutex=*/true);
+    }
     if (send_quit_pid != 0) {
         return send_console_line_attached(send_quit_pid, "quit") ? 0 : 1;
     }
@@ -2955,6 +3794,229 @@ int main(int argc, char** argv) {
         std::printf("REPORT_ZIP=%s\nREPORT_GZ=%s\n", pr.zip_path.string().c_str(), pr.full_trace_gz_path.string().c_str());
         return 0;
     }
+    if (!selftest_report_mm_dir.empty()) {
+        // Generate >5 MB synthetic trace (forcing >=2 RFC 1952 4 MB gzip members with PII across boundary)
+        std::error_code ec;
+        const fs::path trace_dir = selftest_report_mm_dir / "trace_in";
+        const fs::path out_dir = selftest_report_mm_dir / "reports_out";
+        fs::create_directories(trace_dir, ec);
+        const std::string syn_user = "BoundarySecret99";
+        size_t total_lines = 0;
+        {
+            std::ofstream tf(trace_dir / "mp_dome-100-1-001.bbox.jsonl", std::ios::binary | std::ios::trunc);
+            tf << "{\"k\":\"head\",\"map\":\"mp_dome\",\"gametype\":\"dom\"}\n";
+            ++total_lines;
+            tf << "{\"k\":\"lobby\",\"seed\":4242,\"chemistry\":\"sweaty\"}\n";
+            ++total_lines;
+            size_t bytes_written = 0;
+            int step = 0;
+            while (bytes_written < 5500000) {
+                ++step;
+                std::string ln = "{\"k\":\"step\",\"step\":" + std::to_string(step) +
+                                 ",\"ms\":" + std::to_string(step * 50) +
+                                 ",\"bot\":3,\"pos\":[120,340,16],\"note\":\"u=" + syn_user +
+                                 " ip=192.168.7.55 pad=abcdefghijklmnopqrstuvwxyz0123456789abcdef\"}\n";
+                tf.write(ln.data(), static_cast<std::streamsize>(ln.size()));
+                bytes_written += ln.size();
+                ++total_lines;
+            }
+        }
+        PackReportOptions opts;
+        opts.reports_dir = out_dir;
+        opts.trace_dir = trace_dir;
+        opts.map_name = "mp_dome";
+        opts.gametype = "dom";
+        opts.date_stamp = "20261231_190000";
+        opts.extra_usernames = {syn_user};
+        opts.write_full_trace_gz = true;
+        const PackReportResult pr = pack_playtest_report(opts);
+        if (!pr.ok) {
+            std::printf("FAIL selftest-report-multimember: %s\n", pr.error.c_str());
+            return 1;
+        }
+        std::printf("REPORT_ZIP=%s\nREPORT_GZ=%s\nEXPECTED_LINES=%zu\n",
+                    pr.zip_path.string().c_str(), pr.full_trace_gz_path.string().c_str(), total_lines);
+        return 0;
+    }
+    if (!selftest_report_multimap_dir.empty()) {
+        std::error_code ec;
+        const fs::path trace_dir = selftest_report_multimap_dir / "trace_in";
+        const fs::path out_dir = selftest_report_multimap_dir / "reports_out";
+        fs::create_directories(trace_dir, ec);
+        // 3-map session where alphabetical order (alpha, dome, terminal) != chronological series order (terminal=1, alpha=2, dome=3)
+        {
+            std::ostringstream s1;
+            s1 << "{\"k\":\"head\",\"map\":\"mp_terminal_cls\",\"gametype\":\"dom\"}\n";
+            for (int sec = 0; sec <= 240; ++sec) {
+                s1 << "{\"k\":\"step\",\"ms\":" << (sec * 1000) << ",\"tag\":\"MAP_TERM_ONLY\"}\n";
+            }
+            write_file_atomic(trace_dir / "mp_terminal_cls-100-1-001.bbox.jsonl", s1.str());
+        }
+        {
+            std::ostringstream s2;
+            s2 << "{\"k\":\"head\",\"map\":\"mp_alpha\",\"gametype\":\"dom\"}\n";
+            for (int sec = 0; sec <= 240; ++sec) {
+                s2 << "{\"k\":\"step\",\"ms\":" << (sec * 1000) << ",\"tag\":\"MAP_ALPHA_HIT\"}\n";
+            }
+            write_file_atomic(trace_dir / "mp_alpha-100-2-001.bbox.jsonl", s2.str());
+        }
+        {
+            std::ostringstream s3p1;
+            s3p1 << "{\"k\":\"head\",\"map\":\"mp_dome\",\"gametype\":\"dom\"}\n";
+            s3p1 << "{\"k\":\"lobby\",\"seed\":777,\"chemistry\":\"chaotic\"}\n";
+            for (int sec = 0; sec <= 180; ++sec) {
+                s3p1 << "{\"k\":\"step\",\"ms\":" << (sec * 1000) << ",\"tag\":\"MAP_DOME_P1\"}\n";
+            }
+            write_file_atomic(trace_dir / "mp_dome-100-3-001.bbox.jsonl", s3p1.str());
+            std::ostringstream s3p2;
+            for (int sec = 181; sec <= 190; ++sec) {
+                s3p2 << "{\"k\":\"step\",\"ms\":" << (sec * 1000) << ",\"tag\":\"MAP_DOME_P2\"}\n";
+            }
+            write_file_atomic(trace_dir / "mp_dome-100-3-002.bbox.jsonl", s3p2.str());
+        }
+
+        // 1. !bug on mp_alpha at t=120000 -> must isolate mp_alpha only (not mp_terminal_cls or mp_dome)
+        PackReportOptions ob;
+        ob.reports_dir = out_dir;
+        ob.trace_dir = trace_dir;
+        ob.map_name = "mp_dome";
+        ob.gametype = "dom";
+        ob.date_stamp = "20261231_190100";
+        ob.glog_text = "  2:00 Bot Warfare bookmark: t 120000 map mp_alpha mode dom pos 1,2,3 bot 2 ref viewed note alpha bug\n";
+        ob.write_full_trace_gz = false;
+        const PackReportResult pr_bug = pack_playtest_report(ob);
+
+        // 2. No bookmarks -> must tail mp_dome series 3 (both -002 and -001 with k:lobby seed=777), NOT mp_terminal_cls
+        PackReportOptions onb = ob;
+        onb.date_stamp = "20261231_190200";
+        onb.glog_text = "  0:00 InitGame\n";
+        onb.write_full_trace_gz = false;
+        const PackReportResult pr_nobm = pack_playtest_report(onb);
+
+        // 3. Cap exceeded -> skips .gz, notes reason in match_meta.json & bookmarks.txt, still writes valid ZIP
+        PackReportOptions ocap = onb;
+        ocap.date_stamp = "20261231_190300";
+        ocap.write_full_trace_gz = true;
+        ocap.max_full_trace_raw_bytes = 4096;
+        const PackReportResult pr_cap = pack_playtest_report(ocap);
+
+        // 4. Real Blackbox v2 schema + 2 bookmarks under tight candidate budget (proves inherited cur_ms
+        // for type:players/row, fair core +-10 s reservation so Bookmark #1 never starves Bookmark #2,
+        // and kAttempts step-down when +-45 s exceeds raw_cap).
+        const fs::path v2_dir = selftest_report_multimap_dir / "trace_v2";
+        fs::create_directories(v2_dir, ec);
+        {
+            std::ofstream vf(v2_dir / "mp_alpha-100-1-001.bbox.jsonl", std::ios::binary | std::ios::trunc);
+            vf << "{\"type\":\"head\",\"v\":2,\"ms\":0,\"map\":\"mp_alpha\",\"gametype\":\"dom\"}\n";
+            vf << "{\"type\":\"rules\",\"ms\":0,\"maxclients\":18}\n";
+            vf << "{\"type\":\"phase\",\"ms\":50,\"phase\":\"playing\"}\n";
+            vf << "{\"type\":\"lobby\",\"ms\":100,\"seed\":888,\"chemistry\":\"sweaty\"}\n";
+            std::mt19937 rng(0x51525354u);
+            auto make_incomp = [&](size_t n) {
+                static const char kHex[] = "0123456789abcdef";
+                std::string s;
+                s.reserve(n);
+                for (size_t i = 0; i < n; ++i) s.push_back(kHex[rng() & 15u]);
+                return s;
+            };
+            for (int sec = 0; sec <= 400; ++sec) {
+                vf << "{\"type\":\"step\",\"ms\":" << (sec * 1000) << ",\"seq\":" << sec << "}\n";
+                vf << "{\"type\":\"players\",\"p\":[[0,10,20,30]],\"tag\":\"V2P_" << sec << "\",\"pad\":\"" << make_incomp(140) << "\"}\n";
+                vf << "{\"type\":\"row\",\"bot\":1,\"tag\":\"V2R_" << sec << "\",\"pad\":\"" << make_incomp(140) << "\"}\n";
+            }
+            vf << "{\"type\":\"end\",\"ms\":400000,\"why\":\"game-shutdown\"}\n";
+        }
+        PackReportOptions ov2;
+        ov2.reports_dir = out_dir;
+        ov2.trace_dir = v2_dir;
+        ov2.map_name = "mp_alpha";
+        ov2.gametype = "dom";
+        ov2.date_stamp = "20261231_190400";
+        ov2.glog_text =
+            "  1:40 Bot Warfare bookmark: t 100000 map mp_alpha mode dom pos 1,2,3 bot 1 ref viewed note bm1\n"
+            "  5:20 Bot Warfare bookmark: t 320000 map mp_alpha mode dom pos 4,5,6 bot 2 ref viewed note bm2\n";
+        ov2.write_full_trace_gz = false;
+        // Force genuine step-down: +-45 s high-entropy slice (~30 KB compressed) exceeds max_zip_bytes=16 KB,
+        // so kAttempts must step down to a tighter window (<45 s) while preserving BOTH bm1 and bm2!
+        ov2.max_candidate_slice_bytes = 128 * 1024;
+        ov2.max_zip_bytes = 16 * 1024;
+        const PackReportResult pr_v2 = pack_playtest_report(ov2);
+
+        if (!pr_bug.ok || !pr_nobm.ok || !pr_cap.ok || !pr_v2.ok) {
+            std::printf("FAIL selftest-report-multimap\n");
+            return 1;
+        }
+        std::printf("ZIP_BUG=%s\nZIP_NOBM=%s\nZIP_CAP=%s\nCAP_GZ=%s\nZIP_V2=%s\nV2_WIN=%lld\n",
+                    pr_bug.zip_path.string().c_str(),
+                    pr_nobm.zip_path.string().c_str(),
+                    pr_cap.zip_path.string().c_str(),
+                    pr_cap.full_trace_gz_path.string().c_str(),
+                    pr_v2.zip_path.string().c_str(),
+                    static_cast<long long>(pr_v2.used_window_sec));
+        return 0;
+    }
+    if (!bench_report_dir.empty()) {
+        std::error_code ec;
+        fs::remove_all(bench_report_dir, ec);
+        const fs::path trace_dir = bench_report_dir / "trace_in";
+        const fs::path out_dir = bench_report_dir / "reports_out";
+        fs::create_directories(trace_dir, ec);
+        const uint64_t target_bytes = static_cast<uint64_t>(bench_report_mb) * 1024ull * 1024ull;
+        const uint64_t per_file = target_bytes / 2;
+        const auto t_gen0 = std::chrono::steady_clock::now();
+        for (int fidx = 1; fidx <= 2; ++fidx) {
+            const std::string map = (fidx == 1) ? "mp_alpha" : "mp_dome";
+            std::ofstream tf(trace_dir / (map + "-100-" + std::to_string(fidx) + "-001.bbox.jsonl"),
+                             std::ios::binary | std::ios::trunc);
+            tf << "{\"k\":\"head\",\"map\":\"" << map << "\",\"gametype\":\"dom\"}\n";
+            tf << "{\"k\":\"lobby\",\"seed\":12345,\"chemistry\":\"balanced\"}\n";
+            uint64_t written = 0;
+            int step = 0;
+            while (written < per_file) {
+                ++step;
+                char buf[256];
+                const int n = std::snprintf(
+                    buf, sizeof(buf),
+                    "{\"k\":\"step\",\"step\":%d,\"ms\":%d,\"bot\":%d,\"pos\":[%d,%d,%d],\"vel\":[%d,%d,0],\"st\":\"move\",\"wp\":%d,\"goal\":%d,\"vis\":%d}\n",
+                    step, step * 50, step % 12, (step * 7) % 2000, (step * 11) % 2000, 16,
+                    (step * 3) % 190, (step * 5) % 190, step % 512, (step + 17) % 512, step % 2);
+                if (n > 0) {
+                    tf.write(buf, n);
+                    written += static_cast<uint64_t>(n);
+                }
+            }
+        }
+        const auto t_pack0 = std::chrono::steady_clock::now();
+        PackReportOptions opts;
+        opts.reports_dir = out_dir;
+        opts.trace_dir = trace_dir;
+        opts.map_name = "mp_dome";
+        opts.gametype = "dom";
+        opts.date_stamp = "20261231_200000";
+        opts.glog_text = "  2:00 Bot Warfare bookmark: t 120000 map mp_alpha mode dom pos 10,20,30 bot 3 ref viewed note bench check\n";
+        opts.write_full_trace_gz = true;
+        const PackReportResult pr = pack_playtest_report(opts);
+        const auto t_pack1 = std::chrono::steady_clock::now();
+        const double gen_s = std::chrono::duration<double>(t_pack0 - t_gen0).count();
+        const double pack_s = std::chrono::duration<double>(t_pack1 - t_pack0).count();
+        PROCESS_MEMORY_COUNTERS pmc = {};
+        double peak_mb = 0.0;
+        if (K32GetProcessMemoryInfo(GetCurrentProcess(), &pmc, sizeof(pmc))) {
+            peak_mb = static_cast<double>(pmc.PeakWorkingSetSize) / (1024.0 * 1024.0);
+        }
+        const uint64_t gz_bytes = (!pr.full_trace_gz_path.empty() && fs::is_regular_file(pr.full_trace_gz_path, ec))
+                                      ? fs::file_size(pr.full_trace_gz_path, ec) : 0;
+        const double raw_mb = static_cast<double>(pr.total_raw_trace_bytes) / (1024.0 * 1024.0);
+        const double mbps = (pack_s > 0.001) ? (raw_mb / pack_s) : 0.0;
+        std::printf("BENCH_REPORT ok=%d raw=%.1fMB gen=%.2fs pack=%.2fs throughput=%.1fMB/s peak_rss=%.1fMB zip=%lluB gz=%lluB skipped_cap=%d err=%s\n",
+                    pr.ok ? 1 : 0, raw_mb, gen_s, pack_s, mbps, peak_mb,
+                    static_cast<unsigned long long>(pr.zip_bytes),
+                    static_cast<unsigned long long>(gz_bytes),
+                    pr.full_trace_gz_skipped_cap ? 1 : 0,
+                    pr.error.c_str());
+        fs::remove_all(bench_report_dir, ec);
+        return pr.ok ? 0 : 1;
+    }
     if (do_selftest) return run_selftest();
     if (!selftest_bundle.empty()) return run_bundle_selftest(selftest_bundle);
     if (sample_names_n > 0) {
@@ -2999,7 +4061,8 @@ int main(int argc, char** argv) {
                 self_exe_buf, "--fake-server", "20000",
                 "--ready-root", root.string(), "--port", std::to_string(port), "--map", "mp_paris",
             };
-            return run_session(root, port, game_pid, &fake_argv);
+            return run_session(root, port, game_pid, &fake_argv,
+                               root / "storage" / "iw5" / "bwded" / "selftest_reports");
         }
         return run_session(root, port, game_pid);
     }

@@ -27,7 +27,7 @@
 namespace botbox {
 
 constexpr int kFormat = 1;                                       // the file format
-constexpr int kRecorder = 1;                                     // what is recorded, and how
+constexpr int kRecorder = 2;                                     // what is recorded, and how (v2: pitch/gaze/posture/cues)
 constexpr int kMaxBots = botnav::hal::GameTraits::kMaxClients;
 constexpr std::uint64_t kSplitBytes = 250ull * 1024ull * 1024ull;
 constexpr std::uint64_t kMinFreeBytes = 10ull * 1024ull * 1024ull * 1024ull;

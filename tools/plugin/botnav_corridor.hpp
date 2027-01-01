@@ -231,6 +231,7 @@ struct CorridorIn {
     // Default false preserves legacy behavior for callers that opt out.
     int32_t  pm_time_ms = 0;            // ps+0x08 pm_time ms (jump_slowdown countdown when pm_flags & 0x2000)
     bool     mantle_fix = false;
+    float    eye_offset_z = 60.0f;      // Stance-matched eye height above origin.z (stand ~60, crouch ~40, prone ~11)
 #ifdef BOTNAV_GAME_T4
     // Preserve stuck_ref_ms/stuck_ref_pos across goal_seq retargets when displaced < 22 u
     // (stops 0.4-2.0 s script refreshes from resetting the 3.0 s stuck clock). Default false.
@@ -1088,27 +1089,117 @@ private:
         out.move_target = move_tgt;
         out.move_flags = flags;
 
-        // Corner-slicing lookahead: smoothly pre-turn down nxt->look_ahead
-        // starting 135 u before a corner, reaching 100% post-corner gaze by 40 u!
-        Vec3f look_pt{target.x, target.y, target.z + 50.0f};
+        // Stance-matched eye height + zero-ray geometric corner pieing + <= 24 u handoff continuity:
+        //   - Replaces hardcoded +50.0f with clampf(in.eye_offset_z, 11.0f, 64.0f) so stand/crouch/prone
+        //     corridors track at exact eye level (0 deg) while stairs pitch smoothly within [-18 deg, +20 deg].
+        //   - Holds corridor_look_pt past the revealing corner edge until <= 55 u (zero inside-wall aim),
+        //     then blends smoothly into nxt->look_ahead over the final 55 u.
+        //   - Synthesizes eye + move_dir * 240 u across <= 24 u waypoint handoffs so has_corridor_look
+        //     never drops to tier = 0 mid-walk.
+#ifdef CORRIDOR_MUTANT_HARDCODED_EYE_50
+        const float eye_off_z = 50.0f;
+#else
+        const float eye_off_z = fastmove::clampf(in.eye_offset_z, 11.0f, 64.0f);
+#endif
+        const float eye_z = in.origin.z + eye_off_z;
+        const float d2_tgt = detail::dist2d(in.origin, target);
+        auto make_projected_look = [&](float dir_x, float dir_y, float ref_dz, float ref_d2, float proj_d) noexcept -> Vec3f {
+            const float d = (proj_d >= 240.0f) ? proj_d : 240.0f;
+            float look_dz = 0.0f;
+            if (ref_d2 > 1.0f && std::fabs(ref_dz) > 24.0f) {
+                // CoD pitch: up (+dz) <= 18 deg, down (-dz) <= 20 deg
+                const float raw_dz = (ref_dz / ref_d2) * d;
+                const float max_up = d * 0.32491970f;    // tan(18 deg)
+                const float max_down = d * 0.36397023f;  // tan(20 deg)
+                look_dz = fastmove::clampf(raw_dz, -max_down, max_up);
+            }
+            return Vec3f{in.origin.x + dir_x * d, in.origin.y + dir_y * d, eye_z + look_dz};
+        };
+
+        float fwd_x = 0.0f, fwd_y = 0.0f;
+        bool has_fwd = false;
+        if (d2_tgt > 1.0f) {
+            fwd_x = (target.x - in.origin.x) / d2_tgt;
+            fwd_y = (target.y - in.origin.y) / d2_tgt;
+            has_fwd = true;
+        } else if (nxt != nullptr && nxt->has_look_ahead && detail::dist2d(target, nxt->look_ahead) > 1.0f) {
+            const float dl = detail::dist2d(target, nxt->look_ahead);
+            fwd_x = (nxt->look_ahead.x - target.x) / dl;
+            fwd_y = (nxt->look_ahead.y - target.y) / dl;
+            has_fwd = true;
+        } else if (detail::dist2d(in.origin, in.goal_pos) > 1.0f) {
+            const float dg = detail::dist2d(in.origin, in.goal_pos);
+            fwd_x = (in.goal_pos.x - in.origin.x) / dg;
+            fwd_y = (in.goal_pos.y - in.origin.y) / dg;
+            has_fwd = true;
+        } else {
+            const float spd2 = std::hypot(in.velocity.x, in.velocity.y);
+            if (spd2 > 5.0f) {
+                fwd_x = in.velocity.x / spd2;
+                fwd_y = in.velocity.y / spd2;
+                has_fwd = true;
+            } else {
+                detail::yaw_to_dir(in.viewangles.y, fwd_x, fwd_y);
+                has_fwd = true;
+            }
+        }
+
+        const float edge_proj = (d2_tgt >= 240.0f) ? d2_tgt : 240.0f;
+        Vec3f look_pt = has_fwd
+            ? make_projected_look(fwd_x, fwd_y, target.z - in.origin.z, d2_tgt, edge_proj)
+            : Vec3f{target.x, target.y, eye_z};
+
 #ifndef CORRIDOR_MUTANT_NO_CORNER_SLICE
         if (nxt != nullptr && nxt->has_look_ahead) {
-            const float d2_tgt = detail::dist2d(in.origin, target);
             const float d2_leg = detail::dist2d(target, nxt->look_ahead);
+#ifdef CORRIDOR_MUTANT_EARLY_135U_WALL_BLEND
             if (d2_tgt <= 135.0f && d2_leg >= 24.0f) {
                 const float t = fastmove::clampf((135.0f - d2_tgt) * (1.0f / 95.0f), 0.0f, 1.0f);
                 look_pt.x = target.x + (nxt->look_ahead.x - target.x) * t;
                 look_pt.y = target.y + (nxt->look_ahead.y - target.y) * t;
-                look_pt.z = (target.z + (nxt->look_ahead.z - target.z) * t) + 50.0f;
+                look_pt.z = (target.z + (nxt->look_ahead.z - target.z) * t) + eye_off_z;
             }
+#else
+            if (d2_tgt <= 55.0f && d2_leg >= 24.0f) {
+                const float t = fastmove::clampf((55.0f - d2_tgt) * (1.0f / 45.0f), 0.0f, 1.0f);
+                const float leg_dx = (nxt->look_ahead.x - target.x) / d2_leg;
+                const float leg_dy = (nxt->look_ahead.y - target.y) / d2_leg;
+                const Vec3f next_pt = make_projected_look(
+                    leg_dx, leg_dy, nxt->look_ahead.z - target.z, d2_leg, (d2_leg >= 240.0f) ? d2_leg : 240.0f);
+                look_pt.x = look_pt.x + (next_pt.x - look_pt.x) * t;
+                look_pt.y = look_pt.y + (next_pt.y - look_pt.y) * t;
+                look_pt.z = look_pt.z + (next_pt.z - look_pt.z) * t;
+#ifndef CORRIDOR_MUTANT_HAIRPIN_COLLAPSES_LOOK
+                // On 170-180 deg hairpin turns, Cartesian lerp can pass within 24 u of in.origin
+                // around t ~= 0.5 and drop has_corridor_look: renormalize XY out to >= 240 u.
+                const float bdx = look_pt.x - in.origin.x;
+                const float bdy = look_pt.y - in.origin.y;
+                const float bd2 = std::hypot(bdx, bdy);
+                if (bd2 < 240.0f) {
+                    const float rdx = (bd2 > 1e-3f) ? (bdx / bd2) : ((t >= 0.5f) ? leg_dx : fwd_x);
+                    const float rdy = (bd2 > 1e-3f) ? (bdy / bd2) : ((t >= 0.5f) ? leg_dy : fwd_y);
+                    look_pt.x = in.origin.x + rdx * 240.0f;
+                    look_pt.y = in.origin.y + rdy * 240.0f;
+                }
+#endif
+            }
+#endif
         }
 #else
         (void)nxt;
 #endif
+
+#ifdef CORRIDOR_MUTANT_DROPS_LOOK_UNDER_24U
+        if (d2_tgt > 24.0f && detail::dist2d_sq(look_pt, in.origin) > 24.0f * 24.0f) {
+            out.has_corridor_look = true;
+            out.corridor_look_pt = look_pt;
+        }
+#else
         if (detail::dist2d_sq(look_pt, in.origin) > 24.0f * 24.0f) {
             out.has_corridor_look = true;
             out.corridor_look_pt = look_pt;
         }
+#endif
     }
 
     // Fight legs' sideways bias: `target` moved by in.bias, or `target` itself if there's no bias or its way isn't
@@ -1787,7 +1878,7 @@ private:
                     detail::yaw_to_dir(lk.yaw, lx, ly);
                     out.has_corridor_look = true;
                     out.corridor_look_pt = Vec3f{in.origin.x + 64.0f * lx, in.origin.y + 64.0f * ly,
-                                                 in.origin.z + 50.0f};
+                                                 in.origin.z + fastmove::clampf(in.eye_offset_z, 11.0f, 64.0f)};
 #ifndef CORRIDOR_MUTANT_MANTLE_DROPS_AIRBORNE_JUMP
                 } else if (!in.on_ground && s.jump_pulsed && (in.now_ms - s.last_jump_pulse_ms) <= 350) {
                     mf |= kFmFlagJump;
@@ -1868,14 +1959,67 @@ private:
 
         // ---- Case E: Jump / RunJump (LINK_JUMP == 6, LINK_RUNJUMP == 7)
         {
+            // (c) Fail-fast on missed roof jump: once airborne and back on ground > 48 u below
+            //     min(lk.point.z, lk.land.z), immediately abort + add_avoid_link + replan!
+#ifndef CORRIDOR_MUTANT_JUMP_FALL_NO_FAILFAST
+            const float min_link_z = (lk.point.z < lk.land.z) ? lk.point.z : lk.land.z;
+            if (s.link_left_ground && in.on_ground && in.origin.z < (min_link_z - 48.0f)) {
+                ++stats_.proc_fails;
+                add_avoid_link(s, lk.link_id, in.now_ms, s.link_older);
+                s.link_phase = PHASE_NONE;
+                drop_route(s, PlanCause{PlanWhy::kLinkFailed, lk.link_id});
+                out = CorridorOut{};
+                out.goal_status = botbody::kGoalStatusMoving;
+                out.move_action = MOVE_FM_OFF;
+                return false;
+            }
+#endif
+
             float ax = 0.0f, ay = 0.0f;
             detail::yaw_to_dir(lk.yaw, ax, ay);
             const float ru = fastmove::clampf(lk.runup > 0.0f ? lk.runup : 64.0f, 32.0f, 128.0f);
+            // Keep backtrack arrival strictly outside the 20 u takeoff zone even on 32 u short runups!
+            const float back_arr_r = (ru * 0.35f < 20.0f) ? (ru * 0.35f) : 20.0f;
             const Vec3f back_pt{lk.point.x - ax * ru, lk.point.y - ay * ru, lk.point.z};
             const bool want_sprint = (lk.link_kind == LINK_RUNJUMP) || (lk.vmin > in.max_walk_speed * 0.98f);
+            const float min_launch_spd = lk.vmin * 0.85f;
+#ifdef CORRIDOR_MUTANT_JUMP_IGNORES_FORWARD_VELOCITY
+            const float fwd_spd = std::hypot(in.velocity.x, in.velocity.y);
+#else
+            const float fwd_spd = in.velocity.x * ax + in.velocity.y * ay;
+#endif
+
+            // (b) Walkable PHASE_BACKTRACK guard: confirm continuous floor along lk.point -> back_pt
+            //     within |dz| <= 18 u (via cb.is_point_walkable at z = lk.point.z) before backtracking.
+            auto backtrack_walkable = [&]() noexcept -> bool {
+#ifdef CORRIDOR_MUTANT_JUMP_BLIND_BACKTRACK
+                return true;
+#else
+                if (!cb.is_point_walkable) return true;
+                const Vec3f p25{lk.point.x - ax * (ru * 0.25f), lk.point.y - ay * (ru * 0.25f), lk.point.z};
+                const Vec3f p50{lk.point.x - ax * (ru * 0.50f), lk.point.y - ay * (ru * 0.50f), lk.point.z};
+                const Vec3f p75{lk.point.x - ax * (ru * 0.75f), lk.point.y - ay * (ru * 0.75f), lk.point.z};
+                return cb.is_point_walkable(p25, cb.user) &&
+                       cb.is_point_walkable(p50, cb.user) &&
+                       cb.is_point_walkable(p75, cb.user) &&
+                       cb.is_point_walkable(back_pt, cb.user);
+#endif
+            };
 
             if (s.link_phase == PHASE_BACKTRACK) {
-                if (detail::dist2d(in.origin, back_pt) <= 20.0f) {
+                if (!backtrack_walkable()) {
+                    if (fwd_spd < min_launch_spd) {
+                        ++stats_.proc_fails;
+                        add_avoid_link(s, lk.link_id, in.now_ms, s.link_older);
+                        s.link_phase = PHASE_NONE;
+                        drop_route(s, PlanCause{PlanWhy::kLinkFailed, lk.link_id});
+                        out = CorridorOut{};
+                        out.goal_status = botbody::kGoalStatusMoving;
+                        out.move_action = MOVE_FM_OFF;
+                        return false;
+                    }
+                    s.link_phase = PHASE_APPROACH;
+                } else if (detail::dist2d(in.origin, back_pt) <= back_arr_r) {
                     s.link_phase = PHASE_APPROACH;
                 } else {
                     out.move_action = MOVE_SET_TARGET;
@@ -1888,9 +2032,53 @@ private:
             const float d2_take = detail::dist2d(in.origin, lk.point);
             if (s.link_phase == PHASE_APPROACH && d2_take > 20.0f) {
                 out.move_action = MOVE_SET_TARGET;
+#ifdef CORRIDOR_MUTANT_JUMP_BRAKES_AT_TAKEOFF
                 out.move_target = lk.point;
+#else
+                // (a) Pass-through acceleration: once within 28 u of takeoff lip, steer THROUGH
+                //     lk.land (along lk.yaw) instead of lk.point so FastMove accelerates through takeoff!
+                if (d2_take <= 28.0f) {
+                    out.move_target = (detail::dist2d(lk.point, lk.land) >= 16.0f)
+                        ? lk.land
+                        : Vec3f{lk.point.x + ax * 64.0f, lk.point.y + ay * 64.0f, lk.point.z};
+                } else {
+                    out.move_target = lk.point;
+                }
+#endif
                 out.move_flags = want_sprint ? (kFmFlagLink | kFmFlagSprint) : kFmFlagLink;
                 return true;
+            }
+
+            // Projected forward-speed takeoff gate: never launch sideways or backward at <=20 u!
+            // If backtrack is unwalkable, abort + avoid + replan; if walkable, backtrack for a real runup
+            // (or accelerate forward through lk.land if already at back_pt, never pulsing jump backward).
+            if (!s.jump_pulsed && lk.vmin > 0.0f && fwd_spd < min_launch_spd) {
+                if (cb.is_point_walkable && !backtrack_walkable()) {
+                    ++stats_.proc_fails;
+                    add_avoid_link(s, lk.link_id, in.now_ms, s.link_older);
+                    s.link_phase = PHASE_NONE;
+                    drop_route(s, PlanCause{PlanWhy::kLinkFailed, lk.link_id});
+                    out = CorridorOut{};
+                    out.goal_status = botbody::kGoalStatusMoving;
+                    out.move_action = MOVE_FM_OFF;
+                    return false;
+                }
+                if (s.link_phase != PHASE_EXECUTE) {
+                    if (detail::dist2d(in.origin, back_pt) > back_arr_r && fwd_spd <= 20.0f) {
+                        s.link_phase = PHASE_BACKTRACK;
+                        out.move_action = MOVE_SET_TARGET;
+                        out.move_target = back_pt;
+                        out.move_flags = kFmFlagLink;
+                    } else {
+                        s.link_phase = PHASE_APPROACH;
+                        out.move_action = MOVE_SET_TARGET;
+                        out.move_target = (detail::dist2d(lk.point, lk.land) >= 16.0f)
+                            ? lk.land
+                            : Vec3f{lk.point.x + ax * 64.0f, lk.point.y + ay * 64.0f, lk.point.z};
+                        out.move_flags = want_sprint ? (kFmFlagLink | kFmFlagSprint) : kFmFlagLink;
+                    }
+                    return true;
+                }
             }
 
             s.link_phase = PHASE_EXECUTE;

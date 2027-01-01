@@ -206,6 +206,104 @@ inline constexpr NumberName kTeamNames[] = {{0, "none"}, {1, "axis"}, {2, "allie
 inline constexpr NumberName kStanceNames[] = {{0, "stand"}, {1, "crouch"}, {2, "prone"}};
 inline constexpr NumberName kPaceNames[] = {{0, "walk"}, {1, "sprint"}, {2, "careful"}};
 
+constexpr std::string_view number_name(const NumberName* names, std::size_t count, int value) noexcept {
+    for (std::size_t k = 0; k < count; ++k) {
+        if (static_cast<int>(names[k].value) == value) return names[k].name;
+    }
+    return {};
+}
+constexpr std::string_view stance_name(int value) noexcept { return number_name(kStanceNames, std::size(kStanceNames), value); }
+constexpr std::string_view pace_name(int value) noexcept { return number_name(kPaceNames, std::size(kPaceNames), value); }
+
+// Canonical GazeSource names (matches Behavior Seam Arbiters Section 5.2 priority table).
+// Kept outside kNumberLists so kRules remains 1 and preserved v1 files validate unchanged.
+enum class GazeSrc : std::uint8_t {
+    kNone = 0,
+    kScriptHard,
+    kMantleCorridor,
+    kProneAlign,
+    kSatchelLowerHull,
+    kP0DamageTurn,
+    kP1FreshAudioOrWhiz,
+    kLostSightEdge,
+    kReloadCoverThreat,
+    kUnderFireCoverPeek,
+    kP2VantageSill,
+    kP3TacticalHold,
+    kP4PushClear,
+    kP5bObjSectorBreak,
+    kP5BeliefOrQuiet,
+    kP5bObjSector,
+    kRoomCheck,
+    kTbag,
+    kP6BrainTransit,
+    kP7HorizonScan,
+    kCorridorAuto,
+    kCount
+};
+inline constexpr std::array<std::string_view, static_cast<std::size_t>(GazeSrc::kCount)> kGazeSrcNames{
+    "none",
+    "script_hard",
+    "mantle_corridor",
+    "prone_align",
+    "satchel_lower_hull",
+    "p0_damage",
+    "p1_audio_whiz",
+    "lost_sight",
+    "reload_cover",
+    "under_fire_cover_peek",
+    "p2_vantage",
+    "p3_tactical_hold",
+    "p4_push_clear",
+    "p5b_obj_sector_break",
+    "p5_belief_quiet",
+    "p5b_obj_sector",
+    "room_check",
+    "tbag",
+    "p6_brain_transit",
+    "p7_horizon_scan",
+    "corridor_auto",
+};
+constexpr std::string_view gaze_src_name(GazeSrc s) noexcept {
+    const auto idx = static_cast<std::size_t>(s);
+    return idx < kGazeSrcNames.size() ? kGazeSrcNames[idx] : std::string_view{};
+}
+
+// Canonical post-Corridor FastMove owner tags (matches Section 3.2).
+enum class FmSrc : std::uint8_t {
+    kNone = 0,
+    kMover,
+    kFightLegs,
+    kEvadeMissile,
+    kDropshot,
+    kOpenField,
+    kUnderFire,
+    kReloadCover,
+    kImpromptuJump,
+    kGoAround,
+    kForesightPause,
+    kTbag,
+    kCount
+};
+inline constexpr std::array<std::string_view, static_cast<std::size_t>(FmSrc::kCount)> kFmSrcNames{
+    "none",
+    "mover",
+    "fight_legs",
+    "evade_missile",
+    "dropshot",
+    "open_field",
+    "under_fire",
+    "reload_cover",
+    "impromptu_jump",
+    "go_around",
+    "foresight_pause",
+    "tbag",
+};
+constexpr std::string_view fm_src_name(FmSrc s) noexcept {
+    const auto idx = static_cast<std::size_t>(s);
+    return idx < kFmSrcNames.size() ? kFmSrcNames[idx] : std::string_view{};
+}
+
 template <std::size_t N> constexpr NumberList list(std::string_view name, bool bits, const NumberName (&names)[N]) {
     return {name, bits, names, N};
 }

@@ -185,7 +185,8 @@ kit_shadow_catalog( ticket, ctx, snapshot )
         assault = maps\mp\bots\_bot_loadout::kit_streak_group( "streaktype_assault", token, empty );
         support = maps\mp\bots\_bot_loadout::kit_streak_group( "streaktype_support", token, empty );
         specialist = maps\mp\bots\_bot_loadout::kit_streak_group( "streaktype_specialist", token, empty );
-        [[ op ]]( "loadout_shadow_v1_streak", ticket, token, assault, support, specialist );
+        cost = maps\mp\bots\_bot_loadout::kit_streak_cost( token );
+        [[ op ]]( "loadout_shadow_v1_streak", ticket, token, assault, support, specialist, cost );
     }
     wants = maps\mp\bots\_bot_loadout::kit_words( ctx.intents + ",sustain,close" );
     for ( i = 0; i < wants.size; i++ )
@@ -371,26 +372,28 @@ kit_submit_sample( ticket, ctx, kind, forced, plan, source, mutant, live )
         [[ op ]]( "loadout_shadow_v1_record", ticket, "plan", kit_shadow_record( plan ) );
         [[ op ]]( "loadout_shadow_v1_record", ticket, "source", kit_shadow_record( source ) );
     }
-    if ( direct )
+    style_on = isdefined( ctx.style_enabled ) && ctx.style_enabled;
+    if ( style_on )
     {
-        if ( getdvarint( "bots_skill_sheet" ) >= 1 )
-        {
-            arch_id = "";
-            if ( isdefined( ctx.archetype_id ) ) arch_id = ctx.archetype_id;
-            stier = 2;
-            if ( isdefined( ctx.skill_tier ) ) stier = int( ctx.skill_tier );
-            mid = "";
-            if ( isdefined( ctx.mode_id ) ) mid = ctx.mode_id;
-            grem = int( isdefined( ctx.is_gremlin ) && ctx.is_gremlin );
-            reply = [[ op ]]( 656 /* loadout_plan_direct_v1 */, ticket, int( mutant ), int( live ), arch_id, stier, mid, grem );
-        }
+        arch_id = "";
+        if ( isdefined( ctx.archetype_id ) ) arch_id = ctx.archetype_id;
+        stier = 2;
+        if ( isdefined( ctx.skill_tier ) ) stier = int( ctx.skill_tier );
+        mid = "";
+        if ( isdefined( ctx.mode_id ) ) mid = ctx.mode_id;
+        grem = int( isdefined( ctx.is_gremlin ) && ctx.is_gremlin );
+        if ( direct )
+            reply = [[ op ]]( 656 /* loadout_plan_direct_v1 */, ticket, int( mutant ), int( live ), arch_id, stier, mid, grem, 1 );
         else
-        {
-            reply = [[ op ]]( 656 /* loadout_plan_direct_v1 */, ticket, int( mutant ), int( live ) );
-        }
+            reply = [[ op ]]( "loadout_shadow_v1_solve", ticket, int( mutant ), int( live ), arch_id, stier, mid, grem, 1 );
     }
     else
-        reply = [[ op ]]( "loadout_shadow_v1_solve", ticket, int( mutant ), int( live ) );
+    {
+        if ( direct )
+            reply = [[ op ]]( 656 /* loadout_plan_direct_v1 */, ticket, int( mutant ), int( live ) );
+        else
+            reply = [[ op ]]( "loadout_shadow_v1_solve", ticket, int( mutant ), int( live ) );
+    }
     if ( !isdefined( reply ) || !isarray( reply ) || reply.size != 4 ||
          !isstring( reply[ 0 ] ) || !isstring( reply[ 1 ] ) ) return undefined;
     return reply;

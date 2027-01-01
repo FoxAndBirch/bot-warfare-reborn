@@ -7,22 +7,31 @@
 // name limit (SV_SetUserinfo / ClientCleanName 16-byte buffer).
 #pragma once
 
-#include "bwded_common.hpp"
 #include "bwded_name_families.inc"
 
 #include <algorithm>
 #include <array>
+#include <cctype>
 #include <chrono>
 #include <cmath>
+#include <cstdint>
+#include <map>
 #include <random>
 #include <set>
+#include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#ifdef _WIN32
+#include <process.h>
+#endif
 
 namespace bwded {
 
 inline constexpr size_t kMaxIw5NameLen = 15;
 inline constexpr size_t kDefaultRosterSize = 64;
+inline constexpr size_t kStagedBotsTxtSize = 512;
 inline constexpr int kDefaultOwnerNameSharePct = 20;
 
 inline std::string ascii_lower(const std::string& s) {
@@ -87,6 +96,41 @@ inline bool is_valid_bot_name(const std::string& s) {
     return true;
 }
 
+struct SplitBotName {
+    std::string base_name;
+    std::string clantag;
+};
+
+// Extracts a real leading CoD clan tag ("[TAG] base" or "[TAG]base") iff:
+//   - starts with '[' and closes with ']' after 1..4 pure ASCII alphanumeric chars
+//   - optional single space after ']'
+//   - stripped base_name still passes is_valid_bot_name() (3..15 chars, >=2 alnums)
+// Anything else (5-char tags like "[ALPHA] Bob", trailing tags "Viper [PRO]",
+// too-short bases "[DE] a", or non-alnum tags) is left 100% untouched.
+inline SplitBotName split_cod_clantag(const std::string& raw_name) {
+    SplitBotName out{raw_name, ""};
+    if (raw_name.size() < 6 || raw_name[0] != '[') return out;
+    const size_t close = raw_name.find(']');
+    if (close == std::string::npos || close < 2 || close > 5) return out;
+    const std::string tag = raw_name.substr(1, close - 1);
+    for (unsigned char c : tag) {
+        if (!std::isalnum(c)) return out;
+    }
+    size_t pos = close + 1;
+    if (pos < raw_name.size() && raw_name[pos] == ' ') ++pos;
+    if (pos >= raw_name.size()) return out;
+    const std::string base = raw_name.substr(pos);
+    if (!is_valid_bot_name(base)) return out;
+    out.base_name = base;
+    out.clantag = tag;
+    return out;
+}
+
+inline std::string dedup_name_key(const std::string& raw_name, bool t4_mode) {
+    if (t4_mode) return ascii_lower(raw_name);
+    return ascii_lower(split_cod_clantag(raw_name).base_name);
+}
+
 inline int find_lean_family_idx(const char* family_name) {
     if (!family_name) return -1;
     for (int i = 0; i < kLeanFamilyCount; ++i) {
@@ -95,17 +139,68 @@ inline int find_lean_family_idx(const char* family_name) {
     return -1;
 }
 
-// Exact match to _bot_personality.gsc::bot_is_femboy_name(): true iff lowercased name contains
-// any of the 7 femboy-family fragments (including the reserved "nasenbluten" owner handle).
-inline bool is_femboy_name(const std::string& name) {
-    const std::string low = ascii_lower(name);
-    static constexpr const char* kFemboyFrags[] = {
-        "uwu", "owo", "nya", "fox", "cat", "_boy", "nasenbluten",
-    };
-    for (const char* frag : kFemboyFrags) {
-        if (low.find(frag) != std::string::npos) return true;
+inline bool is_ascii_alpha_lo(char c) noexcept {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z');
+}
+
+// Boundary-aware matcher for short femboy fragments ("fox", "cat", "nya") so intended
+// femboy handles ("plush fox", "foxboy", "foxy", "CatboyKevlar", "catgirl", "soft cat",
+// "NyaKitten", "[NYA] pawbs") match while ordinary/WW2 custom bots.txt handles
+// ("Hellcat", "Wildcat", "Tomcat", "Catapult", "MuddyFoxhole", "Foxtrot", "Foxhound",
+// "Tanya", "Anya", "Sonya") NEVER falsely trigger femboy suppression or personality hijack.
+inline bool match_short_femboy_frag(std::string_view low, std::string_view frag) noexcept {
+    const size_t flen = frag.size();
+    size_t pos = 0;
+    while ((pos = low.find(frag, pos)) != std::string_view::npos) {
+        const bool left_ok = (pos == 0) || !is_ascii_alpha_lo(low[pos - 1]);
+        if (left_ok) {
+            if (frag == "nya") return true;
+            const size_t end = pos + flen;
+            const bool right_end = (end >= low.size()) || !is_ascii_alpha_lo(low[end]);
+            if (right_end) return true;
+            const std::string_view tail = low.substr(end);
+            if (tail.starts_with("boy") || tail.starts_with("girl")) return true;
+            if (frag == "cat" && (tail[0] == 's' || tail[0] == 'z') &&
+                (tail.size() == 1 || !is_ascii_alpha_lo(tail[1]))) {
+                return true;
+            }
+            if (frag == "fox") {
+                if (tail[0] == 'y' && (tail.size() == 1 || !is_ascii_alpha_lo(tail[1]))) return true;
+                if ((tail.starts_with("ie") || tail.starts_with("es")) &&
+                    (tail.size() == 2 || !is_ascii_alpha_lo(tail[2]))) {
+                    return true;
+                }
+            }
+        }
+        pos += 1;
     }
     return false;
+}
+
+// Exact match to _bot_personality.gsc::bot_is_femboy_name(): true iff lowercased name contains
+// any of the 7 femboy-family fragments (including the reserved "nasenbluten" owner handle),
+// using boundary-aware matching for "fox", "cat", and "nya" to prevent false positives on
+// ordinary/WW2 handles like Hellcat, Wildcat, Tomcat, Foxhole, Foxtrot, Foxhound, Tanya.
+inline bool is_femboy_name(const std::string& name) {
+    const std::string low = ascii_lower(name);
+    static constexpr const char* kFemboyExactFrags[] = {
+        "uwu", "owo", "_boy", "nasenbluten",
+    };
+    for (const char* frag : kFemboyExactFrags) {
+        if (low.find(frag) != std::string::npos) return true;
+    }
+    return match_short_femboy_frag(low, "fox") ||
+           match_short_femboy_frag(low, "cat") ||
+           match_short_femboy_frag(low, "nya");
+}
+
+inline bool contains_lean_frag(const std::string& low, const char* frag) {
+    if (!frag || !*frag) return false;
+    const std::string_view fv(frag);
+    if (fv == "fox" || fv == "cat" || fv == "nya") {
+        return match_short_femboy_frag(low, fv);
+    }
+    return low.find(frag) != std::string::npos;
 }
 
 // Classify a name into its strongest _bot_personality.gsc lean family (0..kLeanFamilyCount-1),
@@ -121,7 +216,7 @@ inline int classify_name_family(const std::string& name) {
     int best_fam = -1;
     int best_mult = 0;
     for (size_t i = 0; i < kLeanFragCount; ++i) {
-        if (low.find(kLeanFrags[i].frag) != std::string::npos) {
+        if (contains_lean_frag(low, kLeanFrags[i].frag)) {
             if (kLeanFrags[i].mult > best_mult) {
                 best_mult = kLeanFrags[i].mult;
                 best_fam = kLeanFrags[i].family_idx;
@@ -383,7 +478,13 @@ inline constexpr const char* kGamerPrefixes[] = {
 
 template <size_t N>
 inline const char* pick_arr(const char* const (&arr)[N], std::mt19937_64& rng) {
-    return arr[rng() % N];
+    return arr[static_cast<size_t>(rng() % N)];
+}
+
+inline const char* pick_clan_tag(std::mt19937_64& rng, bool t4_mode) {
+    const char* tag = pick_arr(kClanTags, rng);
+    if (t4_mode && std::string(tag) == "MW3") return "WAW";
+    return tag;
 }
 
 inline std::string maybe_leet(const std::string& word, std::mt19937_64& rng, int one_in_n = 5) {
@@ -472,7 +573,7 @@ inline std::string make_femboy_candidate(int femboy_fam, std::mt19937_64& rng) {
 
 // Generates a lean-hinted candidate whose strongest lean family is `fam_idx`,
 // using varied real-player templates instead of repetitive Word_Word food pairs.
-inline std::string make_lean_candidate(int fam_idx, std::mt19937_64& rng) {
+inline std::string make_lean_candidate(int fam_idx, std::mt19937_64& rng, bool t4_mode = false) {
     if (fam_idx >= 0 && fam_idx < kLeanFamilyCount &&
         std::string(kLeanFamilyNames[fam_idx]) == "femboy") {
         return make_femboy_candidate(fam_idx, rng);
@@ -484,7 +585,7 @@ inline std::string make_lean_candidate(int fam_idx, std::mt19937_64& rng) {
     if (frags.empty()) return {};
 
     for (int attempt = 0; attempt < 48; ++attempt) {
-        const std::string raw_frag = frags[rng() % frags.size()];
+        const std::string raw_frag = frags[static_cast<size_t>(rng() % frags.size())];
         const std::string disp = format_frag_display(raw_frag);
         const std::string stem = pick_clean_stem(rng);
         const std::string cap_stem = capitalize_word(stem);
@@ -519,7 +620,7 @@ inline std::string make_lean_candidate(int fam_idx, std::mt19937_64& rng) {
                         const std::string tag = (rng() % 2 == 0) ? ascii_upper(raw_frag) : disp;
                         cand = "[" + tag + "] " + ((rng() % 2 == 0) ? handle : first);
                     } else {
-                        cand = "[" + std::string(pick_arr(kClanTags, rng)) + "] " + raw_frag;
+                        cand = "[" + std::string(pick_clan_tag(rng, t4_mode)) + "] " + raw_frag;
                     }
                     break;
                 }
@@ -565,12 +666,12 @@ inline std::string make_lean_candidate(int fam_idx, std::mt19937_64& rng) {
                     // ALL CAPS punchy tag: "BLITZ99", "GHOST", "BREACH DE"
                     const std::string up = ascii_upper(raw_frag);
                     cand = (rng() % 2 == 0) ? (up + yr.substr(yr.size() >= 2 ? yr.size() - 2 : 0))
-                                            : (up + " " + pick_arr(kClanTags, rng));
+                                            : (up + " " + pick_clan_tag(rng, t4_mode));
                     break;
                 }
                 case 6: {
                     // Clan tag + frag: "[DE] sniper", "[EU] rush", "[PL] tank99"
-                    const std::string tag = pick_arr(kClanTags, rng);
+                    const std::string tag = pick_clan_tag(rng, t4_mode);
                     cand = "[" + tag + "] " + ((rng() % 2 == 0) ? raw_frag : disp) + ((rng() % 3 == 0) ? num : "");
                     break;
                 }
@@ -579,7 +680,7 @@ inline std::string make_lean_candidate(int fam_idx, std::mt19937_64& rng) {
                     const std::string adj = maybe_leet(pick_arr(kDryAdjectives, rng), rng, 5);
                     const std::string noun = maybe_leet(pick_arr(kDryNouns, rng), rng, 5);
                     static constexpr const char* kSeps[] = {" ", " ", "", ".", "-", "_"};
-                    const std::string sep = kSeps[rng() % 6];
+                    const std::string sep = kSeps[static_cast<size_t>(rng() % 6)];
                     cand = (rng() % 2 == 0) ? (disp + sep + noun + num) : (adj + sep + disp + num);
                     break;
                 }
@@ -598,7 +699,7 @@ inline std::string make_lean_candidate(int fam_idx, std::mt19937_64& rng) {
 }
 
 // Generates a neutral (non-archetype-telegraphed) handle across 9 distinct lobby styles.
-inline std::string make_neutral_candidate(std::mt19937_64& rng) {
+inline std::string make_neutral_candidate(std::mt19937_64& rng, bool t4_mode = false) {
     for (int attempt = 0; attempt < 48; ++attempt) {
         const uint64_t roll = rng() % 100;
         std::string cand;
@@ -614,7 +715,7 @@ inline std::string make_neutral_candidate(std::mt19937_64& rng) {
             else cand = h + "." + std::string(1, static_cast<char>('a' + (rng() % 26)));
         } else if (roll < 28) {
             // Style 1 (14%): Clan tag + handle ("[DE] markus", "[EU] kuro", "[BROS] Mitch", "[H2O2] vex")
-            const std::string tag = pick_arr(kClanTags, rng);
+            const std::string tag = pick_clan_tag(rng, t4_mode);
             const uint64_t sub = rng() % 5;
             std::string body;
             if (sub == 0) body = pick_arr(kShortHandles, rng);
@@ -714,7 +815,7 @@ inline std::string make_neutral_candidate(std::mt19937_64& rng) {
                 const std::string h = ascii_upper(pick_arr(kShortHandles, rng));
                 cand = "---" + h + "---";
             } else {
-                cand = std::string(pick_arr(kCapsWords, rng)) + " " + pick_arr(kClanTags, rng);
+                cand = std::string(pick_arr(kCapsWords, rng)) + " " + pick_clan_tag(rng, t4_mode);
             }
         } else {
             // Style 8 (7%): Dry non-food two-word combo with varied separators (space/none/dot/dash/rare _)
@@ -722,7 +823,7 @@ inline std::string make_neutral_candidate(std::mt19937_64& rng) {
             const std::string noun = maybe_leet(pick_arr(kDryNouns, rng), rng, 5);
             const std::string suf = pick_arr(kShortNums, rng);
             static constexpr const char* kSeps[] = {" ", " ", "", "", ".", "-", "_"};
-            const std::string sep = kSeps[rng() % 7];
+            const std::string sep = kSeps[static_cast<size_t>(rng() % 7)];
             cand = adj + sep + noun + suf;
             if (cand.size() > kMaxIw5NameLen && !suf.empty()) {
                 cand.erase(cand.size() - suf.size());
@@ -769,11 +870,20 @@ inline uint64_t make_session_seed(const std::string& nonce) {
     uint64_t s = (static_cast<uint64_t>(rd()) << 32) ^ static_cast<uint64_t>(rd());
     s ^= static_cast<uint64_t>(
         std::chrono::high_resolution_clock::now().time_since_epoch().count());
-    s ^= static_cast<uint64_t>(GetCurrentProcessId()) * 0x9e3779b97f4a7c15ULL;
+#ifdef _WIN32
+    s ^= static_cast<uint64_t>(::_getpid()) * 0x9e3779b97f4a7c15ULL;
+#endif
     for (unsigned char c : nonce) {
         s = (s * 1315423911ULL) ^ c;
     }
     return s;
+}
+
+inline bool is_t4_unc_excluded_family(int fam_idx) {
+    if (fam_idx < 0 || fam_idx >= kLeanFamilyCount) return false;
+    const std::string nm(kLeanFamilyNames[fam_idx]);
+    return nm == "femboy" || nm == "streamer" || nm == "sweat" ||
+           nm == "quickscoper" || nm == "gremlin" || nm == "rambo";
 }
 
 // Generate `count` unique, natural-feeling bot names interleaved in 12-slot blocks:
@@ -791,14 +901,16 @@ inline GeneratedRoster generate_session_roster(
     int owner_share_pct,
     uint64_t seed,
     int femboy_chance_pct = -1,
-    size_t femboy_window = 0) {
+    size_t femboy_window = 0,
+    bool t4_mode = false,
+    bool unc_lobby = false) {
     GeneratedRoster out;
     std::mt19937_64 rng(seed);
     const int pct = std::clamp(owner_share_pct, 0, 100);
     const int total_buckets = kLeanFamilyCount + 1;  // 19 lean families + 1 neutral = 20
     const int femboy_fam = find_lean_family_idx("femboy");
-    const int fpct = (femboy_chance_pct < 0) ? 10 : std::clamp(femboy_chance_pct, 0, 100);
-    const bool allow_femboy = (femboy_fam >= 0) && (fpct > 0) &&
+    const int fpct = unc_lobby ? 0 : ((femboy_chance_pct < 0) ? 10 : std::clamp(femboy_chance_pct, 0, 100));
+    const bool allow_femboy = !unc_lobby && (femboy_fam >= 0) && (fpct > 0) &&
                               (static_cast<int>(rng() % 100ULL) < fpct);
 
     // Partition owner names by lean family and shuffle each bucket
@@ -807,6 +919,7 @@ inline GeneratedRoster generate_session_roster(
         if (!is_valid_bot_name(nm)) continue;
         const int fam = classify_name_family(nm);
         if (!allow_femboy && fam == femboy_fam) continue;
+        if (unc_lobby && is_t4_unc_excluded_family(fam)) continue;
         const int b = (fam >= 0 && fam < kLeanFamilyCount) ? fam : kLeanFamilyCount;
         owner_by_bucket[b].push_back(nm);
     }
@@ -825,6 +938,7 @@ inline GeneratedRoster generate_session_roster(
                 lean_deck.reserve(kLeanFamilyCount);
                 for (int f = 0; f < kLeanFamilyCount; ++f) {
                     if (f == femboy_fam) continue;
+                    if (unc_lobby && is_t4_unc_excluded_family(f)) continue;
                     lean_deck.push_back(f);
                 }
                 std::shuffle(lean_deck.begin(), lean_deck.end(), rng);
@@ -889,7 +1003,7 @@ inline GeneratedRoster generate_session_roster(
             while (!owner_by_bucket[bucket].empty()) {
                 std::string cand = owner_by_bucket[bucket].back();
                 owner_by_bucket[bucket].pop_back();
-                if (used_lower.find(ascii_lower(cand)) == used_lower.end()) {
+                if (used_lower.find(dedup_name_key(cand, t4_mode)) == used_lower.end()) {
                     pick = std::move(cand);
                     from_owner = true;
                     break;
@@ -900,9 +1014,9 @@ inline GeneratedRoster generate_session_roster(
         if (pick.empty()) {
             for (int tries = 0; tries < 24; ++tries) {
                 std::string cand = (bucket < kLeanFamilyCount)
-                                   ? namegen_detail::make_lean_candidate(bucket, rng)
-                                   : namegen_detail::make_neutral_candidate(rng);
-                if (!cand.empty() && used_lower.find(ascii_lower(cand)) == used_lower.end()) {
+                                   ? namegen_detail::make_lean_candidate(bucket, rng, t4_mode)
+                                   : namegen_detail::make_neutral_candidate(rng, t4_mode);
+                if (!cand.empty() && used_lower.find(dedup_name_key(cand, t4_mode)) == used_lower.end()) {
                     pick = std::move(cand);
                     break;
                 }
@@ -913,7 +1027,7 @@ inline GeneratedRoster generate_session_roster(
             if (bucket == femboy_fam || is_femboy_name(pick)) {
                 femboy_emitted = true;
             }
-            used_lower.insert(ascii_lower(pick));
+            used_lower.insert(dedup_name_key(pick, t4_mode));
             out.names.push_back(std::move(pick));
             if (from_owner) ++out.owner_mixed_count;
             else ++out.generated_count;

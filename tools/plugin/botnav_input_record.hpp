@@ -71,6 +71,7 @@ enum class Type : std::uint8_t {
     BrainNadeTempo, BrainUtilCtx, BrainOrdHitmarker, BrainVantageMask, BrainChokeCommit, GapEchelon,
     BrainFloorProject, BrainZoneOfPos, MoverPointStance, MoverAbortLink,
     BrainRouteSpread, BrainPlayObj, BrainClearRoute, BeliefStepSlice, BeliefWriteProb, BrainProneUse, BrainChemistry, BrainHoldPatience, BrainSiegeState,
+    BrainClearFireUse, BrainMineTempo, BrainLauncherTempo, BrainSdDefRoundState,
     Count
 };
 constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNames{
@@ -96,7 +97,8 @@ constexpr std::array<const char*, static_cast<std::size_t>(Type::Count)> kTypeNa
     "brain_nade_tempo", "brain_util_ctx", "brain_ord_hitmarker", "brain_vantage_mask", "brain_choke_commit",
     "gap_echelon", "brain_floor_project", "brain_zone_of_pos", "mover_point_stance", "mover_abort_link",
     "brain_route_spread", "brain_play_obj", "brain_clear_route", "belief_step_slice", "belief_write_prob",
-    "brain_prone_use", "brain_chemistry", "brain_hold_patience", "brain_siege_state"};
+    "brain_prone_use", "brain_chemistry", "brain_hold_patience", "brain_siege_state",
+    "brain_clear_fire_use", "brain_mine_tempo", "brain_launcher_tempo", "brain_sd_def_round_state"};
 
 using BrainVec = botbrain::Vec3f;
 using BeliefVec = botnav::belief::Vec3f;
@@ -128,6 +130,7 @@ struct BrainObj { std::uint32_t slot = 0; botbrain::ObjectiveDescriptor desc{}; 
 struct BrainDamage {
     std::int32_t victim = -1, attacker = -1, damage = 0, now_ms = 0;
     float dir_x = 0.0f, dir_y = 0.0f, dir_z = 0.0f;
+    bool hit_off_axis = false;
 };
 struct BrainKill { std::int32_t killer = -1, victim = -1; bool humil = false; std::int32_t now_ms = 0; };
 struct BrainObjEvent { std::int32_t ent = -1; bool success = false; float weight = 0.0f; };
@@ -165,6 +168,12 @@ struct BrainHumanCtx {
 struct BrainNadeTempo {
     std::int32_t tempo = 0;
 };
+struct BrainMineTempo {
+    std::int32_t tempo = 0;
+};
+struct BrainLauncherTempo {
+    std::int32_t tempo = 0;
+};
 struct BrainRouteSpread {
     std::int32_t pct = 50;
 };
@@ -184,6 +193,15 @@ struct BrainSiegeState {
     std::uint32_t round_idx = 0u;
     std::int32_t initial_blitz_team = 0;
     bool bound_once = false;
+};
+struct BrainSdDefRoundState {
+    std::uint8_t last_pb_0 = 0u;
+    std::uint8_t last_pb_1 = 0u;
+    bool has_last_0 = false;
+    bool has_last_1 = false;
+    std::uint8_t prev_hot_0 = 0u;
+    std::uint8_t prev_hot_1 = 0u;
+    std::uint8_t last_def_team = 0u;
 };
 struct BeliefStepSlice {
     std::int32_t now_ms = 0, phase_idx = 0, num_phases = 1;
@@ -419,7 +437,7 @@ template <class V> constexpr void fields(V& v, BrainObj& m) {
 }
 template <class V> constexpr void fields(V& v, BrainDamage& m) {
     v("victim", m.victim); v("attacker", m.attacker); v("damage", m.damage); v("now_ms", m.now_ms);
-    v("dir_x", m.dir_x); v("dir_y", m.dir_y); v("dir_z", m.dir_z);
+    v("dir_x", m.dir_x); v("dir_y", m.dir_y); v("dir_z", m.dir_z); v("hit_off_axis", m.hit_off_axis);
 }
 template <class V> constexpr void fields(V& v, BrainKill& m) {
     v("killer", m.killer); v("victim", m.victim); v("humil", m.humil); v("now_ms", m.now_ms);
@@ -485,6 +503,12 @@ template <class V> constexpr void fields(V& v, BrainHumanCtx& m) {
 template <class V> constexpr void fields(V& v, BrainNadeTempo& m) {
     v("tempo", m.tempo);
 }
+template <class V> constexpr void fields(V& v, BrainMineTempo& m) {
+    v("tempo", m.tempo);
+}
+template <class V> constexpr void fields(V& v, BrainLauncherTempo& m) {
+    v("tempo", m.tempo);
+}
 template <class V> constexpr void fields(V& v, botbrain::BotUtilContext& m) {
     v("enemy_ti_spotted", m.enemy_ti_spotted); v("enemy_ti_safe_ambush", m.enemy_ti_safe_ambush);
     v("target_has_riot_shield", m.target_has_riot_shield);
@@ -496,6 +520,7 @@ template <class V> constexpr void fields(V& v, botbrain::BotUtilContext& m) {
     v("in_hard_cover", m.in_hard_cover); v("behind_hard_cover", m.behind_hard_cover);
     v("chaser_walk_lead_ds", m.chaser_walk_lead_ds);
     v("dist_to_target_u", m.dist_to_target_u); v("airburst_rate_dial", m.airburst_rate_dial);
+    v("has_enemy_pos", m.has_enemy_pos); v("enemy_pos", m.enemy_pos);
 }
 template <class V> constexpr void fields(V& v, BrainUtilCtx& m) {
     v("ent", m.ent); v.part("uctx.", m.uctx);
@@ -551,6 +576,9 @@ template <class V> constexpr void fields(V& v, botbrain::BotBrainIn& m) {
     v("blocked_mate_pos", m.blocked_mate_pos); v("blocking_mate_ms", m.blocking_mate_ms);
     v("oor_stalk_zone", m.oor_stalk_zone);
     v("on_ladder", m.on_ladder); v("recent_upward_climb", m.recent_upward_climb);
+    v("eff_reload_ms", m.eff_reload_ms); v("near_hot_corner", m.near_hot_corner);
+    v("mine_ammo", m.mine_ammo);
+    v("max_health", m.max_health);
 }
 template <class V> constexpr void fields(V& v, BrainDecide& m) { v("ent", m.ent); v.part("in.", m.in); }
 template <class V> constexpr void fields(V& v, Shot& m) {
@@ -568,6 +596,7 @@ template <class V> constexpr void fields(V& v, botbrain::BrainDecisionOut& m) {
     v("vantage_assigned", m.vantage_assigned); v("vantage_post_idx", m.vantage_post_idx);
     v("vantage_hold_cap_ms", m.vantage_hold_cap_ms);
     v("in_via_transit", m.in_via_transit); v("in_wave_stage", m.in_wave_stage);
+    v("hold_reload_corner", m.hold_reload_corner);
     v.part("action.", m.action);
 }
 template <class V> constexpr void fields(V& v, BrainDecision& m) { v("ent", m.ent); v.part("out.", m.out); }
@@ -668,6 +697,12 @@ template <class V> constexpr void fields(V& v, BrainChemistry& m) { v("chem", m.
 template <class V> constexpr void fields(V& v, BrainHoldPatience& m) { v("level", m.level); }
 template <class V> constexpr void fields(V& v, BrainSiegeState& m) {
     v("round_idx", m.round_idx); v("initial_blitz_team", m.initial_blitz_team); v("bound_once", m.bound_once);
+}
+template <class V> constexpr void fields(V& v, BrainSdDefRoundState& m) {
+    v("last_pb_0", m.last_pb_0); v("last_pb_1", m.last_pb_1);
+    v("has_last_0", m.has_last_0); v("has_last_1", m.has_last_1);
+    v("prev_hot_0", m.prev_hot_0); v("prev_hot_1", m.prev_hot_1);
+    v("last_def_team", m.last_def_team);
 }
 template <class V> constexpr void fields(V& v, BeliefStepSlice& m) {
     v("now_ms", m.now_ms); v("phase_idx", m.phase_idx); v("num_phases", m.num_phases);
@@ -970,6 +1005,7 @@ public:
         rec_->put(Type::Switch, Switch{"hold_cover", hold_cover_on()});
         rec_->put(Type::Switch, Switch{"fire_spots", fire_spots_on()});
         rec_->put(Type::Switch, Switch{"low_clip_reload", low_clip_reload_on()});
+        rec_->put(Type::Switch, Switch{"dynamic_reload", dynamic_reload_on()});
         rec_->put(Type::Switch, Switch{"gun_swap_back", gun_swap_back_on()});
         rec_->put(Type::Switch, Switch{"frag_past_strike", frag_past_strike_on()});
         rec_->put(Type::Switch, Switch{"sky_guns", sky_guns() != 0});
@@ -986,6 +1022,7 @@ public:
         rec_->put(Type::Switch, Switch{"buddy_human", buddy_human_on()});
         rec_->put(Type::Switch, Switch{"skill_sheet", skill_sheet_on()});
         rec_->put(Type::Switch, Switch{"mode_strategy", mode_strategy_on()});
+        rec_->put(Type::Switch, Switch{"sd_def_offense", sd_def_offense_on()});
         rec_->put(Type::Switch, Switch{"tactical_utility", tactical_utility_on()});
         rec_->put(Type::Switch, Switch{"play_nade", play_nade_on()});
         rec_->put(Type::Switch, Switch{"ambush_prone", ambush_prone_on()});
@@ -997,6 +1034,7 @@ public:
         rec_->put(Type::Switch, Switch{"obj_tactics_zone", obj_tactics_on() && zone_of_pos_.fn != nullptr});
         rec_->put(Type::Switch, Switch{"chemistry_v2", chemistry_v2_on()});
         rec_->put(Type::Switch, Switch{"unc_lobby", unc_lobby_on()});
+        rec_->put(Type::Switch, Switch{"iw5_mine_tempo_v2", iw5_mine_tempo_v2_on()});
     }
 
     void on_map_init(const botnav::btz::BtzGraph* graph, const botnav::belief::BeliefEngine* belief,
@@ -1055,10 +1093,11 @@ public:
         return ok;
     }
     void on_damage_taken(int victim, int attacker, std::int32_t damage, std::int32_t now_ms,
-                         const botbrain::Vec3f& vdir = botbrain::Vec3f{0.0f, 0.0f, 0.0f}) noexcept {
-        if (on()) rec_->put(Type::BrainDamage, BrainDamage{victim, attacker, damage, now_ms, vdir.x, vdir.y, vdir.z});
+                         const botbrain::Vec3f& vdir = botbrain::Vec3f{0.0f, 0.0f, 0.0f},
+                         bool hit_off_axis = false) noexcept {
+        if (on()) rec_->put(Type::BrainDamage, BrainDamage{victim, attacker, damage, now_ms, vdir.x, vdir.y, vdir.z, hit_off_axis});
         fresh_ = false;
-        Base::on_damage_taken(victim, attacker, damage, now_ms, vdir);
+        Base::on_damage_taken(victim, attacker, damage, now_ms, vdir, hit_off_axis);
     }
     void on_kill_death(int killer, int victim, bool humiliating_or_obj, std::int32_t now_ms) noexcept {
 #ifndef RECORD_MUTANT_SKIPS_KILLS
@@ -1145,6 +1184,7 @@ public:
     // Unit tests only; the glue steps the launcher inside decide_bot().
     botsky::LauncherOut sky_step(int, const botsky::LauncherIn&) = delete;
     void set_low_clip_reload(bool v) noexcept { Base::set_low_clip_reload(v); note_switch("low_clip_reload", v); }
+    void set_dynamic_reload(bool v) noexcept { Base::set_dynamic_reload(v); note_switch("dynamic_reload", v); }
     void set_gun_swap_back(bool v) noexcept { Base::set_gun_swap_back(v); note_switch("gun_swap_back", v); }
     void set_frag_past_strike(bool v) noexcept { Base::set_frag_past_strike(v); note_switch("frag_past_strike", v); }
     // 0, 1 or 2, as two switches, because a switch is only on or off.
@@ -1302,6 +1342,20 @@ public:
         if (on()) rec_->put(Type::BrainPreset, BrainPreset{ent, preset});
     }
     void set_mode_strategy(bool v) noexcept { Base::set_mode_strategy(v); note_switch("mode_strategy", v); }
+    void set_sd_def_offense(bool v) noexcept { Base::set_sd_def_offense(v); note_switch("sd_def_offense", v); }
+    void restore_round_sd_def_state(std::uint8_t last_pb_0, std::uint8_t last_pb_1,
+                                    bool has_last_0, bool has_last_1,
+                                    std::uint8_t prev_hot_0, std::uint8_t prev_hot_1,
+                                    std::uint8_t last_def_team = 0u) noexcept {
+        fresh_ = false;
+        Base::restore_round_sd_def_state(last_pb_0, last_pb_1, has_last_0, has_last_1,
+                                         prev_hot_0, prev_hot_1, last_def_team);
+        if (on()) {
+            rec_->put(Type::BrainSdDefRoundState,
+                      BrainSdDefRoundState{last_pb_0, last_pb_1, has_last_0, has_last_1,
+                                           prev_hot_0, prev_hot_1, last_def_team});
+        }
+    }
     void set_bot_mode_context(int ent, const botbrain::BotModeContext& ctx) noexcept {
         fresh_ = false;
         Base::set_bot_mode_context(ent, ctx);
@@ -1356,6 +1410,25 @@ public:
         fresh_ = false;
         Base::set_nade_tempo(tempo);
         if (on()) rec_->put(Type::BrainNadeTempo, BrainNadeTempo{tempo});
+    }
+    void clear_fire_use(int bot_ent, std::int32_t now_ms) noexcept {
+        fresh_ = false;
+        Base::clear_fire_use(bot_ent, now_ms);
+        if (on()) rec_->put(Type::BrainClearFireUse, EntNow{bot_ent, now_ms});
+    }
+    void set_mine_tempo(int tempo) noexcept {
+        fresh_ = false;
+        Base::set_mine_tempo(tempo);
+        if (on()) rec_->put(Type::BrainMineTempo, BrainMineTempo{tempo});
+    }
+    void set_launcher_tempo(int tempo) noexcept {
+        fresh_ = false;
+        Base::set_launcher_tempo(tempo);
+        if (on()) rec_->put(Type::BrainLauncherTempo, BrainLauncherTempo{tempo});
+    }
+    void set_iw5_mine_tempo_v2(bool v) noexcept {
+        Base::set_iw5_mine_tempo_v2(v);
+        note_switch("iw5_mine_tempo_v2", v);
     }
     void set_bot_util_context(int ent, const botbrain::BotUtilContext& uctx) noexcept {
         fresh_ = false;

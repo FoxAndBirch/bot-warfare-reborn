@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: "Release version label (e.g. v1.2.0)"
+        description: "Release version label (e.g. v1.3.0)"
         required: false
         default: "dev"
       map_data_version:
